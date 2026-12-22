@@ -322,8 +322,11 @@ jobs:
     timeout-minutes: 35
     if: github.actor != 'github-actions[bot]' && github.actor != 'caipe-ci-release[bot]'
     permissions:
-      contents: read
+      # Write scopes publish evidence screenshots to the ci-screenshots branch
+      # and the PR comment; fork PRs still receive a read-only token.
+      contents: write
       packages: read
+      pull-requests: write
     container:
       image: mcr.microsoft.com/playwright:v1.62.1-noble
     services:
@@ -459,6 +462,7 @@ jobs:
           retention-days: 7
 
       - name: Upload Playwright screenshots
+        id: screenshots
         if: always() && (steps.playwright.outcome == 'success' || steps.playwright.outcome == 'failure')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -466,6 +470,102 @@ jobs:
           path: ui/test-results/**/*.png
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Publish evidence screenshots
+        id: evidence
+        # Fork PRs receive a read-only token, so they keep the artifact only.
+        if: >-
+          ${{ always() &&
+              github.event_name == 'pull_request' &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              (steps.playwright.outcome == 'success' || steps.playwright.outcome == 'failure') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          mapfile -t shots < <(find ui/test-results -type f -name 'evidence-*.png' | sort)
+          if [ "${#shots[@]}" -eq 0 ]; then
+            echo "No evidence screenshots to publish."
+            exit 0
+          fi
+          dest="pr-${PR_NUMBER}/${HEAD_SHA::7}"
+          work="$RUNNER_TEMP/ci-screenshots"
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          if git ls-remote --exit-code --heads "$remote" ci-screenshots >/dev/null; then
+            git clone --quiet --depth 1 --single-branch --branch ci-screenshots "$remote" "$work"
+          else
+            git init --quiet --initial-branch ci-screenshots "$work"
+            git -C "$work" remote add origin "$remote"
+          fi
+          mkdir -p "$work/$dest"
+          # Keep the comment readable and the branch small.
+          max_files=12; max_bytes=$((5 * 1024 * 1024)); total=0; published=()
+          for shot in "${shots[@]}"; do
+            name="$(basename "$shot")"
+            size="$(stat -c %s "$shot")"
+            if [ "${#published[@]}" -ge "$max_files" ] || [ $((total + size)) -gt "$max_bytes" ] || [ -e "$work/$dest/$name" ]; then
+              echo "::notice::Not embedded: $name"
+              continue
+            fi
+            cp "$shot" "$work/$dest/$name"
+            total=$((total + size)); published+=("$name")
+          done
+          cd "$work"
+          git add "$dest"
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit --quiet -m "ci: screenshots for PR #${PR_NUMBER} at ${HEAD_SHA::7}"
+          for attempt in 1 2 3; do
+            git push --quiet origin HEAD:ci-screenshots && break
+            [ "$attempt" -eq 3 ] && exit 1
+            git fetch --quiet --depth 1 origin ci-screenshots
+            git rebase --quiet FETCH_HEAD
+          done
+          {
+            echo "dir=$dest"
+            echo "files=$(IFS=,; echo "${published[*]}")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Comment evidence screenshots on PR
+        if: ${{ always() && steps.evidence.outputs.files != '' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          EVIDENCE_DIR: ${{ steps.evidence.outputs.dir }}
+          EVIDENCE_FILES: ${{ steps.evidence.outputs.files }}
+          ARTIFACT_URL: ${{ steps.screenshots.outputs.artifact-url }}
+        with:
+          script: |
+            const marker = '<!-- ui-screenshots -->';
+            const { owner, repo } = context.repo;
+            const sha = context.payload.pull_request.head.sha;
+            const base = `https://raw.githubusercontent.com/${owner}/${repo}/ci-screenshots/${process.env.EVIDENCE_DIR}`;
+            const images = process.env.EVIDENCE_FILES.split(',').filter(Boolean).map((file) => {
+              const label = file.replace(/^evidence-/, '').replace(/\.png$/, '');
+              return `**${label}**\n\n![${label}](${base}/${encodeURIComponent(file)})`;
+            });
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const artifact = process.env.ARTIFACT_URL
+              ? `[all screenshots (ui-screenshots artifact)](${process.env.ARTIFACT_URL})`
+              : `[workflow run](${runUrl})`;
+            const body = [
+              marker,
+              '### 📸 UI screenshots',
+              `Commit ${sha} · red outlines mark the element each test checks · ${artifact}`,
+              ...images,
+            ].join('\n\n');
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number: context.issue.number, per_page: 100,
+            });
+            const existing = comments.find((c) => c.user.type === 'Bot' && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number: context.issue.number, body });
+            }
 
       - name: Stop CAIPE UI dev server
         if: always()

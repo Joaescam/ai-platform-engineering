@@ -3,7 +3,7 @@ import type { Locator, Page, TestInfo } from "@playwright/test";
 const OUTLINE = "outline: 3px solid red !important; outline-offset: 2px !important;";
 const MARK_ATTR = "data-evidence-mark";
 
-/** Save a review screenshot into the test output folder, outlining `mark` in red. */
+/** Save `evidence-<name>.png` into the test output folder, outlining `mark` in red. */
 export async function shot(
   page: Page,
   testInfo: TestInfo,
@@ -15,7 +15,7 @@ export async function shot(
   if (mark) await mark.evaluateAll((els, attr) => els.forEach((el) => el.setAttribute(attr, "")), MARK_ATTR);
   try {
     await page.screenshot({
-      path: testInfo.outputPath(`${name}.png`),
+      path: testInfo.outputPath(`evidence-${name}.png`),
       fullPage: options.fullPage ?? false,
       animations: "disabled",
       caret: "hide",
