@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { shot } from "./_evidence";
 import { fulfillJson, installMockedRbacApp, mockedRbacEnabled } from "./_mocked-rbac";
 import type { PublicAgenticApp } from "../../src/types/agentic-app";
 
@@ -62,6 +63,9 @@ for (const scenario of [
     await expect(page.getByRole("button", { name: "Remove Example workspace from favorites" })).toHaveAttribute("aria-pressed", "true");
     await page.reload();
     await expect(page.getByRole("button", { name: "Remove Example workspace from favorites" })).toHaveAttribute("aria-pressed", "true");
+    await shot(page, testInfo, `catalog-favorite-${scenario.theme}-${scenario.width}`, {
+      mark: page.getByRole("button", { name: "Remove Example workspace from favorites" }),
+    });
     const main = page.getByRole("main");
     expect(await main.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
     for (const app of apps) {
