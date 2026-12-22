@@ -495,7 +495,7 @@ jobs:
           dest="pr-${PR_NUMBER}/${HEAD_SHA::7}"
           work="$RUNNER_TEMP/ci-screenshots"
           remote="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
-          if git ls-remote --exit-code --heads "$remote" ci-screenshots >/dev/null; then
+          if git ls-remote --exit-code "$remote" refs/heads/ci-screenshots >/dev/null; then
             git clone --quiet --depth 1 --single-branch --branch ci-screenshots "$remote" "$work"
           else
             git init --quiet --initial-branch ci-screenshots "$work"
