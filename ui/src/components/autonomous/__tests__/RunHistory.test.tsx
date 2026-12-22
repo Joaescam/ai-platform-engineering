@@ -15,7 +15,7 @@
  */
 
 import React from 'react';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 
 // next/link is a server-aware component; Jest renders it fine but we
 // mock it to a plain anchor so we can read the href off the DOM
@@ -37,6 +37,7 @@ jest.mock('lucide-react', () => ({
   ChevronDown: (props: Record<string, unknown>) => <span data-testid="icon-down" {...props} />,
   ChevronRight: (props: Record<string, unknown>) => <span data-testid="icon-right" {...props} />,
   MessageSquare: (props: Record<string, unknown>) => <span data-testid="icon-chat" {...props} />,
+  Send: () => <span />,
 }));
 
 jest.mock('@/components/shared/timeline/MarkdownRenderer', () => ({
@@ -48,16 +49,24 @@ jest.mock('@/components/shared/timeline/MarkdownRenderer', () => ({
 // The component fetches via `autonomousApi.listRuns`; we stub the
 // whole module so each test can hand-tailor the returned runs.
 const mockListRuns = jest.fn();
+const mockOpenChat = jest.fn();
+const mockListChats = jest.fn();
+const mockPush = jest.fn();
+jest.mock('next/navigation', () => ({ useRouter: () => ({ push: mockPush }) }));
 jest.mock('../api', () => ({
   autonomousApi: {
     listRuns: (...args: unknown[]) => mockListRuns(...args),
+    openFollowUpChat: (...args: unknown[]) => mockOpenChat(...args),
+    listFollowUpChats: (...args: unknown[]) => mockListChats(...args),
   },
   AutonomousApiError: class extends Error {
-    status = 0;
-    detail: unknown = null;
+    constructor(public status: number, public detail: unknown, message: string) {
+      super(message);
+    }
   },
 }));
 
+import { AutonomousApiError } from '../api';
 import { RunHistory } from '../RunHistory';
 import type { TaskRun } from '../types';
 
@@ -72,12 +81,16 @@ function makeRun(overrides: Partial<TaskRun> = {}): TaskRun {
     response_preview: 'all good',
     error: null,
     conversation_id: '11111111-1111-1111-1111-111111111111',
+    execution_context_id: 'isolated-run-context',
     ...overrides,
   };
 }
 
 beforeEach(() => {
   mockListRuns.mockReset();
+  mockOpenChat.mockReset();
+  mockListChats.mockReset().mockResolvedValue({});
+  mockPush.mockReset();
 });
 
 afterEach(() => {
@@ -201,5 +214,152 @@ describe('RunHistory webhook results', () => {
     expect(screen.getByText('Response preview')).toBeInTheDocument();
     expect(screen.getByText('Compact preview')).toBeInTheDocument();
     expect(screen.queryByTestId('markdown-renderer')).not.toBeInTheDocument();
+  });
+});
+
+describe('RunHistory manual follow-up chats', () => {
+  it.each(['cron', 'interval', 'webhook'] as const)(
+    'opens a separate chat for either the older or latest %s run',
+    async (triggerType) => {
+      const older = makeRun({ run_id: 'older' });
+      const latest = makeRun({ run_id: 'latest', started_at: '2026-04-20T10:00:00Z' });
+      mockListRuns.mockResolvedValue([older, latest]);
+      mockOpenChat.mockImplementation(async (_taskId, runId) => ({ conversation_id: runId + '-chat' }));
+      render(<RunHistory taskId="t-1" triggerType={triggerType} allowFollowUp />);
+      fireEvent.click(await screen.findByText('older'));
+      fireEvent.click(screen.getByText('latest'));
+      expect(screen.queryByRole('textbox')).toBeNull();
+      const buttons = screen.getAllByRole('button', { name: 'Continue this run' });
+      expect(buttons).toHaveLength(2);
+      fireEvent.click(buttons[0]);
+      await waitFor(() => expect(mockOpenChat).toHaveBeenCalledWith('t-1', 'latest'));
+      expect(mockPush).toHaveBeenCalledWith('/chat/latest-chat');
+      fireEvent.click(screen.getByRole('button', { name: 'Continue this run' }));
+      await waitFor(() => expect(mockOpenChat).toHaveBeenCalledWith('t-1', 'older'));
+      expect(mockPush).toHaveBeenCalledWith('/chat/older-chat');
+    },
+  );
+
+  it('renders a persistent link to an existing private follow-up after reload', async () => {
+    mockListRuns.mockResolvedValue([makeRun()]);
+    mockListChats.mockResolvedValue({ 'r-1': 'manual-chat' });
+    render(<RunHistory taskId="t-1" triggerType="webhook" allowFollowUp />);
+    fireEvent.click(await screen.findByText('r-1'));
+    expect(await screen.findByRole('link', { name: 'Open manual follow-up' })).toHaveAttribute('href', '/chat/manual-chat');
+    expect(mockOpenChat).not.toHaveBeenCalled();
+  });
+
+  it('reports branch creation failures and allows retry', async () => {
+    mockListRuns.mockResolvedValue([makeRun()]);
+    mockOpenChat.mockRejectedValueOnce(new Error('Context unavailable')).mockResolvedValueOnce({ conversation_id: 'manual-chat' });
+    render(<RunHistory taskId="t-1" triggerType="webhook" allowFollowUp />);
+    fireEvent.click(await screen.findByText('r-1'));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue this run' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Context unavailable');
+    expect(mockPush).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Continue this run' }));
+    await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/chat/manual-chat'));
+  });
+
+  it.each([
+    { status: 'running' as const },
+    { status: 'pending' as const },
+    { execution_context_id: null },
+  ])('does not offer continuation for an unfinished or context-less run: %s', async (overrides) => {
+    mockListRuns.mockResolvedValue([makeRun(overrides)]);
+    render(<RunHistory taskId="t-1" triggerType="cron" allowFollowUp />);
+    fireEvent.click(await screen.findByText('r-1'));
+    expect(screen.queryByRole('button', { name: 'Continue this run' })).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+  });
+});
+
+describe('RunHistory background refresh', () => {
+  it.each([401, 403, 404])('clears previously visible runs after HTTP %i', async status => {
+    const denial = new AutonomousApiError(status, null, 'Unavailable');
+    mockListRuns.mockResolvedValueOnce([makeRun()]).mockRejectedValueOnce(denial);
+    jest.useFakeTimers();
+    render(<RunHistory taskId="t-1" />);
+    fireEvent.click(await screen.findByText('r-1'));
+    expect(screen.getByText('all good')).toBeInTheDocument();
+
+    await act(async () => { jest.advanceTimersByTime(5000); });
+
+    expect(screen.getByText('Unavailable')).toBeInTheDocument();
+    expect(screen.queryByText('r-1')).not.toBeInTheDocument();
+    expect(screen.queryByText('all good')).not.toBeInTheDocument();
+  });
+
+  it('keeps loaded and expanded runs visible after a failed poll and recovers on the next poll', async () => {
+    const firstRun = makeRun({ run_id: 'run-1' });
+    const secondRun = makeRun({
+      run_id: 'run-2',
+      response_preview: 'second result',
+    });
+
+    mockListRuns
+      .mockResolvedValueOnce([firstRun])
+      .mockRejectedValueOnce(new Error('Temporary network failure'))
+      .mockResolvedValue([firstRun, secondRun]);
+
+    // Enable fake timers before the component creates its polling interval.
+    jest.useFakeTimers();
+
+    render(<RunHistory taskId="t-1" />);
+
+    // Initial request succeeds.
+    fireEvent.click(await screen.findByText('run-1'));
+
+    expect(screen.getByText('all good')).toBeInTheDocument();
+
+    // The first background poll fails.
+    await act(async () => {
+      jest.advanceTimersByTime(5000);
+    });
+
+    expect(mockListRuns).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('run-1')).toBeInTheDocument();
+    expect(screen.getByText('all good')).toBeInTheDocument();
+    expect(screen.getByText('Failed to load run history')).toBeInTheDocument();
+
+    // The next background poll succeeds.
+    await act(async () => {
+      jest.advanceTimersByTime(5000);
+    });
+
+    expect(mockListRuns).toHaveBeenCalledTimes(3);
+    expect(screen.getByText('run-1')).toBeInTheDocument();
+    expect(screen.getByText('run-2')).toBeInTheDocument();
+    expect(screen.getByText('all good')).toBeInTheDocument();
+    expect(screen.queryByText('Failed to load run history')).not.toBeInTheDocument();
+  });
+});
+
+describe('RunHistory initial loading', () => {
+  it('shows an error when the initial run history request fails', async () => {
+    mockListRuns.mockRejectedValueOnce(new Error('Network unavailable'));
+
+    render(<RunHistory taskId="t-1" />);
+
+    expect(
+      await screen.findByText('Failed to load run history')
+    ).toBeInTheDocument();
+
+    expect(screen.queryByText('No runs yet. Trigger the task to generate history.')).not.toBeInTheDocument();
+    expect(screen.queryByText('run-1')).not.toBeInTheDocument();
+  });
+});
+
+describe('RunHistory empty state', () => {
+  it('shows the empty message when the initial request succeeds with no runs', async () => {
+    mockListRuns.mockResolvedValueOnce([]);
+
+    render(<RunHistory taskId="t-1" />);
+
+    expect(
+      await screen.findByText('No runs yet. Trigger the task to generate history.')
+    ).toBeInTheDocument();
+
+        expect(screen.queryByText('Failed to load run history')).not.toBeInTheDocument();
   });
 });

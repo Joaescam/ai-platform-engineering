@@ -1,18 +1,26 @@
 /**
  * Server-side API route for submitting user feedback.
  *
- * Single entry-point for ALL feedback (web UI + Slack). Every submission:
+ * Feedback from browser chat, Slack, and Webex.
  *   1. Writes to the unified `feedback` MongoDB collection (always)
  *   2. Sends scores to Langfuse (when configured)
  *
  * @see https://langfuse.com/docs/observability/features/user-feedback
  */
 
-import { authOptions } from "@/lib/auth-config";
-import { getCollection,isMongoDBConfigured } from "@/lib/mongodb";
+import { ApiError, requireRbacPermission } from "@/lib/api-middleware";
+import { DEV_AUTH_SUBJECT } from "@/lib/auth/dev-auth-provider";
+import { opaqueSecretDigest } from "@/lib/auth/opaque-secret";
+import { getCollection, isMongoDBConfigured } from "@/lib/mongodb";
+import { queueFeedbackSuggestion, resolveSlackFeedback, resolveWebCorrection, resolveWebexFeedback } from "@/lib/feedback-suggestions.server";
+import { redactPlatformText } from "@/lib/platform-resource-state.server";
+import { DISLIKE_REASONS } from "@/types/agent-suggestion";
+import { isSlackConnector } from "@/lib/slack-connector.server";
 import { Langfuse } from "langfuse";
-import { getServerSession } from "next-auth";
-import { NextRequest,NextResponse } from "next/server";
+import { ObjectId } from "mongodb";
+import { NextRequest, NextResponse } from "next/server";
+
+import { authenticateChatStreamRequest } from "../v1/chat/_stream-auth";
 
 // Langfuse configuration from environment variables (server-side only)
 const LANGFUSE_SECRET_KEY = process.env.LANGFUSE_SECRET_KEY;
@@ -43,10 +51,10 @@ const getLangfuseClient = (): Langfuse | null => {
   return langfuseClient;
 };
 
-// Valid feedback values (superset of web + Slack)
+// The bot and browser clients share the rating vocabulary.
 const VALID_FEEDBACK_VALUES = [
   "thumbs_up", "thumbs_down",
-  "wrong_answer", "needs_detail", "too_verbose", "retry", "other",
+  "wrong_answer", "needs_detail", "too_verbose", "retry", "other", "thread_correction",
 ];
 
 // Request body interface
@@ -59,9 +67,12 @@ interface FeedbackRequest {
   reason?: string;
   additionalFeedback?: string;
   conversationId?: string;
-  /** Source client: "web" (default) or "slack" */
-  source?: "web" | "slack";
-  // Slack-specific context (optional)
+  /** Private review text stays separate from general rating comments. */
+  correctionText?: string;
+  source?: "web" | "slack" | "webex";
+  botId?: string;
+  workspaceId?: string;
+  agentId?: string;
   channelId?: string;
   channelName?: string;
   threadTs?: string;
@@ -76,20 +87,80 @@ interface FeedbackResponse {
   success: boolean;
   message: string;
   langfuseEnabled?: boolean;
+  suggestionQueued?: boolean;
+  suggestionRetryable?: boolean;
+}
+
+async function authenticateFeedbackRequest(request: NextRequest) {
+  const auth = await authenticateChatStreamRequest(request);
+  if (auth instanceof NextResponse) return auth;
+
+  const session = auth.authenticatedUser?.session;
+  if (!session || !auth.subject || auth.subject === DEV_AUTH_SUBJECT) {
+    return NextResponse.json({ success: false, message: "Sign in to submit feedback" }, { status: 401 });
+  }
+
+  const slack = isSlackConnector(session);
+  if (auth.isServiceAccount && !slack) {
+    return NextResponse.json({ success: false, message: "This service cannot submit feedback" }, { status: 403 });
+  }
+  const webex = session.authMethod === "bearer" && !session.isServiceAccount && session.isAuthorized === true &&
+    session.authorizedParty === (process.env.KEYCLOAK_WEBEX_BOT_CLIENT_ID?.trim() || "caipe-webex-bot");
+  return { auth, session, slack, webex };
+}
+
+function allowsLegacySlackRequest(request: NextRequest, rejection: NextResponse): boolean {
+  const requireAuth = process.env.FEEDBACK_REQUIRE_SLACK_AUTH;
+  return (requireAuth === undefined || requireAuth === "false")
+    && rejection.status === 401
+    && !request.headers.has("authorization")
+    && !request.headers.has("cookie")
+    && !request.headers.has("origin")
+    && !request.headers.has("sec-fetch-site");
+}
+
+// Older browser clients also copy the correction into additionalFeedback.
+// Keep free text out of ratings even when no suggestion can be queued.
+function ratingComment(body: FeedbackRequest, source: FeedbackRequest["source"]): string | null {
+  if (source === "web" && body.correctionText) {
+    return body.reason && DISLIKE_REASONS.includes(body.reason) ? body.reason : null;
+  }
+  if (source === "webex" || (source === "slack" && (body.workspaceId || body.value === "thread_correction"))) {
+    return null;
+  }
+  const text = [body.reason, body.additionalFeedback].filter(Boolean).join(": ");
+  return text ? redactPlatformText(text) : null;
 }
 
 /**
  * POST /api/feedback
  * Submit user feedback for a message — writes to MongoDB + Langfuse
  */
-export async function POST(request: NextRequest): Promise<NextResponse<FeedbackResponse>> {
+export async function POST(request: NextRequest): Promise<NextResponse> {
   try {
-    // Get user session for logging/attribution
-    const session = await getServerSession(authOptions);
-    // Parse body first so we can use body.userEmail as fallback (Slack callers
-    // resolve the email from the Slack user profile and pass it explicitly).
-    const body: FeedbackRequest = await request.json();
-    const userEmail = session?.user?.email || body.userEmail || "anonymous";
+    const authentication = await authenticateFeedbackRequest(request);
+    if (authentication instanceof NextResponse && !allowsLegacySlackRequest(request, authentication)) {
+      return authentication;
+    }
+    const caller = authentication instanceof NextResponse ? null : authentication;
+    if (caller && !caller.slack) await requireRbacPermission(caller.session, "feedback", "submit");
+
+    // Keep the original byte stream for the signed Webex context verifier.
+    const body: FeedbackRequest = await (caller?.webex ? request.clone() : request).json().catch(() => null);
+    // Clients send a flat record of strings and nullable optional fields.
+    // MongoDB selectors must never contain user-supplied objects or arrays.
+    if (!body || typeof body !== "object" || Array.isArray(body) ||
+        Object.values(body).some(value => value !== null && typeof value !== "string")) {
+      return NextResponse.json({ success: false, message: "Invalid feedback fields" }, { status: 400 });
+    }
+    if (authentication instanceof NextResponse && body?.source !== "slack") return authentication;
+    const slack = caller?.slack ?? true;
+    const source = slack ? "slack" : caller?.webex ? "webex" : "web";
+    if ((body.source ?? "web") !== source) {
+      return NextResponse.json({ success: false, message: "Feedback source is not allowed for this caller" }, { status: 403 });
+    }
+    // Browser attribution always comes from the authenticated user.
+    const userEmail = (slack ? body.userEmail : caller?.auth.email) || null;
 
     // Validate required fields
     if (!body.conversationId && !body.traceId && !body.messageId) {
@@ -106,7 +177,6 @@ export async function POST(request: NextRequest): Promise<NextResponse<FeedbackR
       );
     }
 
-    const source = body.source || "web";
     const rating = body.feedbackType === "like" ? "positive" : "negative";
     // Granular value: use explicit value if valid, else derive from feedbackType
     const scoreValue =
@@ -114,23 +184,55 @@ export async function POST(request: NextRequest): Promise<NextResponse<FeedbackR
         ? body.value
         : body.feedbackType === "like" ? "thumbs_up" : "thumbs_down";
 
-    // Combine reason + additional feedback into a single comment
-    const commentParts: string[] = [];
-    if (body.reason) commentParts.push(body.reason);
-    if (body.additionalFeedback) commentParts.push(body.additionalFeedback);
-    const comment = commentParts.length > 0 ? commentParts.join(": ") : null;
+    const comment = ratingComment(body, source);
+    const webCorrectionText = isMongoDBConfigured && source === "web" && body.feedbackType === "dislike" &&
+      body.conversationId && body.messageId && typeof body.correctionText === "string"
+      ? body.correctionText.trim()
+      : "";
 
-    // Priority for Langfuse traceId: conversationId > traceId > messageId
-    const langfuseTraceId = body.conversationId || body.traceId || body.messageId;
+    let correction = null;
+    let suggestionQueued = false;
+    let suggestionRetryable = false;
+    let feedbackSaved = false;
+    let feedbackAlreadySaved = false;
+    let webexDirect: boolean | undefined;
+    if (caller?.webex) {
+      if (!isMongoDBConfigured) throw new ApiError("Webex feedback requires stored conversations", 503);
+      const verified = await resolveWebexFeedback(request, body, caller.auth);
+      body.conversationId = verified.conversationId;
+      body.userId = caller.auth.subject;
+      webexDirect = verified.direct;
+      correction = verified.suggestion;
+    } else if (caller && !caller.slack && isMongoDBConfigured && body.correctionText) {
+      correction = await resolveWebCorrection(body, caller.auth);
+    } else if (caller?.slack && isMongoDBConfigured && body.workspaceId && body.agentId) {
+      try {
+        const verified = await resolveSlackFeedback(body);
+        if (verified) body.conversationId = verified.conversationId;
+        correction = verified?.suggestion ?? null;
+      } catch {
+        console.warn("[Feedback API] Could not verify the Slack suggestion route");
+      }
+    }
+
+    // A conversation is a Langfuse session: the agent runtime uses the
+    // conversation ID as the session ID, while trace IDs are generated by the
+    // tracer. Score the session when it is known, otherwise the given trace.
+    const langfuseTraceId = body.traceId || body.messageId;
+    const langfuseScoreTarget: { sessionId: string } | { traceId: string } | null =
+      body.conversationId
+        ? { sessionId: body.conversationId }
+        : langfuseTraceId
+          ? { traceId: langfuseTraceId }
+          : null;
 
     console.log("[Feedback API] Received feedback:", {
-      langfuseTraceId,
+      langfuseScoreTarget,
       messageId: body.messageId,
       feedbackType: body.feedbackType,
       value: scoreValue,
       source,
-      reason: body.reason,
-      userEmail,
+      hasComment: Boolean(comment),
       conversationId: body.conversationId,
       timestamp: new Date().toISOString(),
     });
@@ -145,12 +247,16 @@ export async function POST(request: NextRequest): Promise<NextResponse<FeedbackR
         // actions update the initial thumbs_down rather than duplicating,
         // while still allowing different users (or the same user on different
         // bot replies in the same thread) to each have their own feedback doc.
-        if (source === "slack" && body.threadTs && body.userId) {
+        if (source !== "web" && body.threadTs && body.userId) {
           await feedbackColl.updateOne(
             {
               message_id: body.messageId || body.threadTs,
               user_id: body.userId,
-              source: "slack",
+              source,
+              // Legacy callers can choose both IDs. Keep their upserts separate
+              // from authenticated ratings and all unmarked historical rows.
+              ...(slack && { legacy_slack: caller ? { $ne: true } : true }),
+              ...(source === "webex" && { conversation_id: body.conversationId }),
             },
             {
               $set: {
@@ -158,29 +264,32 @@ export async function POST(request: NextRequest): Promise<NextResponse<FeedbackR
                 rating,
                 value: scoreValue,
                 comment,
-                user_email: userEmail !== "anonymous" ? userEmail : null,
-                conversation_id: body.conversationId || `slack-${body.threadTs}`,
+                user_email: userEmail,
+                ...(body.conversationId && { conversation_id: body.conversationId }),
                 channel_id: body.channelId || null,
-                channel_name: body.channelName || null,
+                ...(source === "webex" && { webex_is_direct: webexDirect }),
+                channel_name: slack ? body.channelName || null : null,
                 thread_ts: body.threadTs,
-                slack_permalink: body.slackPermalink || null,
+                slack_permalink: caller?.slack ? body.slackPermalink || null : null,
                 updated_at: now,
               },
               $setOnInsert: {
+                ...(!body.conversationId && { conversation_id: `slack-${body.threadTs}` }),
                 created_at: now,
               },
             },
             { upsert: true },
           );
         } else {
-          await feedbackColl.insertOne({
+          const feedback = {
             trace_id: body.traceId || null,
             source,
+            ...(slack && !caller && { legacy_slack: true }),
             rating,
             value: scoreValue,
             comment,
             user_email: userEmail,
-            user_id: body.userId || null,
+            user_id: slack ? body.userId || null : caller?.auth.subject,
             message_id: body.messageId || null,
             conversation_id: body.conversationId || null,
             channel_id: null,
@@ -188,31 +297,59 @@ export async function POST(request: NextRequest): Promise<NextResponse<FeedbackR
             thread_ts: null,
             slack_permalink: null,
             created_at: now,
-          });
+          };
+          if (webCorrectionText) {
+            // Identical retries share a rating, including concurrent attempts after a queue failure.
+            const digest = opaqueSecretDigest(JSON.stringify([
+              source, caller?.auth.subject, body.conversationId, body.messageId, scoreValue, comment, webCorrectionText,
+            ]));
+            const result = await feedbackColl.updateOne(
+              { _id: new ObjectId(digest.slice(0, 24)) },
+              { $setOnInsert: feedback },
+              { upsert: true },
+            );
+            feedbackAlreadySaved = result.upsertedCount === 0;
+          } else {
+            await feedbackColl.insertOne(feedback);
+          }
         }
+        feedbackSaved = true;
       } catch (err) {
-        console.warn("[Feedback API] Failed to write to MongoDB feedback collection:", err);
+        console.warn("[Feedback API] Failed to write to MongoDB feedback collection", err instanceof Error ? err.name : "unknown");
+      }
+    }
+
+    if (feedbackSaved && correction && caller) {
+      try {
+        suggestionQueued = await queueFeedbackSuggestion(correction, caller.auth);
+      } catch {
+        suggestionRetryable = true;
+        console.warn("[Feedback API] Could not queue a suggestion for saved feedback");
       }
     }
 
     // ── 2. Send to Langfuse ─────────────────────────────────────────
+    // A scoped Slack thumb can be scored on its own. A written correction
+    // needs a durable feedback record before we acknowledge or score it.
+    const reviewContext = Boolean(caller && (caller.webex || (caller.slack ? body.workspaceId : body.correctionText)));
+    const needsStorage = reviewContext && (!caller?.slack || Boolean(body.reason?.trim()));
     const langfuse = getLangfuseClient();
     let langfuseEnabled = false;
 
-    if (langfuse && langfuseTraceId) {
+    if (langfuse && langfuseScoreTarget && !feedbackAlreadySaved && (!needsStorage || feedbackSaved)) {
       const metadata: Record<string, string> = {
-        user_email: userEmail,
         source,
       };
+      if (userEmail) metadata.user_email = userEmail;
       if (body.messageId) metadata.message_id = body.messageId;
       if (body.conversationId) metadata.session_id = body.conversationId;
 
-      // Score 1: Source-specific score ("all web" or channel-specific for Slack)
+      // Web and Webex each have a separate aggregate. Slack can also score a channel.
       const sourceScopeName = source === "slack"
         ? (body.channelName || "all slack channels")
-        : "all web";
+        : source === "webex" ? "all webex" : "all web";
       langfuse.score({
-        traceId: langfuseTraceId,
+        ...langfuseScoreTarget,
         name: sourceScopeName,
         value: scoreValue,
         dataType: "CATEGORICAL",
@@ -223,7 +360,7 @@ export async function POST(request: NextRequest): Promise<NextResponse<FeedbackR
       // Score 2 (Slack only): Aggregated score for all Slack channels
       if (source === "slack" && sourceScopeName !== "all slack channels") {
         langfuse.score({
-          traceId: langfuseTraceId,
+          ...langfuseScoreTarget,
           name: "all slack channels",
           value: scoreValue,
           dataType: "CATEGORICAL",
@@ -232,9 +369,9 @@ export async function POST(request: NextRequest): Promise<NextResponse<FeedbackR
         });
       }
 
-      // Score 3: Aggregated score across all clients (Slack + Web)
+      // Aggregate across all clients.
       langfuse.score({
-        traceId: langfuseTraceId,
+        ...langfuseScoreTarget,
         name: "all",
         value: scoreValue,
         dataType: "CATEGORICAL",
@@ -246,28 +383,36 @@ export async function POST(request: NextRequest): Promise<NextResponse<FeedbackR
         await langfuse.flushAsync();
         langfuseEnabled = true;
         console.log("[Feedback API] Feedback sent to Langfuse:", {
-          traceId: langfuseTraceId,
+          ...langfuseScoreTarget,
           scoreValue,
-          comment,
+          hasComment: Boolean(comment),
         });
       } catch (flushErr) {
-        console.error("[Feedback API] Langfuse flush failed:", flushErr);
+        console.error("[Feedback API] Langfuse flush failed", flushErr instanceof Error ? flushErr.name : "unknown");
         // langfuseEnabled stays false — caller sees the failure
       }
     }
 
-    return NextResponse.json({
+    if (reviewContext && !feedbackSaved && !langfuseEnabled) {
+      return NextResponse.json({ success: false, message: "Could not save feedback" }, { status: 503 });
+    }
+    return NextResponse.json<FeedbackResponse>({
       success: true,
+      ...(reviewContext && { suggestionQueued }),
+      ...(source === "web" && reviewContext && !suggestionQueued && { suggestionRetryable }),
       message: "Feedback submitted successfully",
       langfuseEnabled,
     });
   } catch (error) {
-    console.error("[Feedback API] Error processing feedback:", error);
+    if (error instanceof ApiError) {
+      return NextResponse.json({ success: false, message: error.message }, { status: error.statusCode });
+    }
+    console.error("[Feedback API] Error processing feedback:", error instanceof Error ? error.name : "unknown");
 
     return NextResponse.json(
       {
         success: false,
-        message: error instanceof Error ? error.message : "Failed to submit feedback",
+        message: "Failed to submit feedback",
       },
       { status: 500 }
     );
@@ -278,9 +423,12 @@ export async function POST(request: NextRequest): Promise<NextResponse<FeedbackR
  * GET /api/feedback
  * Check if Langfuse feedback is enabled
  */
-export async function GET(): Promise<NextResponse> {
+export async function GET(request: NextRequest): Promise<NextResponse> {
+  const caller = await authenticateFeedbackRequest(request);
+  if (caller instanceof NextResponse) return caller;
+
   return NextResponse.json({
     enabled: isLangfuseConfigured(),
     host: LANGFUSE_HOST ? new URL(LANGFUSE_HOST).hostname : null,
-  });
+  }, { headers: { "Cache-Control": "private, no-store" } });
 }

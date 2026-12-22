@@ -29,6 +29,8 @@ Backstage) receive pre-correlated events without duplicating logic.
 import logging
 from typing import Any
 
+from dynamic_agents.services.platform_mcp import PLATFORM_NATIVE_TOOL_NAMES
+
 logger = logging.getLogger(__name__)
 
 # Max chars of tool result content to send to the frontend.
@@ -73,6 +75,16 @@ def normalize_tool_message_content(content: Any) -> str:
                     parts.append(text)
         return "".join(parts)
     return ""
+
+
+def tool_result_was_rejected(message: Any) -> bool:
+    if getattr(message, "additional_kwargs", {}).get("harness_tool_completed"):
+        return False
+    content = normalize_tool_message_content(getattr(message, "content", ""))
+    if getattr(message, "name", None) in PLATFORM_NATIVE_TOOL_NAMES:
+        # A platform validation error or prompt may contain "rejected".
+        return content.startswith("User rejected the tool call for ")
+    return "rejected" in content.lower()
 
 
 class LangGraphStreamHelper:
@@ -184,7 +196,7 @@ class LangGraphStreamHelper:
         first = namespace[0]
         if first in self._namespace_mapping:
             # Replace with correlated tool_call_id
-            correlated = (self._namespace_mapping[first],) + namespace[1:]
+            correlated = tuple(self._namespace_mapping.get(part, part) for part in namespace)
             logger.debug(f"[sse:correlate] {first} → {self._namespace_mapping[first]}")
             return correlated
         else:
@@ -194,13 +206,22 @@ class LangGraphStreamHelper:
             )
             return ()
 
-    def accumulate_content(self, content: str) -> None:
-        """Append a content chunk to the buffer."""
-        self._content_chunks.append(content)
+    @staticmethod
+    def normalize_remote_output(data: Any, namespace: tuple[str, ...]) -> tuple[Any, tuple[str, ...]]:
+        """Attach a compiled remote agent's progress to its enclosing task call."""
+        if isinstance(data, dict) and data.get("type") == "remote_agent_output" and namespace:
+            return {"type": "tool_output", "tool_call_id": namespace[-1], "result": data["result"]}, namespace[:-1]
+        return data, namespace
 
-    def reset_accumulated_content(self) -> None:
-        """Mark the current position as a tool boundary."""
-        self._last_tool_start_pos = len(self._content_chunks)
+    def accumulate_content(self, content: str, namespace: tuple[str, ...] = ()) -> None:
+        """Keep the supervisor's answer separate from streamed subagent text."""
+        if not namespace:
+            self._content_chunks.append(content)
+
+    def reset_accumulated_content(self, namespace: tuple[str, ...] = ()) -> None:
+        """Only supervisor tool calls delimit its answer and thinking."""
+        if not namespace:
+            self._last_tool_start_pos = len(self._content_chunks)
 
     def get_accumulated_content(self) -> str:
         """Return content after the last tool call (the final answer)."""

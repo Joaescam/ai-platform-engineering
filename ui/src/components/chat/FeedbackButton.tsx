@@ -1,14 +1,16 @@
 "use client";
 
-import { ReportProblemDialog } from "@/components/ticket/ReportProblemDialog";
 import { Button } from "@/components/ui/button";
-import { Dialog,DialogContent,DialogTitle,DialogTrigger } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Textarea } from "@/components/ui/textarea";
 import { getConfig } from "@/lib/config";
-import { submitFeedback } from "@/lib/langfuse";
+import { submitFeedback, type FeedbackRequest } from "@/lib/langfuse";
+import { getStorageMode } from "@/lib/storage-config";
 import { cn } from "@/lib/utils";
-import { AnimatePresence,motion } from "framer-motion";
-import { AlertTriangle,Loader2,ThumbsDown,ThumbsUp } from "lucide-react";
-import React,{ useState } from "react";
+import { DISLIKE_REASONS } from "@/types/agent-suggestion";
+import { Loader2, ThumbsDown, ThumbsUp } from "lucide-react";
+import { type MouseEvent, useId, useRef, useState } from "react";
 
 export type FeedbackType = "like" | "dislike" | null;
 
@@ -32,9 +34,45 @@ interface FeedbackButtonProps {
   disabled?: boolean;
 }
 
-// Feedback reasons matching agent-forge
 const LIKE_REASONS = ["Very Helpful", "Accurate", "Simplified My Task", "Other"];
-const DISLIKE_REASONS = ["Inaccurate", "Poorly Formatted", "Incomplete", "Off-topic", "Other"];
+const MAX_CORRECTION_LENGTH = 3000;
+const SUBMIT_ERROR = "Could not submit feedback. Please try again.";
+
+type Rating = Pick<FeedbackRequest, "feedbackType" | "reason" | "additionalFeedback" | "correctionText">;
+
+function RatingReasons({
+  reasons,
+  selected,
+  disabled,
+  onSelect,
+}: {
+  reasons: string[];
+  selected?: string;
+  disabled: boolean;
+  onSelect: (reason: string) => void;
+}) {
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {reasons.map((reason) => (
+        <button
+          type="button"
+          key={reason}
+          aria-pressed={selected === reason}
+          disabled={disabled}
+          onClick={() => onSelect(reason)}
+          className={cn(
+            "rounded-full px-3 py-1 text-xs font-medium transition-all disabled:opacity-50",
+            selected === reason
+              ? "bg-primary text-primary-foreground"
+              : "bg-muted text-muted-foreground hover:bg-muted/80",
+          )}
+        >
+          {reason}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 export function FeedbackButton({
   messageId,
@@ -45,269 +83,249 @@ export function FeedbackButton({
   onFeedbackSubmit,
   disabled = false,
 }: FeedbackButtonProps) {
-  const [additionalFeedback, setAdditionalFeedback] = useState("");
+  const [positiveOpen, setPositiveOpen] = useState(false);
+  const [negativeOpen, setNegativeOpen] = useState(false);
+  const [positiveComment, setPositiveComment] = useState("");
+  const [negativeReason, setNegativeReason] = useState("");
+  const [correction, setCorrection] = useState("");
+  const [correctionNeedsRetry, setCorrectionNeedsRetry] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [reportDialogOpen, setReportDialogOpen] = useState(false);
-  const [isSubmittingCombo, setIsSubmittingCombo] = useState(false);
-
-  const reportProblemEnabled = getConfig("reportProblemEnabled");
-  const ticketEnabled = getConfig("ticketEnabled");
-  const ticketProvider = getConfig("ticketProvider");
-
-  const handleThumbClick = (type: FeedbackType, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (disabled) return;
-
-    // If same type clicked, deselect (clear feedback)
-    if (feedback?.type === type) {
-      onFeedbackChange?.({
-        type: null,
-        showFeedbackOptions: false,
-        submitted: false,
-        reason: undefined,
-        additionalFeedback: undefined,
-      });
-      setDialogOpen(false);
-    } else {
-      // New selection or changing feedback - open dialog for reason selection
-      onFeedbackChange?.({
-        type,
-        showFeedbackOptions: true,
-        submitted: false,
-        reason: undefined,
-        additionalFeedback: undefined,
-      });
-      setDialogOpen(true);
-    }
-  };
-
-  const handleReasonClick = (reason: string) => {
-    onFeedbackChange?.({
-      ...feedback,
-      type: feedback?.type || null,
-      reason,
-      showFeedbackOptions: true,
-    });
-
-    // Clear additional feedback if not "Other"
-    if (reason !== "Other") {
-      setAdditionalFeedback("");
-    }
-  };
-
-  const handleSubmitFeedback = async () => {
-    if (!feedback?.reason || !feedback?.type) return;
-
-    setIsSubmitting(true);
-
-    const finalFeedback: Feedback = {
-      ...feedback,
-      additionalFeedback: feedback.reason === "Other" ? additionalFeedback : undefined,
-      submitted: true,
-      showFeedbackOptions: false,
-    };
-
-    // Send feedback to server-side API (which forwards to Langfuse if configured)
-    await submitFeedback({
-      traceId: traceId || messageId,
-      messageId,
-      feedbackType: feedback.type,
-      reason: feedback.reason,
-      additionalFeedback: feedback.reason === "Other" ? additionalFeedback : undefined,
-      conversationId,
-    });
-
-    onFeedbackChange?.(finalFeedback);
-    await onFeedbackSubmit?.(finalFeedback);
-
-    setIsSubmitting(false);
-    setAdditionalFeedback("");
-    setDialogOpen(false);
-  };
-
-  const handleSubmitAndReport = async () => {
-    if (!feedback?.reason || !feedback?.type) return;
-
-    setIsSubmittingCombo(true);
-
-    const finalFeedback: Feedback = {
-      ...feedback,
-      additionalFeedback: feedback.reason === "Other" ? additionalFeedback : undefined,
-      submitted: true,
-      showFeedbackOptions: false,
-    };
-
-    await submitFeedback({
-      traceId: traceId || messageId,
-      messageId,
-      feedbackType: feedback.type,
-      reason: feedback.reason,
-      additionalFeedback: feedback.reason === "Other" ? additionalFeedback : undefined,
-      conversationId,
-    });
-
-    onFeedbackChange?.(finalFeedback);
-    await onFeedbackSubmit?.(finalFeedback);
-
-    setIsSubmittingCombo(false);
-    setAdditionalFeedback("");
-    setDialogOpen(false);
-
-    setReportDialogOpen(true);
-  };
+  const [submitError, setSubmitError] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const submittingRef = useRef(false);
+  const negativeTriggerRef = useRef<HTMLButtonElement>(null);
+  const negativeTitleRef = useRef<HTMLHeadingElement>(null);
+  const negativeTitleId = useId();
+  const correctionId = useId();
+  const disclosureId = useId();
 
   const isLiked = feedback?.type === "like";
   const isDisliked = feedback?.type === "dislike";
-  const reasons = isLiked ? LIKE_REASONS : DISLIKE_REASONS;
-  const showOtherInput = feedback?.reason === "Other";
+  const inputsDisabled = disabled || isSubmitting;
+  const correctionText = correction.trim();
+  const canRouteCorrection = getStorageMode() === "mongodb";
+
+  const handlePositiveClick = (event: MouseEvent) => {
+    event.stopPropagation();
+    if (disabled || submittingRef.current) return;
+    setNegativeOpen(false);
+    setPositiveOpen(!isLiked);
+    setPositiveComment("");
+    setSubmitError("");
+    setConfirmation("");
+    onFeedbackChange?.({
+      type: isLiked ? null : "like",
+      showFeedbackOptions: !isLiked,
+      submitted: false,
+    });
+  };
+
+  const handleNegativeOpenChange = (open: boolean) => {
+    if (submittingRef.current) return;
+    if (open && disabled) return;
+    if (open && isDisliked && !correctionNeedsRetry) {
+      setConfirmation("");
+      onFeedbackChange?.({ type: null, submitted: false, showFeedbackOptions: false });
+      return;
+    }
+    setNegativeOpen(open);
+    setSubmitError("");
+  };
+
+  const submitRating = async (rating: Rating) => {
+    if (disabled || submittingRef.current) return;
+    submittingRef.current = true;
+    setIsSubmitting(true);
+    setSubmitError("");
+    try {
+      const result = await submitFeedback({ traceId: traceId || messageId, messageId, conversationId, ...rating });
+      if (!result.success) throw new Error(result.message || SUBMIT_ERROR);
+
+      const finalFeedback: Feedback = {
+        type: rating.feedbackType,
+        reason: rating.reason,
+        additionalFeedback: rating.additionalFeedback,
+        submitted: true,
+        showFeedbackOptions: false,
+      };
+      onFeedbackChange?.(finalFeedback);
+      await onFeedbackSubmit?.(finalFeedback);
+
+      if (rating.feedbackType === "dislike") {
+        if (rating.correctionText && result.suggestionQueued !== true && result.suggestionRetryable !== false) {
+          setCorrectionNeedsRetry(true);
+          setConfirmation("Feedback saved. The correction couldn’t be queued for review.");
+          return;
+        }
+        setConfirmation(!rating.correctionText
+          ? "Feedback saved."
+          : result.suggestionQueued
+            ? "Feedback sent. We’ll draft a suggestion for the agent owner."
+            : "Feedback saved. No new suggestion was queued for this reply.");
+        setCorrectionNeedsRetry(false);
+        setCorrection("");
+        setNegativeReason("");
+        setNegativeOpen(false);
+        requestAnimationFrame(() => negativeTriggerRef.current?.focus());
+      } else {
+        setPositiveComment("");
+        setPositiveOpen(false);
+      }
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : SUBMIT_ERROR);
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
+    }
+  };
 
   return (
-    <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-      <DialogTrigger asChild>
-        <div className="flex items-center gap-1">
-          {/* Thumbs Up Button */}
-          <Button
-            variant="ghost"
-            size="icon"
-            className={cn(
-              "h-7 w-7 hover:bg-muted",
-              isLiked
-                ? "text-green-500 hover:text-green-600"
-                : "text-muted-foreground hover:text-foreground"
-            )}
-            disabled={disabled}
-            onClick={(e) => handleThumbClick("like", e)}
-            title="Helpful"
-          >
-            <ThumbsUp className={cn("h-3.5 w-3.5", isLiked && "fill-current")} />
-          </Button>
-
-          {/* Thumbs Down Button */}
-          <Button
-            variant="ghost"
-            size="icon"
-            className={cn(
-              "h-7 w-7 hover:bg-muted",
-              isDisliked
-                ? "text-red-500 hover:text-red-600"
-                : "text-muted-foreground hover:text-foreground"
-            )}
-            disabled={disabled}
-            onClick={(e) => handleThumbClick("dislike", e)}
-            title="Not helpful"
-          >
-            <ThumbsDown className={cn("h-3.5 w-3.5", isDisliked && "fill-current")} />
-          </Button>
-        </div>
-      </DialogTrigger>
-
-      <DialogContent className="p-5 max-w-xs overflow-hidden">
-        <DialogTitle className="sr-only">
-          {isLiked ? "Positive Feedback" : "Negative Feedback"}
-        </DialogTitle>
-
-        <div className="text-xs text-muted-foreground mb-3">
-          {isLiked ? "What did you like?" : "What went wrong?"}
-        </div>
-
-        {/* Reason Chips */}
-        <div className="flex flex-wrap gap-1.5 mb-3">
-          {reasons.map((reason) => (
-            <button
-              key={reason}
-              onClick={() => handleReasonClick(reason)}
-              className={cn(
-                "px-3 py-1 rounded-full text-xs font-medium transition-all",
-                feedback?.reason === reason
-                  ? "bg-primary text-primary-foreground"
-                  : "bg-muted text-muted-foreground hover:bg-muted/80"
-              )}
-            >
-              {reason}
-            </button>
-          ))}
-        </div>
-
-        {/* Additional Feedback Text Area (for "Other") */}
-        <AnimatePresence>
-          {showOtherInput && (
-            <motion.div
-              initial={{ opacity: 0, height: 0 }}
-              animate={{ opacity: 1, height: "auto" }}
-              exit={{ opacity: 0, height: 0 }}
-              className="mb-3"
-            >
-              <textarea
-                value={additionalFeedback}
-                onChange={(e) => setAdditionalFeedback(e.target.value)}
-                placeholder="Provide additional feedback"
-                className="w-full h-20 px-3 py-2 text-sm bg-muted/50 border border-border rounded-lg resize-none focus:outline-none focus:ring-2 focus:ring-primary/50"
-              />
-            </motion.div>
+    <div className="flex min-w-0 items-center gap-1">
+      <Dialog open={positiveOpen} onOpenChange={setPositiveOpen}>
+        <Button
+          variant="ghost"
+          size="icon"
+          className={cn(
+            "h-7 w-7 hover:bg-muted",
+            isLiked
+              ? "text-green-500 hover:text-green-600"
+              : "text-muted-foreground hover:text-foreground",
           )}
-        </AnimatePresence>
+          disabled={inputsDisabled}
+          onClick={handlePositiveClick}
+          aria-pressed={isLiked}
+          title="Helpful"
+        >
+          <ThumbsUp className={cn("h-3.5 w-3.5", isLiked && "fill-current")} />
+        </Button>
 
-        <p className="text-[10px] text-muted-foreground/60 mb-2 text-center break-words">
-          Feedback is shared with your platform engineering team to help improve the experience.
-        </p>
-
-        {/* Submit Buttons */}
-        <div className="space-y-2">
-          <Button
-            size="sm"
-            onClick={handleSubmitFeedback}
-            disabled={!feedback?.reason || isSubmitting || isSubmittingCombo}
-            className="w-full gap-2"
-          >
-            {isSubmitting && <Loader2 className="h-3 w-3 animate-spin" />}
-            Submit Feedback
-          </Button>
-
-          {ticketEnabled && isDisliked && (
+        <DialogContent className="max-w-xs overflow-hidden p-5">
+          <DialogTitle className="sr-only">Positive Feedback</DialogTitle>
+          <div className="space-y-3">
+            <p className="text-xs text-muted-foreground">What did you like?</p>
+            <RatingReasons
+              reasons={LIKE_REASONS}
+              selected={feedback?.reason}
+              disabled={inputsDisabled}
+              onSelect={(reason) => {
+                onFeedbackChange?.({ ...feedback, type: "like", reason, showFeedbackOptions: true });
+                if (reason !== "Other") setPositiveComment("");
+              }}
+            />
+            {feedback?.reason === "Other" && (
+              <Textarea
+                value={positiveComment}
+                onChange={(event) => setPositiveComment(event.target.value)}
+                placeholder="Provide additional feedback"
+                disabled={inputsDisabled}
+              />
+            )}
+            <DialogDescription className="text-center text-[10px]">
+              Feedback is shared with the {getConfig("appName")} team to help improve the experience.
+            </DialogDescription>
+            {submitError && <p role="alert" className="text-xs text-destructive">{submitError}</p>}
             <Button
               size="sm"
-              variant="outline"
-              onClick={handleSubmitAndReport}
-              disabled={!feedback?.reason || isSubmitting || isSubmittingCombo}
+              onClick={() => {
+                if (!feedback?.reason || feedback.submitted) return;
+                void submitRating({
+                  feedbackType: "like",
+                  reason: feedback.reason,
+                  additionalFeedback: feedback.reason === "Other" ? positiveComment : undefined,
+                });
+              }}
+              disabled={!feedback?.reason || inputsDisabled}
               className="w-full gap-2"
             >
-              {isSubmittingCombo && <Loader2 className="h-3 w-3 animate-spin" />}
-              Submit &amp; Report {ticketProvider === "jira" ? "Jira" : "GitHub"} Issue
+              {isSubmitting && <Loader2 className="h-3 w-3 animate-spin" />}
+              Submit Feedback
             </Button>
-          )}
-        </div>
+          </div>
+        </DialogContent>
+      </Dialog>
 
-        {reportProblemEnabled && isDisliked && (
-          <button
-            type="button"
-            onClick={() => {
-              setDialogOpen(false);
-              setReportDialogOpen(true);
-            }}
-            className="w-full mt-1 flex items-center justify-center gap-1 text-[10px] text-muted-foreground hover:text-foreground transition-colors"
+      <Popover open={negativeOpen} onOpenChange={handleNegativeOpenChange}>
+        <PopoverTrigger asChild>
+          <Button
+            ref={negativeTriggerRef}
+            variant="ghost"
+            size="icon"
+            className={cn(
+              "h-7 w-7 hover:bg-muted",
+              isDisliked || negativeOpen
+                ? "text-red-500 hover:text-red-600"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+            disabled={inputsDisabled}
+            aria-expanded={negativeOpen}
+            aria-haspopup="dialog"
+            aria-pressed={isDisliked}
+            title="Not helpful"
           >
-            <AlertTriangle className="h-3 w-3" />
-            Report a Problem
-          </button>
-        )}
-      </DialogContent>
-
-      {reportProblemEnabled && (
-        <ReportProblemDialog
-          open={reportDialogOpen}
-          onOpenChange={setReportDialogOpen}
-          feedbackContext={
-            feedback?.type && feedback?.reason
-              ? {
-                  reason: feedback.reason,
-                  additionalFeedback: feedback.reason === "Other" ? additionalFeedback : undefined,
-                  feedbackType: feedback.type,
-                }
-              : undefined
-          }
-        />
+            <ThumbsDown className={cn("h-3.5 w-3.5", (isDisliked || negativeOpen) && "fill-current")} />
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent
+          align="start"
+          className="w-80 max-w-[calc(100vw-1rem)] p-3"
+          onOpenAutoFocus={() => negativeTitleRef.current?.focus()}
+        >
+          <div role="dialog" aria-labelledby={negativeTitleId}>
+            <form
+              className="space-y-3"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!negativeReason && !correctionText) return;
+                void submitRating({
+                  feedbackType: "dislike",
+                  reason: negativeReason || "Other",
+                  additionalFeedback: canRouteCorrection ? undefined : correctionText || undefined,
+                  ...(canRouteCorrection && correctionText && { correctionText }),
+                });
+              }}
+            >
+              <h2 id={negativeTitleId} ref={negativeTitleRef} tabIndex={-1} className="text-sm font-medium focus:outline-none">
+                What went wrong?
+              </h2>
+              <RatingReasons
+                reasons={DISLIKE_REASONS}
+                selected={negativeReason}
+                disabled={inputsDisabled}
+                onSelect={(reason) => setNegativeReason(negativeReason === reason ? "" : reason)}
+              />
+              <div className="space-y-1.5">
+                <label htmlFor={correctionId} className="text-xs font-medium">What should be corrected? (optional)</label>
+                <Textarea
+                  id={correctionId}
+                  aria-describedby={disclosureId}
+                  value={correction}
+                  onChange={(event) => setCorrection(event.target.value)}
+                  maxLength={MAX_CORRECTION_LENGTH}
+                  disabled={inputsDisabled}
+                />
+                <p id={disclosureId} className="text-xs text-muted-foreground">
+                  {canRouteCorrection
+                    ? "A written correction goes to the agent owner for private review."
+                    : `Written feedback is shared with the ${getConfig("appName")} team.`}
+                </p>
+              </div>
+              {submitError && <p role="alert" className="text-xs text-destructive">{submitError}</p>}
+              <Button
+                type="submit"
+                size="sm"
+                disabled={inputsDisabled || (!negativeReason && !correctionText)}
+                className="w-full gap-2"
+              >
+                {isSubmitting && <Loader2 className="h-3 w-3 animate-spin" />}
+                {correctionNeedsRetry && correctionText ? "Retry correction" : "Submit Feedback"}
+              </Button>
+            </form>
+          </div>
+        </PopoverContent>
+      </Popover>
+      {confirmation && (
+        <span role="status" className="text-xs text-muted-foreground">{confirmation}</span>
       )}
-    </Dialog>
+    </div>
   );
 }

@@ -773,6 +773,13 @@ export class ProviderConnectionService {
     if (!connection) {
       throw new ApiError("Provider connection was not found", 404, "CREDENTIAL_NOT_FOUND");
     }
+    if (connection.status === "disabled") {
+      throw new ApiError(
+        "Provider connection requires re-authentication",
+        401,
+        "CREDENTIAL_REAUTH_REQUIRED",
+      );
+    }
 
     // The stored access token is the source of truth. Long-lived tokens such as
     // GitHub OAuth-App tokens never expire and are not issued with a refresh
@@ -809,6 +816,20 @@ export class ProviderConnectionService {
       return { accessToken: storedAccessToken, expiresIn };
     };
 
+    // Reuse a valid token outside the refresh window. Re-read it from the
+    // credential store each time; no process-local token or authorization cache.
+    const expiresAt = connection.expiresAt
+      ? new Date(connection.expiresAt).getTime()
+      : Number.NaN;
+    if (
+      connection.status === "connected" &&
+      storedAccessToken &&
+      Number.isFinite(expiresAt) &&
+      expiresAt - this.now().getTime() > 5 * 60 * 1000
+    ) {
+      return reuseStoredToken();
+    }
+
     // `connector` is intentionally null in two distinct cases, BOTH of which
     // reuse the stored access token rather than attempting an OAuth refresh:
     //
@@ -837,6 +858,14 @@ export class ProviderConnectionService {
       return reuseStoredToken();
     }
 
+    // A catalog can be cancelled while the provider is exchanging a token.
+    // Never let a late result reconnect a revoked or superseded connection.
+    const active = { id: connectionId, status: connection.status };
+    const requireActive = async () => {
+      if (!await this.providerConnectionsCollection.findOne(active)) {
+        throw new ApiError("Provider connection changed", 401, "CREDENTIAL_REAUTH_REQUIRED");
+      }
+    };
     const clientSecret = connector.pkce ? "" : await this.payloadStore.getSecret(connector.clientSecretRef);
     let token: TokenClientResponse;
     try {
@@ -855,11 +884,13 @@ export class ProviderConnectionService {
       // that do not support refresh). Reuse the still-valid stored access token
       // rather than failing the exchange and forcing a static PAT fallback.
       if (storedAccessToken) {
+        await requireActive();
         return reuseStoredToken();
       }
       throw error;
     }
 
+    await requireActive();
     await this.payloadStore.putSecret({
       secretRefId: connection.accessTokenRef,
       plaintext: nonEmpty(token.access_token, "access_token"),
@@ -870,8 +901,8 @@ export class ProviderConnectionService {
         plaintext: token.refresh_token,
       });
     }
-    await this.providerConnectionsCollection.updateOne?.(
-      { id: connectionId },
+    const result = await this.providerConnectionsCollection.updateOne?.(
+      active,
       {
         $set: {
           status: "connected",
@@ -886,6 +917,9 @@ export class ProviderConnectionService {
       },
     );
 
+    if (result && typeof result === "object" && "matchedCount" in result && result.matchedCount === 0) {
+      throw new ApiError("Provider connection changed", 401, "CREDENTIAL_REAUTH_REQUIRED");
+    }
     return { accessToken: token.access_token, expiresIn: token.expires_in };
   }
 }

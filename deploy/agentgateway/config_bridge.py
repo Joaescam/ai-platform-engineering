@@ -1,5 +1,3 @@
-# assisted-by Codex Codex-sonnet-4-6
-
 """Reconcile BFF-published MCP server targets into standalone AgentGateway config.
 
 AgentGateway's Kubernetes mode should use native Gateway API resources
@@ -51,7 +49,7 @@ DEFAULT_MCP_ROUTE_POLICIES: dict[str, Any] = {
         "failureMode": {"denyWithStatus": 403},
         # Forward the HTTP request body to the bridge so it can parse the
         # JSON-RPC `tools/call` method+name and run the caller-keyed per-tool
-        # check (FR-012/SC-010). Without this only gRPC metadata reaches the
+        # check. Without this only gRPC metadata reaches the
         # bridge, `tool_call` is always None, and the caller-keyed block is
         # skipped — every MCP call would pass on the coarse `mcp_gateway:list`
         # check alone. Headers (x-caipe-agent-context*) are already delivered by
@@ -124,6 +122,7 @@ PROVIDER_TOKEN_BEARER_TRANSFORM: dict[str, Any] = {
 # per-user RAG group RBAC) or a caipe-platform service token (non-user contexts) on
 # X-CAIPE-Provider-Token, which this rewrites into the upstream Authorization header.
 DEFAULT_MCP_ROUTE_POLICY_OVERRIDES: dict[str, dict[str, Any]] = {
+    "autonomous": PROVIDER_TOKEN_BEARER_TRANSFORM,
     "confluence": PROVIDER_TOKEN_BEARER_TRANSFORM,
     "github": PROVIDER_TOKEN_BEARER_TRANSFORM,
     "gitlab": PROVIDER_TOKEN_BEARER_TRANSFORM,
@@ -323,6 +322,13 @@ def _target_policies(route: dict[str, Any]) -> dict[str, Any] | None:
     return copy.deepcopy(policies) if isinstance(policies, dict) else None
 
 
+_JIRA_HEADERS = {"x-jira-email", "x-jira-api-token"}
+
+
+def _jira_headers(target: McpGatewayTarget) -> set[str]:
+    return _JIRA_HEADERS.intersection(_credential_source_transformations(target.credential_sources))
+
+
 def _mcp_route(
     target: McpGatewayTarget,
     policies: dict[str, Any],
@@ -333,6 +339,15 @@ def _mcp_route(
         "name": target.id,
         "mcp": {"host": target.upstream_url},
     }
+    if _jira_headers(target):
+        # Never inherit a stale backend credential or an insecure TLS policy.
+        root = os.getenv("AGENTGATEWAY_JIRA_CA_FILE")
+        target_policies = {"backendTLS": {"root": root} if root else {}}
+        if "extAuthz" in policies:
+            # Keep the saved credentials out of the authorization service request.
+            policies["extAuthz"]["includeRequestHeaders"] = [
+                "x-caipe-agent-context", "x-caipe-agent-context-signature",
+            ]
     if target_policies:
         mcp_target["policies"] = copy.deepcopy(target_policies)
     return {
@@ -542,7 +557,15 @@ def merge_agentgateway_mcp_routes(
     builtin_paths = {f"/mcp/{target_id}" for target_id in builtin_ids}
     targets_by_id = {target.id: target for target in targets}
     # Dynamic (BFF-managed) targets are everything not shipped as a built-in.
-    dynamic_targets = [target for target in targets if target.id not in builtin_ids]
+    dynamic_targets = []
+    for target in targets_by_id.values():
+        if target.id in builtin_ids:
+            continue
+        jira = _jira_headers(target)
+        if jira and (jira != _JIRA_HEADERS or not target.upstream_url.startswith("https://")):
+            LOGGER.error("Omitting MCP route %s: shared Jira requires HTTPS and both headers", target.id)
+            continue
+        dynamic_targets.append(target)
     desired_by_path = {f"/mcp/{target.id}": target for target in dynamic_targets}
     target_policies_by_path = {
         path: target_policies
@@ -579,6 +602,10 @@ def merge_agentgateway_mcp_routes(
     # bootstrap definition unless the BFF reports empty credential_sources — then
     # strip credential header transforms so the upstream MCP uses its own config.
     for target_id in sorted(builtin_ids):
+        if target_id in targets_by_id and _jira_headers(targets_by_id[target_id]):
+            # Built-ins have fixed upstreams and do not install custom header bindings.
+            LOGGER.error("Shared Jira credentials require a dedicated registration: %s", target_id)
+            continue
         route = copy.deepcopy(builtin_routes[target_id])
         if not _forward_credentials_through_gateway(targets_by_id.get(target_id)):
             route = _strip_route_credential_forwarding(route)
@@ -659,6 +686,49 @@ def apply_agentgateway_logging(config: dict[str, Any]) -> None:
     logging_config.setdefault("format", "json")
 
 
+def apply_agentgateway_jwt_auth(config: dict[str, Any]) -> None:
+    """Apply deployment JWT overrides to every listener that enables JWT auth.
+
+    The generated config is normally based on AgentGateway's live admin state.
+    Without reapplying these values, a persisted bootstrap issuer can survive a
+    deployment hostname change even when the config bridge has the correct
+    environment. JWKS remains independently configurable so it can use Docker
+    DNS while the issuer matches the browser-facing URL embedded in tokens.
+    """
+
+    issuer = os.getenv("AGENTGATEWAY_JWT_ISSUER", "").strip()
+    jwks_url = os.getenv("AGENTGATEWAY_JWKS_URL", "").strip()
+    audiences_value = os.getenv("AGENTGATEWAY_JWT_AUDIENCES")
+    audiences = (
+        [value.strip() for value in audiences_value.split(",") if value.strip()]
+        if audiences_value is not None
+        else None
+    )
+    if not issuer and not jwks_url and audiences is None:
+        return
+
+    for bind in config.get("binds", []):
+        if not isinstance(bind, dict):
+            continue
+        for listener in bind.get("listeners", []):
+            if not isinstance(listener, dict):
+                continue
+            policies = listener.get("policies")
+            if not isinstance(policies, dict):
+                continue
+            jwt_auth = policies.get("jwtAuth")
+            if not isinstance(jwt_auth, dict):
+                continue
+            if issuer:
+                jwt_auth["issuer"] = issuer
+            if jwks_url:
+                jwks = jwt_auth.setdefault("jwks", {})
+                if isinstance(jwks, dict):
+                    jwks["url"] = jwks_url
+            if audiences is not None:
+                jwt_auth["audiences"] = audiences
+
+
 def write_config_atomically(path: Path, config: dict[str, Any]) -> bool:
     """Write config as JSON/YAML-compatible content; return true when changed."""
 
@@ -682,21 +752,20 @@ def write_config_atomically(path: Path, config: dict[str, Any]) -> bool:
 
 
 def seed_config_from_bootstrap(config_path: Path, bootstrap_path: Path | None) -> bool:
-    """Copy the static bootstrap config before AgentGateway is available."""
+    """Publish the resolved static bootstrap config before AgentGateway is available."""
 
     if config_path.exists() or bootstrap_path is None or not bootstrap_path.exists():
         return False
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        "w",
-        encoding="utf-8",
-        dir=config_path.parent,
-        delete=False,
-    ) as handle:
-        handle.write(bootstrap_path.read_text(encoding="utf-8"))
-        tmp_path = Path(handle.name)
-    tmp_path.chmod(PUBLISHED_CONFIG_MODE)
-    tmp_path.replace(config_path)
+    try:
+        config = yaml.safe_load(bootstrap_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError:
+        raise ValueError(f"Invalid AgentGateway bootstrap YAML at {bootstrap_path}") from None
+    if not isinstance(config, dict):
+        raise ValueError(f"AgentGateway bootstrap config at {bootstrap_path} must be a mapping")
+
+    # Resolving YAML merge keys preserves inherited policies for AgentGateway's parser.
+    if not write_config_atomically(config_path, config):
+        return False
     LOGGER.info("Seeded AgentGateway config from %s", bootstrap_path)
     _mark_reconcile_ok(config_path)
     return True
@@ -835,6 +904,7 @@ def reconcile_once(
         raise
     builtin_routes = load_builtin_mcp_routes(bootstrap_path)
     rendered = merge_agentgateway_mcp_routes(baseline, targets, builtin_routes=builtin_routes)
+    apply_agentgateway_jwt_auth(rendered)
     apply_agentgateway_logging(rendered)
     changed = write_config_atomically(config_path, rendered)
     result = {

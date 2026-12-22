@@ -5,10 +5,15 @@ import { Conversation, ChatMessage, MessageFeedback, TurnStatus, getAgentId, bui
 import { StreamEvent,type ContextUsageEventData } from "@/lib/streaming/types";
 import { generateId } from "@/lib/utils";
 import type { StreamAdapter } from "@/lib/streaming";
+import { parseSSEStream } from "@/lib/streaming/parse-sse";
 import { apiClient, type ConversationListFilter } from "@/lib/api-client";
 import { getStorageMode, shouldUseLocalStorage } from "@/lib/storage-config";
 import type { Artifact, Message as StoredMessage, StoredStreamEvent } from "@/types/mongodb";
 import { MAX_INLINE_PERSIST_BYTES } from "@/lib/file-attachments";
+import { debugLog, isDebugLoggingEnabled } from "@/lib/debug-log";
+
+const DEFAULT_CONVERSATION_TITLE = "New Conversation";
+const MAX_TITLE_INPUT = 2000;
 
 const LAST_ACTIVE_CONVERSATION_KEY = "caipe-chat-last-active-conversation";
 
@@ -65,6 +70,44 @@ function isConversationMissingError(error: unknown): boolean {
   return message.includes("404") || message.includes("not found");
 }
 
+function stringArraysEqual(left?: string[], right?: string[]): boolean {
+  const normalizedLeft = left ?? [];
+  const normalizedRight = right ?? [];
+  return (
+    normalizedLeft.length === normalizedRight.length &&
+    normalizedLeft.every((value, index) => value === normalizedRight[index])
+  );
+}
+
+function recordsEqual(
+  left?: Record<string, "view" | "comment">,
+  right?: Record<string, "view" | "comment">,
+): boolean {
+  const leftEntries = Object.entries(left ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const rightEntries = Object.entries(right ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  return (
+    leftEntries.length === rightEntries.length &&
+    leftEntries.every(
+      ([key, value], index) =>
+        key === rightEntries[index]?.[0] && value === rightEntries[index]?.[1],
+    )
+  );
+}
+
+function sharingEqual(
+  left: Conversation['sharing'],
+  right: Conversation['sharing'],
+): boolean {
+  return (
+    left?.is_public === right?.is_public &&
+    left?.public_permission === right?.public_permission &&
+    left?.share_link_enabled === right?.share_link_enabled &&
+    stringArraysEqual(left?.shared_with, right?.shared_with) &&
+    stringArraysEqual(left?.shared_with_teams, right?.shared_with_teams) &&
+    recordsEqual(left?.team_permissions, right?.team_permissions)
+  );
+}
+
 // Track streaming state per conversation
 interface StreamingState {
   conversationId: string;
@@ -73,6 +116,19 @@ interface StreamingState {
   client: { abort: () => void };
   // For Dynamic Agents: adapter reference for backend cancellation
   streamAdapter?: StreamAdapter;
+  /** The user turn is saving and the stream can still be cancelled locally. */
+  awaitingAdmission?: boolean;
+  /** View-only subscriptions must never send execution controls. */
+  readOnly?: boolean;
+  /** Keep the subscription and execution fence until the server confirms stop. */
+  stopping?: boolean;
+  stopError?: string;
+}
+
+interface SaveMessagesOptions {
+  assistantMessageId?: string;
+  skipNonFinal?: boolean;
+  requireSuccess?: boolean;
 }
 
 interface MessageHistoryState {
@@ -81,10 +137,18 @@ interface MessageHistoryState {
   isLoadingOlder: boolean;
 }
 
+export interface ExternalChatActivity {
+  agentId: string;
+  state: "checking" | "running" | "saving";
+  turnId?: string;
+}
+
 interface ChatState {
   conversations: Conversation[];
   activeConversationId: string | null;
   isStreaming: boolean;
+  externalActivity: Record<string, ExternalChatActivity>;
+  setExternalActivity: (id: string, activity: ExternalChatActivity | null) => void;
   streamingConversations: Map<string, StreamingState>;
   pendingMessage: string | null; // Message to auto-submit when the chat panel mounts
   contextUsageByConversation: Record<string,ContextUsageEventData>;
@@ -101,8 +165,11 @@ interface ChatState {
   inputRequiredConversations: Set<string>;
 
   // Actions
-  createConversation: (agentId: string) => Promise<string>;
-  setActiveConversation: (id: string) => void;
+  createConversation: (
+    agentId: string,
+    options?: { title?: string; metadata?: Record<string, unknown>; activate?: boolean },
+  ) => Promise<string>;
+  setActiveConversation: (id: string | null) => void;
   addMessage: (conversationId: string, message: Omit<ChatMessage, "id" | "timestamp">, turnId?: string, messageId?: string) => string;
   updateMessage: (conversationId: string, messageId: string, updates: Partial<ChatMessage>) => void;
   appendToMessage: (conversationId: string, messageId: string, content: string) => void;
@@ -116,7 +183,7 @@ interface ChatState {
   setContextUsage: (conversationId: string,usage: ContextUsageEventData) => void;
   clearStreamEvents: (conversationId?: string) => void;
   getConversationStreamEvents: (conversationId: string) => StreamEvent[];
-  deleteConversation: (id: string) => Promise<void>;
+  deleteConversation: (id: string, options?: { selectNext?: boolean }) => Promise<void>;
   clearAllConversations: () => void;
   getActiveConversation: () => Conversation | undefined;
   updateMessageFeedback: (conversationId: string, messageId: string, feedback: MessageFeedback) => void;
@@ -125,7 +192,7 @@ interface ChatState {
   setPendingMessage: (message: string | null) => void;
   consumePendingMessage: () => string | null;
   loadConversationsFromServer: (options?: { filter?: ConversationListFilter; append?: boolean }) => Promise<void>; // Load conversations from server (MongoDB mode only)
-  saveMessagesToServer: (conversationId: string, options?: { skipNonFinal?: boolean }) => Promise<void>; // Save messages to MongoDB after streaming
+  saveMessagesToServer: (conversationId: string, options?: SaveMessagesOptions) => Promise<void>; // Save messages to MongoDB after streaming
   loadMessagesFromServer: (conversationId: string, options?: { force?: boolean }) => Promise<void>; // Load messages from MongoDB when opening conversation
   loadOlderMessagesFromServer: (conversationId: string) => Promise<void>;
   evictOldMessageContent: (conversationId: string, messageIdsToEvict: string[]) => void; // Evict content from old messages to free memory
@@ -186,12 +253,28 @@ const MESSAGE_LOAD_COOLDOWN_MS = 5000; // 5 second cooldown between automatic sy
 const eventCountSinceLastSave = new Map<string, number>();
 const PERIODIC_SAVE_EVENT_THRESHOLD = 20; // Save every 20 events during streaming (reduced from 50 for better crash recovery)
 
-// Track conversations that have a pending save (streaming just completed, save
-// is scheduled but not yet flushed to MongoDB). During this window, MongoDB
-// contains stale intermediate content — loadMessagesFromServer must NOT
-// overwrite the correct in-memory state with that stale data.
-const pendingSaveTimestamps = new Map<string, number>();
+// Keep transcript reloads from replacing a completed answer while MongoDB is saving it.
+const pendingTurnSaves = new Map<string, { startedAt: number; count: number }>();
 const PENDING_SAVE_GRACE_MS = 5000; // 5 second grace period after streaming ends
+
+function saveCompletedTurn(state: ChatState, conversationId: string, assistantMessageId?: string): void {
+  const pending = pendingTurnSaves.get(conversationId) ?? { startedAt: Date.now(), count: 0 };
+  pending.startedAt = Date.now();
+  pending.count += 1;
+  pendingTurnSaves.set(conversationId, pending);
+
+  // Start saving while the completed turn is still current. A queued prompt can
+  // append its own assistant message as soon as streaming stops.
+  void state.saveMessagesToServer(conversationId, assistantMessageId ? { assistantMessageId } : undefined)
+    .then(() => debugLog(`[ChatStore] Completed turn save for: ${conversationId.substring(0, 8)}`))
+    .catch((error) => console.error('[ChatStore] Completed turn save failed:', error))
+    .finally(() => {
+      pending.count -= 1;
+      if (pending.count === 0 && pendingTurnSaves.get(conversationId) === pending) {
+        pendingTurnSaves.delete(conversationId);
+      }
+    });
+}
 
 // Serialize stream event for MongoDB storage (strip raw data, preserve structured fields)
 function serializeStreamEvent(event: StreamEvent): StoredStreamEvent {
@@ -230,6 +313,9 @@ function deserializeMessages(rawItems: StoredMessage[]): ChatMessage[] {
     }
 
     const hasHitlForm = streamEvents.some((event) => event.type === 'input_required');
+    // Older message APIs preserve artifacts even when they drop newer metadata.
+    const rejection = msg.role === "assistant" && msg.metadata?.turn_status === "interrupted" &&
+      msg.artifacts?.some(item => item?.type === "validation" && item.name === "ATTACHMENT_REJECTED");
     const attachments = (msg.artifacts || [])
       .filter((artifact) => artifact.type === 'attachment')
       .map((artifact) => {
@@ -251,10 +337,17 @@ function deserializeMessages(rawItems: StoredMessage[]): ChatMessage[] {
       isFinal,
       turnId: msg.metadata?.turn_id,
       taskId: msg.metadata?.task_id,
+      autonomousRunId: msg.metadata?.run_id,
+      autonomousMessageKind: msg.metadata?.kind,
+      autonomousExecutionContextId: msg.metadata?.execution_context_id,
       turnStatus: msg.metadata?.turn_status as TurnStatus | undefined,
-      isInterrupted: hasHitlForm
-        ? false
-        : Boolean(msg.metadata?.is_interrupted) || (msg.role === 'assistant' && !isFinal),
+      ...((msg.metadata?.execution_error_code === "HARNESS_AGENT_NOT_READY" || msg.metadata?.execution_error_code === "ATTACHMENT_REJECTED")
+        ? { error: msg.metadata.execution_error_code } : rejection ? { error: "ATTACHMENT_REJECTED" } : {}),
+      // A non-final message may still be streaming in another tab. Only a
+      // persisted terminal status can confirm that its response was interrupted.
+      isInterrupted: !hasHitlForm && (
+        Boolean(msg.metadata?.is_interrupted) || msg.metadata?.turn_status === 'interrupted'
+      ),
       feedback: msg.feedback ? {
         type: msg.feedback.rating === 'positive'
           ? 'like' as const
@@ -272,10 +365,14 @@ function deserializeMessages(rawItems: StoredMessage[]): ChatMessage[] {
 }
 
 function mergeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
-  const messagesById = new Map(existing.map((message) => [message.id, message]));
+  const replaysByTurn = new Map(existing.filter(message => message.isReadOnlyReplay && message.turnId)
+    .map(message => [message.turnId, message]));
+  const savedReplies = new Set(incoming.filter(message => message.role === 'assistant' && message.turnId).map(message => message.turnId));
+  const messagesById = new Map(existing.filter(message => !message.isReadOnlyReplay || !savedReplies.has(message.turnId))
+    .map((message) => [message.id, message]));
   for (const message of incoming) {
-    const localMessage = messagesById.get(message.id);
-    messagesById.set(message.id, localMessage?.isFinal && !message.isFinal ? localMessage : message);
+    const localMessage = messagesById.get(message.id) ?? (message.role === 'assistant' ? replaysByTurn.get(message.turnId) : undefined);
+    messagesById.set(message.id, localMessage?.isFinal && !message.isFinal ? { ...localMessage, id: message.id } : message);
   }
 
   const ordered = [...messagesById.values()].sort(
@@ -293,10 +390,41 @@ function mergeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMe
   });
 }
 
-// Create store with conditional persistence
-const storeImplementation: StateCreator<ChatState> = (set, get) => ({
+async function requestConversationTitle(message: string, signal: AbortSignal): Promise<string | undefined> {
+  const response = await fetch("/api/ai/assist", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ task: "conversation-title", context: { current_value: message.slice(0, MAX_TITLE_INPUT) } }),
+    signal,
+  });
+  if (!response.ok) return;
+
+  let content = "";
+  for await (const frame of parseSSEStream(response)) {
+    const event: { type?: string; text?: string } = JSON.parse(frame.data);
+    const type = event.type ?? frame.event;
+    if (type === "content" && typeof event.text === "string") content += event.text;
+    if (type === "error" || content.length > 120) return;
+    if (type === "done") return content.trim() || undefined;
+  }
+}
+
+function createChatState(ephemeral = false): StateCreator<ChatState> {
+  const pendingTitles = new Map<string, AbortController>();
+  const storageModeForStore = () => ephemeral ? "localStorage" : getStorageMode();
+  const rememberActiveConversation = (id: string | null) => {
+    if (!ephemeral) persistLastActiveConversationId(id);
+  };
+  return (set, get) => ({
       conversations: [],
       activeConversationId: null,
+      externalActivity: {},
+      setExternalActivity: (id, activity) => set(state => {
+        const next = { ...state.externalActivity };
+        if (activity && state.conversations.some(c => c.id === id)) next[id] = activity;
+        else delete next[id];
+        return { externalActivity: next };
+      }),
       isStreaming: false,
       streamingConversations: new Map<string, StreamingState>(),
       pendingMessage: null,
@@ -309,9 +437,13 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
       unviewedConversations: new Set<string>(),
       inputRequiredConversations: new Set<string>(),
 
-      createConversation: async (agentId: string) => {
-        const storageMode = getStorageMode();
+      createConversation: async (
+        agentId: string,
+        options?: { title?: string; metadata?: Record<string, unknown>; activate?: boolean },
+      ) => {
+        const storageMode = storageModeForStore();
         const normalizedAgentId = agentId.trim();
+        const title = options?.title?.trim() || DEFAULT_CONVERSATION_TITLE;
         if (!normalizedAgentId) {
           throw new Error("agentId is required to create a chat conversation");
         }
@@ -321,9 +453,10 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
         if (storageMode === 'mongodb') {
           // MongoDB mode: server owns ID generation
           const result = await apiClient.createConversation({
-            title: 'New Conversation',
+            title,
             client_type: 'webui',
             agent_id: normalizedAgentId,
+            ...(options?.metadata ? { metadata: options.metadata } : {}),
           });
           id = result.conversation._id;
         } else {
@@ -333,39 +466,41 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
 
         const newConversation: Conversation = {
           id,
-          title: "New Conversation",
+          title,
+          titleManuallySet: Boolean(options?.title?.trim()),
           createdAt: new Date(),
           updatedAt: new Date(),
           messages: [],
           streamEvents: [],
           participants: buildParticipants(normalizedAgentId),
+          ...(options?.metadata ? { metadata: options.metadata } : {}),
         };
 
         // Update local state
         set((state: ChatState) => ({
           conversations: [newConversation, ...state.conversations],
-          ...(state.conversationFilter === 'web' || state.conversationFilter === 'all'
+          ...(options?.activate === false || state.conversationFilter === 'web' || state.conversationFilter === 'all'
             ? {}
             : { conversationFilter: 'all' as const, conversationPage: 1 }),
-          activeConversationId: id,
+          ...(options?.activate === false ? {} : { activeConversationId: id }),
         }));
-        persistLastActiveConversationId(id);
+        if (options?.activate !== false) rememberActiveConversation(id);
 
         return id;
       },
 
-      setActiveConversation: (id: string) => {
+      setActiveConversation: (id: string | null) => {
         const prev = get();
         const newUnviewed = new Set(prev.unviewedConversations);
-        newUnviewed.delete(id);
+        if (id) newUnviewed.delete(id);
         const newInputRequired = new Set(prev.inputRequiredConversations);
-        newInputRequired.delete(id);
+        if (id) newInputRequired.delete(id);
         set({
           activeConversationId: id,
           unviewedConversations: newUnviewed,
           inputRequiredConversations: newInputRequired,
         });
-        persistLastActiveConversationId(id);
+        rememberActiveConversation(id);
       },
 
       addMessage: (conversationId: string, message: Omit<ChatMessage, "id" | "timestamp">, turnId?: string, messageId?: string) => {
@@ -384,12 +519,13 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
           turnId: messageTurnId,
         };
 
-        // Check if this is the first user message and we should auto-generate title
-        const state = get();
-        const conversation = state.conversations.find((c: Conversation) => c.id === conversationId);
-        const isFirstUserMessage = conversation && conversation.messages.length === 0 && message.role === "user";
-        const newTitle = isFirstUserMessage
-          ? message.content.substring(0, 50).trim() || "New Conversation"
+        const conversation = get().conversations.find((c) => c.id === conversationId);
+        const firstMessage = message.content.trim();
+        const untitled = conversation?.title === DEFAULT_CONVERSATION_TITLE && !conversation.titleManuallySet;
+        const ownedWebChat = (!conversation?.accessLevel || conversation.accessLevel === "owner") &&
+          !conversation?.isSharedWithViewer && (!conversation?.source || conversation.source === "web");
+        const newTitle = untitled && ownedWebChat && conversation.messages.length === 0 && message.role === "user" && firstMessage
+          ? firstMessage.slice(0, 50).trim()
           : undefined;
 
         set((state: ChatState) => {
@@ -407,12 +543,50 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
           };
         });
 
-        // If title was auto-generated, save it to MongoDB
-        if (newTitle && newTitle !== "New Conversation") {
-          const { updateConversationTitle } = get();
-          updateConversationTitle(conversationId, newTitle).catch((error) => {
-            console.error('[ChatStore] Failed to save auto-generated title:', error);
-          });
+        if (newTitle && !ephemeral) {
+          const controller = new AbortController();
+          pendingTitles.get(conversationId)?.abort();
+          pendingTitles.set(conversationId, controller);
+          const mongo = storageModeForStore() === "mongodb";
+          const isProvisional = () => {
+            const current = get().conversations.find((c) => c.id === conversationId);
+            return !controller.signal.aborted && current?.title === newTitle && !current.titleManuallySet;
+          };
+          const replaceProvisional = (title: string, manuallySet?: boolean) => {
+            if (!isProvisional()) return;
+            set(state => ({
+              conversations: state.conversations.map(c => c.id === conversationId
+                ? { ...c, title, titleManuallySet: manuallySet }
+                : c),
+            }));
+          };
+
+          void (async () => {
+            try {
+              if (!isProvisional()) return;
+              if (mongo) {
+                await apiClient.updateConversation(conversationId, { title: newTitle, expected_title: DEFAULT_CONVERSATION_TITLE });
+              }
+              if (!isProvisional()) return;
+              const title = await requestConversationTitle(firstMessage, controller.signal);
+              if (!title || title === newTitle || !isProvisional()) return;
+              if (mongo) {
+                const saved = await apiClient.updateConversation(conversationId, { title, expected_title: newTitle });
+                replaceProvisional(saved.title, saved.title_manually_set);
+              } else {
+                replaceProvisional(title);
+              }
+            } catch (error) {
+              if (controller.signal.aborted) return;
+              debugLog("[ChatStore] Automatic title unavailable", error);
+              if (mongo && (error as { status?: number })?.status === 409 && isProvisional()) {
+                const saved = await apiClient.getConversation(conversationId).catch(() => undefined);
+                if (saved) replaceProvisional(saved.title, saved.title_manually_set);
+              }
+            } finally {
+              if (pendingTitles.get(conversationId) === controller) pendingTitles.delete(conversationId);
+            }
+          })();
         }
 
         return msgId;
@@ -474,6 +648,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
       },
 
       setConversationStreaming: (conversationId: string, state: StreamingState | null) => {
+        const wasReadOnly = get().streamingConversations.get(conversationId)?.readOnly;
         set((prev: ChatState) => {
           const newMap = new Map(prev.streamingConversations);
           if (state) {
@@ -481,7 +656,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
             // Clear input-required when streaming resumes (user submitted input)
             const newInputRequired = new Set(prev.inputRequiredConversations);
             newInputRequired.delete(conversationId);
-            console.log(`[Store] Started streaming for conversation: ${conversationId}`);
+            debugLog(`[Store] Started streaming for conversation: ${conversationId}`);
             return {
               streamingConversations: newMap,
               isStreaming: true,
@@ -489,9 +664,9 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
             };
           }
           newMap.delete(conversationId);
-          console.log(`[Store] Stopped streaming for conversation: ${conversationId}, remaining: ${newMap.size}`);
+          debugLog(`[Store] Stopped streaming for conversation: ${conversationId}, remaining: ${newMap.size}`);
           const newIsStreaming = newMap.size > 0;
-          console.log(`[Store] Global isStreaming: ${newIsStreaming}`);
+          debugLog(`[Store] Global isStreaming: ${newIsStreaming}`);
           return {
             streamingConversations: newMap,
             isStreaming: newIsStreaming,
@@ -499,34 +674,18 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
         });
 
         // When streaming completes, save messages to MongoDB and mark unviewed
-        if (!state) {
+        if (!state && !ephemeral) {
           // Mark as unviewed if the user is looking at a different conversation
           const current = get();
           if (current.activeConversationId !== conversationId) {
             const newUnviewed = new Set(current.unviewedConversations);
             newUnviewed.add(conversationId);
             set({ unviewedConversations: newUnviewed });
-            console.log(`[Store] Marked conversation as unviewed: ${conversationId.substring(0, 8)}`);
+            debugLog(`[Store] Marked conversation as unviewed: ${conversationId.substring(0, 8)}`);
           }
 
-          // Reset periodic save counter for this conversation
           eventCountSinceLastSave.delete(conversationId);
-          // Mark save as pending — prevents loadMessagesFromServer from
-          // overwriting the correct in-memory state with stale MongoDB data
-          // before this save completes.
-          pendingSaveTimestamps.set(conversationId, Date.now());
-          // Use setTimeout to let the final message update settle before saving
-          setTimeout(() => {
-            get().saveMessagesToServer(conversationId)
-              .then(() => {
-                pendingSaveTimestamps.delete(conversationId);
-                console.log(`[ChatStore] Post-stream save completed for: ${conversationId.substring(0, 8)}`);
-              })
-              .catch((error) => {
-                pendingSaveTimestamps.delete(conversationId);
-                console.error('[ChatStore] Background save failed:', error);
-              });
-          }, 500);
+          if (!wasReadOnly) saveCompletedTurn(get(), conversationId);
         }
       },
 
@@ -538,18 +697,40 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
         const state = get();
         const streamingState = state.streamingConversations.get(conversationId);
         if (streamingState) {
+          if (streamingState.readOnly) return;
           // Get conversation to check if it's a Dynamic Agent
           const conv = state.conversations.find((c: Conversation) => c.id === conversationId);
+          const dispatchedAdapter = streamingState.awaitingAdmission ? undefined : streamingState.streamAdapter;
+          if (dispatchedAdapter?.canRecoverOnRefresh) {
+            if (streamingState.stopping) return;
+            const agentId = conv ? getAgentId(conv) : undefined;
+            if (!agentId) return;
+            const pending = { ...streamingState, stopping: true, stopError: undefined };
+            set({ streamingConversations: new Map(get().streamingConversations).set(conversationId, pending) });
+            void dispatchedAdapter.cancelStream(conversationId, agentId).catch((error) => {
+              console.error('[ChatStore] Backend cancel failed:', error);
+              return false;
+            }).then((accepted) => {
+              // A completed response or a newer turn must not be changed by a
+              // late cancellation reply. Keep following the current producer.
+              if (!accepted && get().streamingConversations.get(conversationId) === pending) {
+                set({ streamingConversations: new Map(get().streamingConversations).set(conversationId, {
+                  ...pending, stopping: false, stopError: 'Could not confirm Stop. The response is still active; try again.',
+                }) });
+              }
+            });
+            return;
+          }
           
           // For Dynamic Agents, send backend cancel request before aborting client
-          if (streamingState.streamAdapter) {
+          if (dispatchedAdapter) {
             const agentId = conv ? getAgentId(conv) : undefined;
             if (agentId) {
-              console.log(`[ChatStore] Cancelling Dynamic Agent stream: conv=${conversationId.substring(0, 8)}, agent=${agentId}`);
+              debugLog(`[ChatStore] Cancelling Dynamic Agent stream: conv=${conversationId.substring(0, 8)}, agent=${agentId}`);
               // Fire-and-forget backend cancel - the abort below will close the client connection
-              streamingState.streamAdapter.cancelStream(conversationId, agentId)
+              dispatchedAdapter.cancelStream(conversationId, agentId)
                 .then((cancelled) => {
-                  console.log(`[ChatStore] Backend cancel result: cancelled=${cancelled}`);
+                  debugLog(`[ChatStore] Backend cancel result: cancelled=${cancelled}`);
                 })
                 .catch((error) => {
                   console.error('[ChatStore] Backend cancel failed:', error);
@@ -568,36 +749,26 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
             streamingConversations: newMap,
             isStreaming: newMap.size > 0,
           });
-          // Mark the message as cancelled with interrupted status
           const msg = conv?.messages.find((m: ChatMessage) => m.id === streamingState.messageId);
           if (msg && !msg.isFinal) {
             // CRITICAL: Copy conversation-level streamEvents to the message for persistence.
             // During streaming, events are collected at conversation.streamEvents. When we cancel,
             // we must attach them to the message so historical messages render timelines correctly.
             const turnStreamEvents = conv?.streamEvents || [];
-            state.appendToMessage(conversationId, streamingState.messageId, "\n\n*Request cancelled*");
+            if (!streamingState.awaitingAdmission) {
+              state.appendToMessage(conversationId, streamingState.messageId, "\n\n*Request cancelled*");
+            }
             state.updateMessage(conversationId, streamingState.messageId, { 
               isFinal: true,
-              turnStatus: "interrupted",
+              turnStatus: streamingState.awaitingAdmission ? "cancelled" : "interrupted",
               streamEvents: turnStreamEvents.length > 0 ? turnStreamEvents : undefined,
             });
           }
 
-          // Reset periodic save counter and save to MongoDB after cancel —
-          // previously skipped because cancel bypassed setConversationStreaming(null).
+          if (ephemeral) return;
+
           eventCountSinceLastSave.delete(conversationId);
-          pendingSaveTimestamps.set(conversationId, Date.now());
-          setTimeout(() => {
-            get().saveMessagesToServer(conversationId)
-              .then(() => {
-                pendingSaveTimestamps.delete(conversationId);
-                console.log(`[ChatStore] Post-cancel save completed for: ${conversationId.substring(0, 8)}`);
-              })
-              .catch((error) => {
-                pendingSaveTimestamps.delete(conversationId);
-                console.error('[ChatStore] Save after cancel failed:', error);
-              });
-          }, 500);
+          saveCompletedTurn(get(), conversationId, streamingState.messageId);
         }
       },
 
@@ -628,8 +799,10 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
           const newInputRequired = new Set(current.inputRequiredConversations);
           newInputRequired.add(convId);
           set({ inputRequiredConversations: newInputRequired });
-          console.log(`[Store] Marked conversation as input-required: ${convId.substring(0, 8)}`);
+          debugLog(`[Store] Marked conversation as input-required: ${convId.substring(0, 8)}`);
         }
+
+        if (ephemeral) return;
 
         // Periodic save: trigger a background save every PERIODIC_SAVE_EVENT_THRESHOLD
         // events to avoid data loss during long streaming sessions.
@@ -637,7 +810,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
         eventCountSinceLastSave.set(convId, count);
         if (count >= PERIODIC_SAVE_EVENT_THRESHOLD) {
           eventCountSinceLastSave.set(convId, 0);
-          console.log(`[ChatStore] Periodic save triggered after ${PERIODIC_SAVE_EVENT_THRESHOLD} events for: ${convId}`);
+          debugLog(`[ChatStore] Periodic save triggered after ${PERIODIC_SAVE_EVENT_THRESHOLD} events for: ${convId}`);
           get().saveMessagesToServer(convId, { skipNonFinal: true }).catch((error) => {
             console.error('[ChatStore] Periodic save failed:', error);
           });
@@ -673,8 +846,8 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
         return conv?.streamEvents || [];
       },
 
-      deleteConversation: async (id: string) => {
-        const storageMode = await getStorageMode();
+      deleteConversation: async (id: string, options?: { selectNext?: boolean }) => {
+        const storageMode = await storageModeForStore();
 
         // Snapshot for rollback. The removal below is optimistic, so a server
         // rejection (e.g. a conversation shared with — but not owned by — the
@@ -696,7 +869,8 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
 
           // If this was the active conversation, select the next one intelligently
           let newActiveId = state.activeConversationId;
-          if (wasActiveConversation) {
+          if (wasActiveConversation && options?.selectNext === false) newActiveId = null;
+          if (wasActiveConversation && options?.selectNext !== false) {
             if (newConversations.length === 0) {
               // No conversations left
               newActiveId = null;
@@ -711,6 +885,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
 
           return {
             conversations: newConversations,
+            externalActivity: Object.fromEntries(Object.entries(state.externalActivity).filter(([key]) => key !== id)),
             activeConversationId: newActiveId,
             contextUsageByConversation: Object.fromEntries(
               Object.entries(state.contextUsageByConversation).filter(([conversationId]) => conversationId !== id),
@@ -718,17 +893,17 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
           };
         });
         const nextActiveId = get().activeConversationId;
-        persistLastActiveConversationId(nextActiveId);
+        rememberActiveConversation(nextActiveId);
 
         // In MongoDB mode, also delete from server
         if (storageMode === 'mongodb') {
           try {
             await apiClient.deleteConversation(id);
-            console.log('[ChatStore] Deleted conversation from MongoDB:', id);
+            debugLog('[ChatStore] Deleted conversation from MongoDB:', id);
           } catch (error) {
             // 404 is expected for conversations that were never saved to MongoDB
             if (isConversationMissingError(error)) {
-              console.log('[ChatStore] Conversation not in MongoDB (expected for new conversations):', id);
+              debugLog('[ChatStore] Conversation not in MongoDB (expected for new conversations):', id);
               return;
             }
 
@@ -750,7 +925,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
                       : state.activeConversationId,
                 };
               });
-              persistLastActiveConversationId(get().activeConversationId);
+              rememberActiveConversation(get().activeConversationId);
             }
             throw error;
           }
@@ -762,8 +937,9 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
           conversations: [],
           activeConversationId: null,
           contextUsageByConversation: {},
+          externalActivity: {},
         });
-        persistLastActiveConversationId(null);
+        rememberActiveConversation(null);
       },
 
       getActiveConversation: () => {
@@ -788,22 +964,32 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
       },
 
       updateConversationSharing: (conversationId: string, sharing: Conversation['sharing']) => {
-        set((state: ChatState) => ({
-          conversations: state.conversations.map((conv: Conversation) =>
-            conv.id === conversationId
-              ? {
-                  ...conv,
-                  sharing,
-                  updatedAt: new Date(),
-                }
-              : conv
-          ),
-        }));
-        console.log('[ChatStore] Updated conversation sharing:', conversationId, sharing);
+        let didUpdate = false;
+        set((state: ChatState) => {
+          const conversation = state.conversations.find((conv) => conv.id === conversationId);
+          if (!conversation || sharingEqual(conversation.sharing, sharing)) return state;
+
+          didUpdate = true;
+          return {
+            conversations: state.conversations.map((conv: Conversation) =>
+              conv.id === conversationId
+                ? {
+                    ...conv,
+                    sharing,
+                    updatedAt: new Date(),
+                  }
+                : conv
+            ),
+          };
+        });
+        if (didUpdate) {
+          debugLog('[ChatStore] Updated conversation sharing:', conversationId, sharing);
+        }
       },
 
       updateConversationTitle: async (conversationId: string, title: string) => {
-        const storageMode = await getStorageMode();
+        pendingTitles.get(conversationId)?.abort();
+        const storageMode = storageModeForStore();
 
         // Update local state immediately (optimistic update)
         set((state: ChatState) => ({
@@ -812,6 +998,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
               ? {
                   ...conv,
                   title,
+                  titleManuallySet: true,
                   updatedAt: new Date(),
                 }
               : conv
@@ -822,7 +1009,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
         if (storageMode === 'mongodb') {
           try {
             await apiClient.updateConversation(conversationId, { title });
-            console.log('[ChatStore] Updated conversation title in MongoDB:', conversationId, title);
+            debugLog('[ChatStore] Updated conversation title in MongoDB:', conversationId, title);
           } catch (error) {
             console.error('[ChatStore] Failed to update conversation title in MongoDB:', error);
             // Revert optimistic update on error
@@ -854,11 +1041,11 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
       },
 
       loadConversationsFromServer: async (options) => {
-        const storageMode = getStorageMode();
+        const storageMode = storageModeForStore();
 
         // Only load from server in MongoDB mode
         if (storageMode !== 'mongodb') {
-          console.log('[ChatStore] localStorage mode - no server sync needed');
+          debugLog('[ChatStore] localStorage mode - no server sync needed');
           return;
         }
 
@@ -880,13 +1067,13 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
         const requestKey = `${filter}:${page}`;
         const existingRequest = conversationLoadsInFlight.get(requestKey);
         if (existingRequest) {
-          console.log('[ChatStore] Joining in-flight conversation load:', requestKey);
+          debugLog('[ChatStore] Joining in-flight conversation load:', requestKey);
           return existingRequest;
         }
 
         const request = (async () => {
           try {
-            console.log(`[ChatStore] Loading ${filter} conversations from MongoDB (page ${page})...`);
+            debugLog(`[ChatStore] Loading ${filter} conversations from MongoDB (page ${page})...`);
             let response;
             try {
               response = await apiClient.getConversations({
@@ -899,7 +1086,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
             // Check if it's an auth error (expected when not logged in)
             const errorMessage = apiError instanceof Error ? apiError.message : String(apiError);
             if (errorMessage.includes('Unauthorized') || errorMessage.includes('401')) {
-              console.log('[ChatStore] User not authenticated - using local storage only');
+              debugLog('[ChatStore] User not authenticated - using local storage only');
             } else {
               console.error('[ChatStore] API call failed:', {
                 error: apiError,
@@ -911,7 +1098,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
               return;
             }
 
-          console.log('[ChatStore] API Response:', {
+          debugLog('[ChatStore] API Response:', {
             responseType: typeof response,
             responseIsNull: response === null,
             responseIsUndefined: response === undefined,
@@ -948,7 +1135,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
           }
 
           const serverItems = response.items;
-          console.log(`[ChatStore] Received ${serverItems.length} conversations from server (total: ${response.total})`);
+          debugLog(`[ChatStore] Received ${serverItems.length} conversations from server (total: ${response.total})`);
 
           // MongoDB is the sole source of truth for the conversation list.
           // Messages start empty — loadMessagesFromServer fills them when the
@@ -957,6 +1144,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
           // Ignore a response that arrived after the user selected another filter.
           if (get().conversationFilter !== filter) return;
           const latestState = get();
+          const conversationsAtRequest = new Map(currentState.conversations.map(conv => [conv.id, conv]));
 
           // Convert server items to local Conversation format
           const serverConversations: Conversation[] = serverItems.map((conv) => {
@@ -971,13 +1159,20 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
             const localConv = latestState.conversations.find(c => c.id === conv._id);
             const hasLoadedMessages = localConv && localConv.messages.length > 0;
 
-            const title = (conv.title && conv.title.trim())
-              ? conv.title
-              : "New Conversation";
+            const serverTitle = conv.title?.trim() ? conv.title : DEFAULT_CONVERSATION_TITLE;
+            const requestedConv = conversationsAtRequest.get(conv._id);
+            // A list read can finish after a rename or before the server sees the provisional title.
+            const preserveLocalTitle = localConv && (
+              (requestedConv && (localConv.title !== requestedConv.title ||
+                localConv.titleManuallySet !== requestedConv.titleManuallySet) &&
+                (!conv.title_manually_set || localConv.titleManuallySet)) ||
+              (pendingTitles.has(conv._id) && serverTitle === DEFAULT_CONVERSATION_TITLE && !conv.title_manually_set)
+            );
 
             return {
               id: conv._id,
-              title,
+              title: preserveLocalTitle ? localConv.title : serverTitle,
+              titleManuallySet: preserveLocalTitle ? localConv.titleManuallySet : conv.title_manually_set,
               createdAt: new Date(conv.created_at),
               updatedAt: new Date(conv.updated_at),
               // Preserve messages/events when streaming, already loaded, or actively
@@ -1006,7 +1201,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
           );
 
           if (localOnlyPreserved.length > 0) {
-            console.log(`[ChatStore] Keeping ${localOnlyPreserved.length} local-only conversations (streaming or active audit/shared)`);
+            debugLog(`[ChatStore] Keeping ${localOnlyPreserved.length} local-only conversations (streaming or active audit/shared)`);
           }
 
           const allConversations = [...serverConversations, ...localOnlyPreserved];
@@ -1028,11 +1223,11 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
           });
 
           if (activeId && !activeStillExists) {
-            persistLastActiveConversationId(get().activeConversationId);
-            console.log(`[ChatStore] Active conversation ${activeId.substring(0, 8)} was deleted on another device, switching to first conversation`);
+            rememberActiveConversation(get().activeConversationId);
+            debugLog(`[ChatStore] Active conversation ${activeId.substring(0, 8)} was deleted on another device, switching to first conversation`);
           }
 
-          console.log(`[ChatStore] Loaded ${serverConversations.length} conversations from MongoDB (${localOnlyPreserved.length} local-only preserved)`);
+          debugLog(`[ChatStore] Loaded ${serverConversations.length} conversations from MongoDB (${localOnlyPreserved.length} local-only preserved)`);
           } catch (error) {
             console.error('[ChatStore] Failed to load conversations from MongoDB:', error);
             console.error('[ChatStore] Error details:', {
@@ -1060,17 +1255,22 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
       // No localStorage cache, no "saved vs stale" tracking needed.
       //
       // Options:
+      //   assistantMessageId: Select a specific turn even if a newer turn has started.
+      //   requireSuccess: Reject on a failed write so a new run cannot start
+      //     without the persisted user turn needed to recover it after tab close.
       //   skipNonFinal: When true, skip saving assistant messages that don't have
       //     isFinal=true. Used by periodic saves during streaming to avoid writing
       //     stale intermediate content to MongoDB. The final save (after streaming
       //     ends) omits this flag so the correct final content is written.
-      saveMessagesToServer: async (conversationId: string, options?: { skipNonFinal?: boolean }) => {
-        const storageMode = getStorageMode();
+      saveMessagesToServer: async (conversationId: string, options?: SaveMessagesOptions) => {
+        const storageMode = storageModeForStore();
         if (storageMode !== 'mongodb') return;
 
         const state = get();
         const conv = state.conversations.find((c: Conversation) => c.id === conversationId);
         if (!conv || conv.messages.length === 0) return;
+        if (conv.accessLevel === 'shared_readonly' || conv.accessLevel === 'admin_audit' ||
+            state.streamingConversations.get(conversationId)?.readOnly) return;
 
         // Stream events during streaming are stored at the conversation level
         // (conv.streamEvents) via addStreamEvent(). To persist them to MongoDB,
@@ -1089,18 +1289,23 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
 
         const toolStartCount = convStreamEvents.filter((e: StreamEvent) => e.type === 'tool_start').length;
         const toolEndCount = convStreamEvents.filter((e: StreamEvent) => e.type === 'tool_end').length;
-        console.log(`[Stream-DEBUG] saveMessagesToServer: conv=${conversationId.substring(0, 8)}, msgs=${conv.messages.length}, streamEvents=${convStreamEvents.length} (${toolStartCount} tool_starts, ${toolEndCount} tool_ends), lastAssistantIdx=${lastAssistantIdx}`);
+        debugLog(`[Stream-DEBUG] saveMessagesToServer: conv=${conversationId.substring(0, 8)}, msgs=${conv.messages.length}, streamEvents=${convStreamEvents.length} (${toolStartCount} tool_starts, ${toolEndCount} tool_ends), lastAssistantIdx=${lastAssistantIdx}`);
 
         let savedCount = 0;
 
-        // Only save the current turn. A queued batch can contain several user
+        // Only save one turn. A queued batch can contain several user
         // bubbles sharing one turn ID and one assistant response.
         // Messages are append-only: older messages were already persisted by prior
         // saveMessagesToServer calls. Re-saving them all is wasteful and causes
         // request spam (one POST per message × every turn).
-        const lastAssistantMsg = lastAssistantIdx >= 0 ? conv.messages[lastAssistantIdx] : null;
+        const assistantIdx = options?.assistantMessageId
+          ? conv.messages.findIndex(msg => msg.role === 'assistant' && msg.id === options.assistantMessageId)
+          : lastAssistantIdx;
+        if (options?.assistantMessageId && assistantIdx < 0) return;
+        const assistantMsg = assistantIdx >= 0 ? conv.messages[assistantIdx] : null;
+        if (assistantMsg?.isReadOnlyReplay) return;
         const messagesToSave: { msg: typeof conv.messages[0]; idx: number }[] = [];
-        const currentTurnId = lastAssistantMsg?.turnId;
+        const currentTurnId = assistantMsg?.turnId;
         if (currentTurnId) {
           conv.messages.forEach((message, index) => {
             if (message.role === 'user' && message.turnId === currentTurnId) {
@@ -1108,14 +1313,15 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
             }
           });
         } else {
-          for (let index = conv.messages.length - 1; index >= 0; index -= 1) {
+          const lastUserIdx = options?.assistantMessageId ? assistantIdx - 1 : conv.messages.length - 1;
+          for (let index = lastUserIdx; index >= 0; index -= 1) {
             if (conv.messages[index].role === 'user') {
               messagesToSave.push({ msg: conv.messages[index], idx: index });
               break;
             }
           }
         }
-        if (lastAssistantMsg) messagesToSave.push({ msg: lastAssistantMsg, idx: lastAssistantIdx });
+        if (assistantMsg) messagesToSave.push({ msg: assistantMsg, idx: assistantIdx });
 
         for (const { msg, idx } of messagesToSave) {
           // PERIODIC SAVE GUARD: Skip non-final assistant messages during
@@ -1124,7 +1330,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
           // content is written only by the post-stream save (which omits
           // skipNonFinal), ensuring MongoDB always ends up with the right data.
           if (options?.skipNonFinal && msg.role === 'assistant' && !msg.isFinal) {
-            console.log(`[ChatStore] Periodic save: skipping non-final assistant message ${msg.id.substring(0, 8)} (intermediate streaming content)`);
+            debugLog(`[ChatStore] Periodic save: skipping non-final assistant message ${msg.id.substring(0, 8)} (intermediate streaming content)`);
             continue;
           }
 
@@ -1133,7 +1339,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
             let serializedStreamEvents: StoredStreamEvent[] | undefined;
             if (idx === lastAssistantIdx && persistableStreamEvents.length > 0) {
               serializedStreamEvents = persistableStreamEvents.map(serializeStreamEvent);
-              console.log(`[ChatStore] Attaching ${persistableStreamEvents.length} conversation-level stream events to assistant message ${msg.id}`);
+              debugLog(`[ChatStore] Attaching ${persistableStreamEvents.length} conversation-level stream events to assistant message ${msg.id}`);
             }
 
             // Persist user attachments as artifacts so the upload stays in the
@@ -1173,6 +1379,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
                 ...(msg.taskId && { task_id: msg.taskId }),
                 ...(msg.isInterrupted && { is_interrupted: msg.isInterrupted }),
                 ...(msg.turnStatus && { turn_status: msg.turnStatus }),
+                ...((msg.error === "HARNESS_AGENT_NOT_READY" || msg.error === "ATTACHMENT_REJECTED") && { execution_error_code: msg.error }),
                 // agent_name + latency_ms power the Insights "Favorite Agents"
                 // and response-time analytics. Set on the finalized assistant
                 // message by DynamicAgentChatPanel.finalizeStreamLoop.
@@ -1180,16 +1387,19 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
                 ...(msg.latencyMs != null && { latency_ms: msg.latencyMs }),
               },
               stream_events: serializedStreamEvents,
-              ...(attachmentArtifacts && { artifacts: attachmentArtifacts }),
+              ...(msg.role === "assistant" && msg.error === "ATTACHMENT_REJECTED"
+                ? { artifacts: [{ type: "validation", name: "ATTACHMENT_REJECTED", data: {} }] }
+                : attachmentArtifacts && { artifacts: attachmentArtifacts }),
             });
 
             savedCount++;
           } catch (error) {
             console.error(`[ChatStore] Failed to save message ${msg.id}:`, getErrorMessage(error, ""));
+            if (options?.requireSuccess) throw error;
           }
         }
 
-        console.log(`[ChatStore] Upserted ${savedCount} messages (current turn) to MongoDB`);
+        debugLog(`[ChatStore] Upserted ${savedCount} messages (current turn) to MongoDB`);
       },
 
       // Load messages from MongoDB when opening a conversation.
@@ -1197,7 +1407,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
       // It merges server data (new messages, events) with local state, so it's safe
       // to call multiple times — it won't lose local-only state like feedback.
       loadMessagesFromServer: async (conversationId: string, options?: { force?: boolean }) => {
-        const storageMode = getStorageMode();
+        const storageMode = storageModeForStore();
         if (storageMode !== 'mongodb') return;
 
         const loadState = messageLoadState.get(conversationId);
@@ -1205,7 +1415,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
 
         // Prevent concurrent loads for the same conversation
         if (loadState?.inFlight) {
-          console.log('[ChatStore] Already loading messages for:', conversationId);
+          debugLog('[ChatStore] Already loading messages for:', conversationId);
           return;
         }
 
@@ -1215,15 +1425,15 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
         // overwrite the correct in-memory state with stale intermediate content.
         // Only force=true (manual reload) can bypass this guard.
         if (!force) {
-          const savePendingSince = pendingSaveTimestamps.get(conversationId);
+          const savePendingSince = pendingTurnSaves.get(conversationId)?.startedAt;
           if (savePendingSince) {
             const elapsed = Date.now() - savePendingSince;
             if (elapsed < PENDING_SAVE_GRACE_MS) {
-              console.log(`[ChatStore] Skipping load — save pending for ${conversationId.substring(0, 8)} (${elapsed}ms ago, grace ${PENDING_SAVE_GRACE_MS}ms)`);
+              debugLog(`[ChatStore] Skipping load — save pending for ${conversationId.substring(0, 8)} (${elapsed}ms ago, grace ${PENDING_SAVE_GRACE_MS}ms)`);
               return;
             }
             // Grace period expired but flag wasn't cleared (save may have failed silently)
-            pendingSaveTimestamps.delete(conversationId);
+            pendingTurnSaves.delete(conversationId);
           }
         }
 
@@ -1231,7 +1441,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
         if (!force && loadState?.lastLoadedAt) {
           const elapsed = Date.now() - loadState.lastLoadedAt;
           if (elapsed < MESSAGE_LOAD_COOLDOWN_MS) {
-            console.log(`[ChatStore] Skipping reload for ${conversationId} (loaded ${elapsed}ms ago, cooldown ${MESSAGE_LOAD_COOLDOWN_MS}ms)`);
+            debugLog(`[ChatStore] Skipping reload for ${conversationId} (loaded ${elapsed}ms ago, cooldown ${MESSAGE_LOAD_COOLDOWN_MS}ms)`);
             return;
           }
         }
@@ -1239,7 +1449,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
         messageLoadState.set(conversationId, { inFlight: true, lastLoadedAt: loadState?.lastLoadedAt ?? 0 });
 
         try {
-          console.log(`[ChatStore] Loading messages from MongoDB for: ${conversationId}`);
+          debugLog(`[ChatStore] Loading messages from MongoDB for: ${conversationId}`);
           const response = await apiClient.getMessages(conversationId, {
             page: 1,
             page_size: MESSAGE_PAGE_SIZE,
@@ -1247,7 +1457,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
           });
 
           if (!response?.items || response.items.length === 0) {
-            console.log('[ChatStore] No messages found in MongoDB for:', conversationId);
+            debugLog('[ChatStore] No messages found in MongoDB for:', conversationId);
             set((state: ChatState) => ({
               messageHistory: {
                 ...state.messageHistory,
@@ -1285,13 +1495,13 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
 
           const toolStartCount = lastTurnStreamEvents.filter((e: StreamEvent) => e.type === 'tool_start').length;
           const toolEndCount = lastTurnStreamEvents.filter((e: StreamEvent) => e.type === 'tool_end').length;
-          console.log(`[Stream-DEBUG] loadMessagesFromServer: conv=${conversationId.substring(0, 8)}, msgs=${messages.length}, lastAssistant=${lastAssistantMsg?.id?.substring(0, 8) ?? 'NONE'}, lastTurnStreamEvents=${lastTurnStreamEvents.length} (${toolStartCount} tool_starts, ${toolEndCount} tool_ends), isStreaming=${isCurrentlyStreaming}`);
+          debugLog(`[Stream-DEBUG] loadMessagesFromServer: conv=${conversationId.substring(0, 8)}, msgs=${messages.length}, lastAssistant=${lastAssistantMsg?.id?.substring(0, 8) ?? 'NONE'}, lastTurnStreamEvents=${lastTurnStreamEvents.length} (${toolStartCount} tool_starts, ${toolEndCount} tool_ends), isStreaming=${isCurrentlyStreaming}`);
 
           if (isCurrentlyStreaming) {
             // Conversation is actively streaming — the in-memory Zustand state is the
             // live buffer being built by the stream. Don't overwrite it with stale MongoDB
             // data. Only merge stream events from MongoDB into local messages that lack them.
-            console.log(`[Stream-DEBUG] ⚠️ loadMessagesFromServer: conversation is streaming — merging events only, preserving live messages`);
+            debugLog(`[Stream-DEBUG] ⚠️ loadMessagesFromServer: conversation is streaming — merging events only, preserving live messages`);
 
             const serverEventsByMsgId = new Map<string, StreamEvent[]>();
             for (const msg of messages) {
@@ -1341,14 +1551,14 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
               };
             });
 
-            console.log(`[ChatStore] Loaded ${messages.length} messages with ${lastTurnStreamEvents.length} stream events from MongoDB for: ${conversationId}`);
+            debugLog(`[ChatStore] Loaded ${messages.length} messages with ${lastTurnStreamEvents.length} stream events from MongoDB for: ${conversationId}`);
           }
 
         } catch (error) {
           if (getErrorMessage(error, "")?.includes('401') || getErrorMessage(error, "")?.includes('Unauthorized')) {
-            console.log('[ChatStore] Not authenticated, skipping message load');
+            debugLog('[ChatStore] Not authenticated, skipping message load');
           } else if (getErrorMessage(error, "")?.includes('404')) {
-            console.log('[ChatStore] Conversation not found in MongoDB (normal for new conversations)');
+            debugLog('[ChatStore] Conversation not found in MongoDB (normal for new conversations)');
           } else {
             console.error('[ChatStore] Failed to load messages from MongoDB:', error);
           }
@@ -1358,7 +1568,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
       },
 
       loadOlderMessagesFromServer: async (conversationId: string) => {
-        if (getStorageMode() !== 'mongodb') return;
+        if (storageModeForStore() !== 'mongodb') return;
 
         const history = get().messageHistory[conversationId];
         if (!history) {
@@ -1441,7 +1651,7 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
           }),
         }));
 
-        console.log(`[ChatStore] Evicted content from ${evictedCount} messages (~${(freedChars / 1024).toFixed(0)}KB freed) for: ${conversationId.substring(0, 8)}`);
+        debugLog(`[ChatStore] Evicted content from ${evictedCount} messages (~${(freedChars / 1024).toFixed(0)}KB freed) for: ${conversationId.substring(0, 8)}`);
       },
 
       markConversationUnviewed: (conversationId: string) => {
@@ -1483,7 +1693,48 @@ const storeImplementation: StateCreator<ChatState> = (set, get) => ({
       isConversationInputRequired: (conversationId: string) => {
         return get().inputRequiredConversations.has(conversationId);
       },
-});
+  });
+}
+
+const storeImplementation = createChatState();
+
+/** Independent chat state for assistants with their own history lifecycle. */
+export function createEphemeralChatStore() {
+  return create<ChatState>()(createChatState(true));
+}
+
+export type ChatStore = ReturnType<typeof createEphemeralChatStore>;
+
+/** Restore authorized helper history without changing the main chat store. */
+export async function restorePlatformHelperConversation(store: ChatStore, id: string, signal?: AbortSignal) {
+  const before = store.getState().conversations.find((item) => item.id === id);
+  const response = await fetch(`/api/platform/helper/history/${encodeURIComponent(id)}`, { signal, cache: "no-store" });
+  if (!response.ok) throw new Error("Could not open this helper conversation.");
+  const saved: {
+    _id: string;
+    title: string;
+    created_at: string;
+    updated_at: string;
+    messages: StoredMessage[];
+  } = await response.json();
+  signal?.throwIfAborted();
+  store.setState((state) => {
+    const current = state.conversations.find((item) => item.id === id);
+    if (state.streamingConversations.has(id) || current !== before) return state;
+    const conversation: Conversation = {
+      id: saved._id,
+      title: saved.title,
+      createdAt: new Date(saved.created_at),
+      updatedAt: new Date(saved.updated_at),
+      messages: deserializeMessages(saved.messages),
+      participants: buildParticipants("platform-helper"),
+      streamEvents: [],
+    };
+    const others = state.conversations.filter((item) => item.id !== id);
+    return { conversations: [conversation, ...others] };
+  });
+  store.getState().setActiveConversation(id);
+}
 
 // Export store with conditional persistence based on storage mode
 export const useChatStore = shouldUseLocalStorage()
@@ -1511,12 +1762,10 @@ export const useChatStore = shouldUseLocalStorage()
               updatedAt: new Date(conv.updatedAt),
               streamEvents: [],
               messages: conv.messages.map((msg, idx, allMsgs) => {
-                // CRASH RECOVERY: Mark non-final assistant messages as interrupted.
-                // After a page crash/reload, streamingConversations is empty (not persisted),
-                // so any assistant message without isFinal=true was mid-stream when the tab died.
-                //
-                // HEAL: If a subsequent user message exists, the response actually completed
-                // — the original session just didn't persist isFinal=true before crashing.
+                // A different tab may own a non-final turn. Rehydration cannot
+                // tell whether that tab is still running, so only an explicit
+                // terminal status should show the interruption banner.
+                // A later user turn proves a stale non-final answer completed.
                 let healed = false;
                 if (msg.role === 'assistant' && !msg.isFinal) {
                   const hasFollowUp = allMsgs.slice(idx + 1).some(m => m.role === 'user');
@@ -1527,9 +1776,7 @@ export const useChatStore = shouldUseLocalStorage()
                   timestamp: new Date(msg.timestamp),
                   streamEvents: undefined,
                   isFinal: healed ? true : msg.isFinal,
-                  isInterrupted: healed
-                    ? false
-                    : (msg.role === 'assistant' && !msg.isFinal ? true : msg.isInterrupted),
+                  isInterrupted: !healed && msg.turnStatus === 'interrupted',
                 };
               }),
             }));
@@ -1552,131 +1799,133 @@ export const useChatStore = shouldUseLocalStorage()
 //                           __caipeDebug.localStorage()    — raw localStorage data
 // ═══════════════════════════════════════════════════════════════
 if (typeof window !== 'undefined') {
-  window.__caipeDebug = {
-    /** Show local messages for the active conversation */
-    messages: () => {
-      const state = useChatStore.getState();
-      const conv = state.conversations.find((c: Conversation) => c.id === state.activeConversationId);
-      if (!conv) { console.log('No active conversation'); return; }
-      console.log(`Conversation: ${conv.id} (${conv.title || 'untitled'})`);
-      console.log(`Messages: ${conv.messages.length}`);
-      console.table(conv.messages.map((m: ChatMessage) => ({
-        id: m.id?.substring(0, 8),
-        role: m.role,
-        contentLen: m.content?.length || 0,
-        contentPreview: (m.content || '').substring(0, 80),
-        isFinal: m.isFinal,
-        isInterrupted: m.isInterrupted,
-        taskId: m.taskId?.substring(0, 8),
-        turnId: m.turnId?.substring(0, 8),
-        streamEvents: m.streamEvents?.length || 0,
-      })));
-      return conv.messages;
-    },
-    /** Fetch messages from MongoDB for the active conversation and compare */
-    compare: async () => {
-      const state = useChatStore.getState();
-      const convId = state.activeConversationId;
-      if (!convId) { console.log('No active conversation'); return; }
-      const conv = state.conversations.find((c: Conversation) => c.id === convId);
-      const localMsgs = conv?.messages || [];
+  if (isDebugLoggingEnabled()) {
+    window.__caipeDebug = {
+      /** Show local messages for the active conversation */
+      messages: () => {
+        const state = useChatStore.getState();
+        const conv = state.conversations.find((c: Conversation) => c.id === state.activeConversationId);
+        if (!conv) { console.log('No active conversation'); return; }
+        console.log(`Conversation: ${conv.id} (${conv.title || 'untitled'})`);
+        console.log(`Messages: ${conv.messages.length}`);
+        console.table(conv.messages.map((m: ChatMessage) => ({
+          id: m.id?.substring(0, 8),
+          role: m.role,
+          contentLen: m.content?.length || 0,
+          contentPreview: (m.content || '').substring(0, 80),
+          isFinal: m.isFinal,
+          isInterrupted: m.isInterrupted,
+          taskId: m.taskId?.substring(0, 8),
+          turnId: m.turnId?.substring(0, 8),
+          streamEvents: m.streamEvents?.length || 0,
+        })));
+        return conv.messages;
+      },
+      /** Fetch messages from MongoDB for the active conversation and compare */
+      compare: async () => {
+        const state = useChatStore.getState();
+        const convId = state.activeConversationId;
+        if (!convId) { console.log('No active conversation'); return; }
+        const conv = state.conversations.find((c: Conversation) => c.id === convId);
+        const localMsgs = conv?.messages || [];
 
-      try {
-        const res = await fetch(`/api/chat/conversations/${convId}/messages?pageSize=100`);
+        try {
+          const res = await fetch(`/api/chat/conversations/${encodeURIComponent(convId)}/messages?pageSize=100`);
+          const data = await res.json();
+          const mongoMsgs = data.items || data.data || [];
+
+          console.log(`\n=== COMPARISON for ${convId} ===`);
+          console.log(`Local: ${localMsgs.length} messages | MongoDB: ${mongoMsgs.length} messages`);
+
+          const maxLen = Math.max(localMsgs.length, mongoMsgs.length);
+          const rows = [];
+          for (let i = 0; i < maxLen; i++) {
+            const local = localMsgs[i] as ChatMessage | undefined;
+            const mongo = mongoMsgs[i] as StoredMessage | undefined;
+            rows.push({
+              '#': i,
+              localId: local?.id?.substring(0, 8) || '—',
+              mongoId: (mongo?.message_id || mongo?._id?.toString())?.substring(0, 8) || '—',
+              role: local?.role || mongo?.role || '—',
+              localContentLen: local?.content?.length || 0,
+              mongoContentLen: mongo?.content?.length || 0,
+              contentMatch: local && mongo ? (local.content?.length === mongo.content?.length ? '✅' : `❌ Δ${(local.content?.length || 0) - (mongo.content?.length || 0)}`) : '—',
+              localIsFinal: local?.isFinal,
+              mongoIsFinal: mongo?.metadata?.is_final,
+              finalMatch: local && mongo ? (Boolean(local.isFinal) === Boolean(mongo.metadata?.is_final) ? '✅' : '❌') : '—',
+              localInterrupted: local?.isInterrupted,
+              mongoInterrupted: mongo?.metadata?.is_interrupted,
+              localEvents: local?.streamEvents?.length || 0,
+              mongoEvents: mongo?.stream_events?.length || 0,
+            });
+          }
+          console.table(rows);
+          return { local: localMsgs, mongo: mongoMsgs, rows };
+        } catch (err) {
+          console.error('Failed to fetch from MongoDB:', err);
+        }
+      },
+      /** Fetch raw MongoDB messages for active conversation */
+      mongo: async () => {
+        const convId = useChatStore.getState().activeConversationId;
+        if (!convId) { console.log('No active conversation'); return; }
+        const res = await fetch(`/api/chat/conversations/${encodeURIComponent(convId)}/messages?pageSize=100`);
         const data = await res.json();
-        const mongoMsgs = data.items || data.data || [];
-
-        console.log(`\n=== COMPARISON for ${convId} ===`);
-        console.log(`Local: ${localMsgs.length} messages | MongoDB: ${mongoMsgs.length} messages`);
-
-        const maxLen = Math.max(localMsgs.length, mongoMsgs.length);
-        const rows = [];
-        for (let i = 0; i < maxLen; i++) {
-          const local = localMsgs[i] as ChatMessage | undefined;
-          const mongo = mongoMsgs[i] as StoredMessage | undefined;
-          rows.push({
-            '#': i,
-            localId: local?.id?.substring(0, 8) || '—',
-            mongoId: (mongo?.message_id || mongo?._id?.toString())?.substring(0, 8) || '—',
-            role: local?.role || mongo?.role || '—',
-            localContentLen: local?.content?.length || 0,
-            mongoContentLen: mongo?.content?.length || 0,
-            contentMatch: local && mongo ? (local.content?.length === mongo.content?.length ? '✅' : `❌ Δ${(local.content?.length || 0) - (mongo.content?.length || 0)}`) : '—',
-            localIsFinal: local?.isFinal,
-            mongoIsFinal: mongo?.metadata?.is_final,
-            finalMatch: local && mongo ? (Boolean(local.isFinal) === Boolean(mongo.metadata?.is_final) ? '✅' : '❌') : '—',
-            localInterrupted: local?.isInterrupted,
-            mongoInterrupted: mongo?.metadata?.is_interrupted,
-            localEvents: local?.streamEvents?.length || 0,
-            mongoEvents: mongo?.stream_events?.length || 0,
-          });
-        }
-        console.table(rows);
-        return { local: localMsgs, mongo: mongoMsgs, rows };
-      } catch (err) {
-        console.error('Failed to fetch from MongoDB:', err);
-      }
-    },
-    /** Fetch raw MongoDB messages for active conversation */
-    mongo: async () => {
-      const convId = useChatStore.getState().activeConversationId;
-      if (!convId) { console.log('No active conversation'); return; }
-      const res = await fetch(`/api/chat/conversations/${convId}/messages?pageSize=100`);
-      const data = await res.json();
-      const items = (data.items || data.data || []) as StoredMessage[];
-      console.log(`MongoDB: ${items.length} messages for ${convId}`);
-      console.table(items.map((message) => ({
-        id: (message.message_id || message._id?.toString())?.substring(0, 8),
-        role: message.role,
-        contentLen: message.content?.length || 0,
-        contentPreview: (message.content || '').substring(0, 80),
-        is_final: message.metadata?.is_final,
-        is_interrupted: message.metadata?.is_interrupted,
-        task_id: message.metadata?.task_id?.substring(0, 8),
-        events: message.stream_events?.length || 0,
-      })));
-      return items;
-    },
-    /** Show raw localStorage cache data */
-    localStorage: () => {
-      for (const key of ['caipe-chat-history', 'caipe-chat-history-mongodb-cache']) {
-        const raw = window.localStorage.getItem(key);
-        if (raw) {
-          try {
-            const parsed = JSON.parse(raw);
-            const convs = (parsed?.state?.conversations || []) as DebugLocalConversation[];
-            console.log(`\n=== ${key} ===`);
-            console.log(`Conversations: ${convs.length}`);
-            for (const conv of convs) {
-              console.log(`  ${conv.id?.substring(0, 8)}: "${conv.title}" — ${conv.messages?.length || 0} messages`);
-              if (conv.messages) {
-                console.table(conv.messages.map((message) => ({
-                  id: message.id?.substring(0, 8),
-                  role: message.role,
-                  contentLen: message.content?.length || 0,
-                  isFinal: message.isFinal,
-                  isInterrupted: message.isInterrupted,
-                })));
+        const items = (data.items || data.data || []) as StoredMessage[];
+        console.log(`MongoDB: ${items.length} messages for ${convId}`);
+        console.table(items.map((message) => ({
+          id: (message.message_id || message._id?.toString())?.substring(0, 8),
+          role: message.role,
+          contentLen: message.content?.length || 0,
+          contentPreview: (message.content || '').substring(0, 80),
+          is_final: message.metadata?.is_final,
+          is_interrupted: message.metadata?.is_interrupted,
+          task_id: message.metadata?.task_id?.substring(0, 8),
+          events: message.stream_events?.length || 0,
+        })));
+        return items;
+      },
+      /** Show raw localStorage cache data */
+      localStorage: () => {
+        for (const key of ['caipe-chat-history', 'caipe-chat-history-mongodb-cache']) {
+          const raw = window.localStorage.getItem(key);
+          if (raw) {
+            try {
+              const parsed = JSON.parse(raw);
+              const convs = (parsed?.state?.conversations || []) as DebugLocalConversation[];
+              console.log(`\n=== ${key} ===`);
+              console.log(`Conversations: ${convs.length}`);
+              for (const conv of convs) {
+                console.log(`  ${conv.id?.substring(0, 8)}: "${conv.title}" — ${conv.messages?.length || 0} messages`);
+                if (conv.messages) {
+                  console.table(conv.messages.map((message) => ({
+                    id: message.id?.substring(0, 8),
+                    role: message.role,
+                    contentLen: message.content?.length || 0,
+                    isFinal: message.isFinal,
+                    isInterrupted: message.isInterrupted,
+                  })));
+                }
               }
-            }
-          } catch { console.log(`${key}: parse error`); }
-        } else {
-          console.log(`${key}: not found`);
+            } catch { console.log(`${key}: parse error`); }
+          } else {
+            console.log(`${key}: not found`);
+          }
         }
-      }
-    },
-    /** Show storage mode info */
-    storageMode: () => {
-      const mode = getStorageMode();
-      console.log(`Storage mode: ${mode}`);
-      if (mode === 'mongodb') {
-        console.log('MongoDB is sole source of truth — no localStorage cache');
-      } else {
-        console.log('localStorage mode — data persisted in browser only');
-      }
-    },
-  };
-  console.log('[CAIPE] Debug helpers available: __caipeDebug.messages(), __caipeDebug.compare(), __caipeDebug.mongo(), __caipeDebug.localStorage(), __caipeDebug.storageMode()');
+      },
+      /** Show storage mode info */
+      storageMode: () => {
+        const mode = getStorageMode();
+        console.log(`Storage mode: ${mode}`);
+        if (mode === 'mongodb') {
+          console.log('MongoDB is sole source of truth — no localStorage cache');
+        } else {
+          console.log('localStorage mode — data persisted in browser only');
+        }
+      },
+    };
+    console.log('[CAIPE] Debug helpers available: __caipeDebug.messages(), __caipeDebug.compare(), __caipeDebug.mongo(), __caipeDebug.localStorage(), __caipeDebug.storageMode()');
+  }
 
   // ── ONE-TIME CLEANUP: Remove stale localStorage cache from MongoDB mode ──
   // Previous versions used localStorage as a cache in MongoDB mode under the key
@@ -1685,7 +1934,7 @@ if (typeof window !== 'undefined') {
   if (getStorageMode() === 'mongodb') {
     const staleKey = 'caipe-chat-history-mongodb-cache';
     if (window.localStorage.getItem(staleKey)) {
-      console.log(`[ChatStore] Removing stale localStorage cache: ${staleKey}`);
+      debugLog(`[ChatStore] Removing stale localStorage cache: ${staleKey}`);
       window.localStorage.removeItem(staleKey);
     }
   }
@@ -1702,7 +1951,7 @@ if (typeof window !== 'undefined') {
     const state = useChatStore.getState();
     if (state.streamingConversations.size === 0) return;
 
-    console.log(`[ChatStore] Tab hidden/closing — saving ${state.streamingConversations.size} in-flight conversation(s)`);
+    debugLog(`[ChatStore] Tab hidden/closing — saving ${state.streamingConversations.size} in-flight conversation(s)`);
     for (const [conversationId] of state.streamingConversations) {
       // Reset periodic save counter
       eventCountSinceLastSave.delete(conversationId);
@@ -1723,19 +1972,21 @@ if (typeof window !== 'undefined') {
   });
 
   // Fallback: beforeunload for older browsers and explicit tab close.
-  // Also prompts the user to confirm if any conversations are actively streaming,
-  // so they don't accidentally lose an in-flight response.
+  // Engine runs survive a subscriber disconnect. Warn only for streams whose
+  // server has not confirmed refresh recovery, including legacy execution.
   window.addEventListener('beforeunload', (e: BeforeUnloadEvent) => {
     saveInflightConversations();
 
     const state = useChatStore.getState();
-    if (state.streamingConversations.size > 0) {
+    const interruptedCount = [...state.streamingConversations.values()].filter(
+      stream => !stream.streamAdapter?.canRecoverOnRefresh,
+    ).length;
+    if (interruptedCount > 0) {
       e.preventDefault();
-      const count = state.streamingConversations.size;
       const msg =
-        count === 1
+        interruptedCount === 1
           ? 'You have 1 live chat receiving a response. Refreshing will interrupt it.'
-          : `You have ${count} live chats receiving responses. Refreshing will interrupt them.`;
+          : `You have ${interruptedCount} live chats receiving responses. Refreshing will interrupt them.`;
       e.returnValue = msg;
     }
   });

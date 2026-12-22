@@ -10,6 +10,7 @@ Mongo container.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -34,6 +35,7 @@ from autonomous_agents.services.mongo import (
     MongoTaskStoreAdapter,
     RunStore,
     TaskAlreadyExistsError,
+    TaskConflictError,
     TaskNotFoundError,
     TaskStore,
 )
@@ -106,6 +108,19 @@ def service() -> MongoService:
     )
     svc.connect_with_client(AsyncMongoMockClient())
     return svc
+
+
+async def test_active_one_off_counts_exclude_recurring_and_finished_work(service: MongoService):
+    collection = service._require_primary()[service.settings.mongodb_delayed_runs_collection]
+    await collection.insert_many([
+        {"task_id": "one", "status": "pending"},
+        {"task_id": "one", "status": "claimed"},
+        {"task_id": "one", "status": "succeeded"},
+        {"task_id": "one", "status": "pending", "kind": "scheduled"},
+        {"task_id": "other", "status": "pending"},
+    ])
+    assert await service.active_one_off_counts(["one", "empty"]) == {"one": 2}
+    assert await service.active_one_off_counts([]) == {}
 
 
 def _task(
@@ -182,16 +197,26 @@ class TestLifecycle:
 
 
 class TestTaskCrud:
+    async def test_version_history_never_persists_webhook_signing_secret(self, service: MongoService):
+        task = _task("secret-history", trigger=WebhookTrigger(secret="signing-secret", provider="github"))
+        await service.create_task(task)
+        updated = await service.update_task(task.id, task.model_copy(update={"name": "Renamed webhook"}))
+        assert "secret" not in updated.versions[0]["definition"]["trigger"]
+        raw = await service._tasks().find_one({"_id": task.id})
+        assert "signing-secret" not in str(raw)
+
     """``create_task`` / ``get_task`` / ``list_tasks`` / ``update_task`` / ``delete_task``."""
 
     async def test_create_and_get_round_trip(self, service: MongoService):
-        """``create_task`` returns the input and ``get_task`` echoes it back."""
+        """CRUD preserves the definition and projects its durable next fire."""
         task = _task("t1")
         created = await service.create_task(task)
-        assert created == task
+        assert created.model_dump() == task.model_dump()
 
         fetched = await service.get_task("t1")
-        assert fetched == task
+        assert fetched.model_dump() == task.model_dump()
+        assert created.next_run_at is not None and fetched.next_run_at is not None
+        assert created.next_run_at == fetched.next_run_at.replace(tzinfo=timezone.utc)
 
     async def test_get_returns_none_for_missing_task(self, service: MongoService):
         """``get_task`` returns None for unknown ids."""
@@ -223,7 +248,9 @@ class TestTaskCrud:
             enabled=False,
         )
         returned = await service.update_task("t1", new_version)
-        assert returned == new_version
+        assert returned.version == 2
+        assert returned.versions[0]["definition"]["name"] == "Task t1"
+        assert returned.prompt == new_version.prompt
 
         fetched = await service.get_task("t1")
         assert fetched is not None
@@ -253,14 +280,18 @@ class TestTaskCrud:
         assert await service.get_task("t1") is None
         assert await service.get_task("t2") is not None
 
-    async def test_delete_purges_runs_and_chat_history_for_reused_task_id(self, service: MongoService):
-        """``delete_task`` cascades to runs + chat history so a recreated task starts clean."""
+    async def test_delete_purges_runs_and_chat_history_for_reused_task_id(self, service: MongoService) -> None:
+        """``delete_task`` purges runs, trigger claims and chat history before ID reuse."""
         task = _task("t1")
         await service.create_task(task)
 
         run = _make_run("r1", task_id="t1", status=TaskStatus.SUCCESS)
         run.response_preview = "old response"
         await service.record_run(run)
+        trigger_key = "t1:manual:example-request"
+        await service.record_trigger_instance({"_id": trigger_key, "task_id": "t1",
+            "run_id": "r1", "manual_queue_accepted": True})
+        await service.record_trigger_instance({"_id": "unrelated", "task_id": "t2"})
         await service.publish_creation_intent(task)
         await service.publish_preflight_ack(
             task,
@@ -279,12 +310,16 @@ class TestTaskCrud:
 
         await service.delete_task("t1")
 
+        assert await service.get_trigger_instance(trigger_key) is None
+        assert await service.get_trigger_instance("unrelated") is not None
         assert await service._runs().count_documents({"task_id": "t1"}) == 0
         assert await service._conversations().count_documents({"_id": conv_id}) == 0
         assert await service._messages().count_documents({"conversation_id": conv_id}) == 0
 
         recreated = _task("t1", name="Replacement task")
         await service.create_task(recreated)
+        claimed, _ = await service.record_trigger_instance({"_id": trigger_key, "task_id": "t1", "run_id": "new-run"})
+        assert claimed is True
         await service.publish_creation_intent(recreated)
 
         assert await service._runs().count_documents({"task_id": "t1"}) == 0
@@ -433,6 +468,11 @@ class TestChatHistory:
         msgs = [doc async for doc in service._messages().find({})]
         assert len(convs) == 1
         assert len(msgs) == 2
+        assert {message["metadata"]["run_id"] for message in msgs} == {"run-001"}
+        assert {message["metadata"]["kind"] for message in msgs} == {
+            "run_request",
+            "run_response",
+        }
 
     async def test_conversation_id_matches_ui_uuid_shape(self, service: MongoService):
         """Derived conversation id matches the UI's ``validateUUID`` regex."""
@@ -448,6 +488,7 @@ class TestChatHistory:
             status=TaskStatus.SUCCESS,
             started_at=_spaced(0),
             finished_at=_spaced(1),
+            execution_context_id="run-context-r1",
         )
         await service.publish_run(
             run,
@@ -462,6 +503,7 @@ class TestChatHistory:
         assert conv["owner_id"] == "autonomous@system"
         assert conv["agent_id"] == "github"
         assert conv["task_id"] == "weekly-prs"
+        assert conv["execution_context_id"] == "run-context-r1"
         assert conv["metadata"]["task_name"] == "Weekly PR Review"
         assert "autonomous" in conv["tags"]
         assert "weekly-prs" in conv["tags"]
@@ -471,6 +513,41 @@ class TestChatHistory:
             {"type": "user", "id": "autonomous@system"},
             {"type": "agent", "id": "github"},
         ]
+
+    async def test_existing_task_conversation_self_heals_autonomous_provenance(
+        self, service: MongoService
+    ):
+        """Legacy task chats without top-level provenance leave normal Chat history."""
+        task_id = "legacy-task"
+        conv_id = conversation_id_for_task(task_id)
+        await service._conversations().insert_one(
+            {
+                "_id": conv_id,
+                "title": "[Autonomous] Legacy Task",
+                "owner_id": "alice@example.com",
+                "created_at": _spaced(0),
+                "updated_at": _spaced(0),
+            }
+        )
+
+        await service.publish_run(
+            TaskRun(
+                run_id="legacy-run",
+                task_id=task_id,
+                task_name="Legacy Task",
+                status=TaskStatus.SUCCESS,
+                started_at=_spaced(1),
+                finished_at=_spaced(2),
+            ),
+            prompt="hello",
+            response="world",
+            error=None,
+            agent="github",
+        )
+
+        conv = await service._conversations().find_one({"_id": conv_id})
+        assert conv["source"] == "autonomous"
+        assert conv["task_id"] == task_id
 
     async def test_publish_run_is_idempotent_across_status_transitions(self, service: MongoService):
         """RUNNING => SUCCESS overwrites the existing message slots; no duplicates."""
@@ -799,3 +876,43 @@ class TestChatHistoryPublisherOwnership:
         user_participants = [p for p in conv["participants"] if p["type"] == "user"]
         assert len(user_participants) == 1
         assert user_participants[0]["id"] == "bob@example.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_concurrent_edits_compare_revision_atomically(service: MongoService, legacy: bool):
+    await service.create_task(_task("concurrent"))
+    if legacy:
+        await service._tasks().update_one({"_id": "concurrent"}, {"$unset": {"revision": ""}})
+    first = await service.get_task("concurrent")
+    second = await service.get_task("concurrent")
+    assert first is not None and second is not None
+    outcomes = await asyncio.gather(
+        service.update_task("concurrent", first.model_copy(update={"enabled": False})),
+        service.update_task("concurrent", second.model_copy(update={"name": "Renamed"})),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(outcome, TaskConflictError) for outcome in outcomes) == 1
+    saved = await service.get_task("concurrent")
+    assert saved is not None and saved.revision == 1
+    assert saved.enabled is False
+    assert saved.name == first.name
+    with pytest.raises(TaskConflictError):
+        await service.update_task("concurrent", second)
+    assert (await service.get_task("concurrent")) == saved
+
+
+@pytest.mark.parametrize("date_format", ["bson", "json", "offset"])
+async def test_last_run_summary_keeps_latest_started_run(service, date_format):
+    task = _task("overlap")
+    await service.create_task(task)
+    latest = _make_run("new", task_id=task.id, started_at=_spaced(20), status=TaskStatus.RUNNING)
+    await service.record_run(latest)
+    if date_format != "json":
+        date = latest.started_at if date_format == "bson" else latest.started_at.astimezone(timezone(timedelta(hours=5))).isoformat()
+        await service._tasks().update_one({"_id": task.id}, {"$set": {"last_run.started_at": date}})
+    await service.record_run(_make_run("old", task_id=task.id, started_at=_spaced(10), status=TaskStatus.FAILED))
+    assert (await service.get_task(task.id)).last_run["run_id"] == "new"
+    await service.record_run(latest.model_copy(update={"status": TaskStatus.SUCCESS}))
+    assert (await service.get_task(task.id)).last_run["status"] == "success"
+    assert len(await service.list_runs_by_task(task.id)) == 2

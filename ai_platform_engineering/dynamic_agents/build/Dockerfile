@@ -4,7 +4,7 @@
 # =============================================================================
 # Stage 1: Builder - Install dependencies with uv
 # =============================================================================
-FROM ghcr.io/astral-sh/uv:0.12.6-python3.14-trixie-slim AS builder
+FROM ghcr.io/astral-sh/uv:0.13.4-python3.14-trixie-slim AS builder
 
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 
@@ -13,14 +13,24 @@ ENV UV_PYTHON_DOWNLOADS=0
 
 WORKDIR /app/dynamic_agents
 
-# Install dependencies first (cached layer)
+# Build context is the REPOSITORY ROOT, not this directory, so shared source
+# under ai_platform_engineering/ can be copied into the image. Changing this
+# back to a component-scoped context is what previously forced shared modules
+# to be duplicated into the component tree.
+# Shared LLM construction: a uv path dependency, declared in pyproject.toml as
+# `llm-wrapper = { path = "../llm_wrapper" }`. WORKDIR is /app/dynamic_agents, so
+# it must land at /app/llm_wrapper for that relative path to resolve, and it must
+# exist before `uv sync` runs.
+COPY ai_platform_engineering/llm_wrapper/ /app/llm_wrapper/
+
 RUN --mount=type=cache,target=/root/.cache/uv \
-    --mount=type=bind,source=uv.lock,target=uv.lock \
-    --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
+    --mount=type=bind,source=ai_platform_engineering/dynamic_agents/uv.lock,target=uv.lock \
+    --mount=type=bind,source=ai_platform_engineering/dynamic_agents/pyproject.toml,target=pyproject.toml \
     UV_HTTP_TIMEOUT=900 uv sync --locked --no-install-project --no-dev
 
-# Copy source code and install project
-COPY . .
+# Component source.
+COPY ai_platform_engineering/dynamic_agents/ .
+
 RUN --mount=type=cache,target=/root/.cache/uv \
     UV_HTTP_TIMEOUT=900 uv sync --locked --no-dev
 
@@ -80,11 +90,17 @@ RUN groupadd -g 1001 app && useradd -u 1001 -g app -m app
 
 # Copy application from builder
 COPY --from=builder --chown=app:app /app /app
+COPY docs/docs/architecture/autonomous-agents.md docs/docs/architecture/scheduler.md /app/help-docs/architecture/
+COPY docs/docs/features/*.md /app/help-docs/features/
+COPY docs/docs/getting-started/first-agent.md docs/docs/getting-started/user-interfaces.md /app/help-docs/getting-started/
+COPY docs/docs/knowledge_bases/*.md /app/help-docs/knowledge_bases/
+COPY docs/docs/security/rbac/feature-guide.md /app/help-docs/security/rbac/
 
 WORKDIR /app/dynamic_agents
 
 # Add virtual environment to PATH
 ENV PATH="/app/dynamic_agents/.venv/bin:$PATH"
+
 
 # Run as non-root user
 USER app

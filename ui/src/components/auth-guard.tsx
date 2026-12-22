@@ -2,10 +2,13 @@
 
 import { LoadingScreen } from "@/components/loading-screen";
 import { isTokenExpired } from "@/lib/auth-utils";
+import { buildLoginUrl, clearLoginReturnTo } from "@/lib/auth/callback-url";
 import { getConfig } from "@/lib/config";
-import { signOut,useSession } from "next-auth/react";
+import { debugLog } from "@/lib/debug-log";
+import { useSession } from "next-auth/react";
+import { signOutWithFeedback } from "@/lib/sign-out";
 import { usePathname,useRouter } from "next/navigation";
-import { useCallback,useEffect,useState } from "react";
+import { useCallback,useEffect,useRef,useState } from "react";
 
 interface AuthGuardProps {
   children: React.ReactNode;
@@ -19,22 +22,21 @@ interface AuthGuardProps {
  * Also checks for the deployment-configured group-based admission gate.
  */
 export function AuthGuard({ children }: AuthGuardProps) {
-  const { data: session, status } = useSession();
+  const { data: session, status, update } = useSession();
   const router = useRouter();
   const pathname = usePathname();
   const [loadingTimeout, setLoadingTimeout] = useState(false);
   const [autoResetInitiated, setAutoResetInitiated] = useState(false);
+  const signOutStarted = useRef(false);
 
   /**
    * Build a login URL that preserves the current page as callbackUrl so the
    * user returns here after re-authenticating (e.g. /chat/<uuid>).
    */
   const loginUrl = useCallback((params?: string): string => {
-    const cb = pathname && pathname !== '/' && pathname !== '/login'
-      ? `callbackUrl=${encodeURIComponent(pathname)}`
-      : '';
-    const parts = [params, cb].filter(Boolean).join('&');
-    return parts ? `/login?${parts}` : '/login';
+    const target = typeof window !== 'undefined' && window.location.pathname === pathname
+      ? `${pathname}${window.location.search}${window.location.hash}` : pathname;
+    return buildLoginUrl(target, params);
   }, [pathname]);
 
   // Check for corrupted session cookies on mount
@@ -95,6 +97,7 @@ export function AuthGuard({ children }: AuthGuardProps) {
   }, [status, autoResetInitiated, loginUrl]);
 
   useEffect(() => {
+    if (status !== "authenticated" || !session?.error) signOutStarted.current = false;
     if (!getConfig('ssoEnabled')) {
       return;
     }
@@ -110,6 +113,7 @@ export function AuthGuard({ children }: AuthGuardProps) {
 
     // User is authenticated, check authorization and token expiry
     if (status === "authenticated") {
+      if (session?.error === "SessionUnavailable") return;
       // Check if TokenExpiryGuard is already handling expiry (prevents flickering)
       const isTokenExpiryHandling = typeof window !== 'undefined'
         ? sessionStorage.getItem('token-expiry-handling') === 'true'
@@ -117,16 +121,18 @@ export function AuthGuard({ children }: AuthGuardProps) {
 
       if (isTokenExpiryHandling) {
         // Let TokenExpiryGuard handle the expiry with its modal
-        console.log("[AuthGuard] TokenExpiryGuard is handling expiry, skipping redirect");
+        debugLog("[AuthGuard] TokenExpiryGuard is handling expiry, skipping redirect");
         return;
       }
 
       // Check if token refresh failed
-      if (session?.error === "RefreshTokenExpired" || session?.error === "RefreshTokenError") {
+      if (session?.error === "SessionExpired" || session?.error === "RefreshTokenExpired" || session?.error === "RefreshTokenError") {
+        if (signOutStarted.current) return;
+        signOutStarted.current = true;
         console.warn("[AuthGuard] Token refresh failed, signing out and redirecting to login...");
         // Sign out to clear the corrupted session, then redirect
-        signOut({ redirect: false }).then(() => {
-          router.push(loginUrl('session_expired=true'));
+        signOutWithFeedback({ redirect: false }).then((completed) => {
+          if (completed) router.push(loginUrl('session_expired=true'));
         });
         return;
       }
@@ -152,7 +158,8 @@ export function AuthGuard({ children }: AuthGuardProps) {
         sessionStorage.removeItem('token-expiry-handling');
       }
 
-      console.log("[AuthGuard] ✅ Authorization complete, rendering app");
+      clearLoginReturnTo();
+      debugLog("[AuthGuard] ✅ Authorization complete, rendering app");
     }
   }, [status, session, router, loginUrl]);
 
@@ -168,7 +175,7 @@ export function AuthGuard({ children }: AuthGuardProps) {
       : "Checking authentication...";
 
     const handleCancel = async () => {
-      console.log("[AuthGuard] User manually resetting session...");
+      debugLog("[AuthGuard] User manually resetting session...");
       // Clear everything including cookies
       if (typeof window !== 'undefined') {
         localStorage.clear();
@@ -197,6 +204,13 @@ export function AuthGuard({ children }: AuthGuardProps) {
   }
 
   // If not authorized, show nothing (redirect will happen)
+  if (session?.error === "SessionUnavailable") {
+    return <div role="alert" className="p-6 text-center">
+      <p>Sign-in services are temporarily unavailable. Your session has not been cleared.</p>
+      <button type="button" className="mt-4 underline" onClick={() => void update()}>Retry</button>
+    </div>;
+  }
+
   if (session?.isAuthorized === false) {
     return null;
   }

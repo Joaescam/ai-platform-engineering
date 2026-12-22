@@ -385,7 +385,12 @@ Lightweight session dump plus selected env vars related to OIDC/SSO.
 
 ### POST `/api/feedback`
 
-**Auth:** Optional session (user email used for attribution when present) · **Service:** UI Backend API
+**Auth:** Same-origin browser session or an OIDC user bearer token with permission to submit feedback. Slack can use its configured service-account bearer token. · **Service:** UI Backend API
+
+When `FEEDBACK_REQUIRE_SLACK_AUTH` is unset or `false`, existing self-hosted Slack bots can
+submit ratings without a bearer token. These requests can add unverified ratings.
+They cannot update authenticated ratings, supply links in the admin view, or queue
+owner suggestions. Set `FEEDBACK_REQUIRE_SLACK_AUTH=true` after provisioning bot credentials.
 
 Submits thumbs up/down style feedback to Langfuse when `LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_HOST` are set; otherwise logs and returns success with `langfuseEnabled: false`.
 
@@ -395,7 +400,8 @@ Submits thumbs up/down style feedback to Langfuse when `LANGFUSE_SECRET_KEY`, `L
 |--------|----------|-------------|
 | `feedbackType` | Yes | `"like"` or `"dislike"` |
 | `conversationId` / `traceId` / `messageId` | At least one | Trace grouping for Langfuse scores |
-| `reason`, `additionalFeedback` | No | Combined into Langfuse comment |
+| `reason`, `additionalFeedback` | No | Ordinary comments are screened for secrets. Private corrections are excluded from rating comments and Langfuse. |
+| `correctionText` | No | Private correction for owner review on an eligible saved web conversation. Requires `messageId` and `conversationId`. |
 
 **Response `200`:**
 
@@ -407,11 +413,12 @@ Submits thumbs up/down style feedback to Langfuse when `LANGFUSE_SECRET_KEY`, `L
 }
 ```
 
-**Response `400` / `500`:** `{ "success": false, "message": "..." }`
+Requests that require authentication return `401` when the caller is unsigned. An unauthorized caller or source returns `403`.
+Web ratings are attributed to the authenticated caller.
 
 ### GET `/api/feedback`
 
-**Auth:** None · **Service:** UI Backend API
+**Auth:** A signed-in browser session or OIDC bearer token · **Service:** UI Backend API
 
 Reports whether Langfuse is configured (does not leak secrets).
 

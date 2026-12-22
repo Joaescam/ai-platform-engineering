@@ -17,6 +17,7 @@ jest.mock('next/server', () => ({
 }));
 
 import { NextRequest } from 'next/server';
+import { hasRequiredBearerGroup } from '@/lib/auth-config';
 import { createCredentialError } from '@/lib/credentials/errors';
 
 jest.mock('next-auth', () => ({
@@ -25,6 +26,11 @@ jest.mock('next-auth', () => ({
 
 jest.mock('@/lib/mongodb', () => ({
   getCollection: jest.fn(),
+}));
+
+jest.mock('@/lib/auth-config', () => ({
+  ...jest.requireActual('@/lib/auth-config'),
+  hasRequiredBearerGroup: jest.fn(),
 }));
 
 jest.mock('@/lib/jwt-validation', () => ({
@@ -64,6 +70,7 @@ const mockCheckPermission = jest.requireMock('@/lib/rbac/keycloak-authz').checkP
 
 beforeEach(() => {
   mockGetConfig.mockImplementation((key: string) => key === 'ssoEnabled');
+  mockValidateBearerJWT.mockClear();
   mockAuditWrite.mockClear();
   mockVerifyCatalogApiKey.mockReset().mockResolvedValue(null);
   mockValidateLocalSkillsJWT.mockReset().mockResolvedValue(null);
@@ -72,6 +79,28 @@ beforeEach(() => {
 });
 
 describe('getAuthFromBearerOrSession scoped credentials', () => {
+  it('preserves the verified service-account client identity for credential authorization', async () => {
+    mockValidateBearerJWT.mockResolvedValueOnce({
+      email: 'service-account@example.test',
+      name: 'Example service',
+      groups: [],
+      sub: 'example-service-sub',
+      isServiceAccount: true,
+      serviceAccountClientId: 'example-platform',
+    });
+    const request = new Request('https://example.test/api/credentials/retrieve', {
+      headers: { Authorization: 'Bearer example-token' },
+    }) as unknown as NextRequest;
+
+    const { session } = await getAuthFromBearerOrSession(request);
+    expect(session).toMatchObject({
+      sub: 'example-service-sub',
+      isServiceAccount: true,
+      serviceAccountClientId: 'example-platform',
+      authMethod: 'bearer',
+    });
+  });
+
   it('rejects an invalid catalog API key', async () => {
     const request = new Request('http://test.com/api/skills', {
       headers: { 'X-Caipe-Catalog-Key': 'sk_invalid.secret' },
@@ -215,6 +244,46 @@ beforeEach(() => {
   _resetKeycloakSubMappingCacheForTests();
 });
 
+describe('getAuthFromBearerOrSession production identity mapping', () => {
+  it.each([
+    { caller: 'denied strict caller', strict: true, admitted: false, writes: 0 },
+    { caller: 'admitted strict caller', strict: true, admitted: true, writes: 1 },
+    { caller: 'non-strict caller', strict: false, admitted: undefined, writes: 1 },
+  ])('performs $writes identity mapping writes per collection for a $caller', async ({
+    strict, admitted, writes,
+  }) => {
+    const production = jest.replaceProperty(process.env, 'NODE_ENV', 'production');
+    const updateOne = jest.fn().mockResolvedValue({ matchedCount: 1 });
+    const updateMany = jest.fn().mockResolvedValue({ modifiedCount: 1 });
+    const request = new Request('https://example.test/api/mcp', {
+      headers: { Authorization: 'Bearer example-token' },
+    }) as unknown as NextRequest;
+    mockValidateBearerJWT.mockResolvedValueOnce({
+      sub: 'example-subject',
+      email: 'test-user@example.test',
+      name: 'Test User',
+    });
+    const mockGroupAdmission = jest.mocked(hasRequiredBearerGroup);
+    mockGroupAdmission.mockReset().mockResolvedValue(admitted ?? false);
+
+    try {
+      await mockGetCollection.withImplementation(
+        async (name: string) => (name === 'users' ? { updateOne } : { updateMany }),
+        async () => {
+          const { session } = await getAuthFromBearerOrSession(request, { strictOidcBearer: strict });
+          expect(session.isAuthorized).toBe(admitted);
+          expect(updateOne).toHaveBeenCalledTimes(writes);
+          expect(updateMany).toHaveBeenCalledTimes(writes);
+        },
+      );
+      expect(mockGroupAdmission).toHaveBeenCalledTimes(strict ? 1 : 0);
+    } finally {
+      production.restore();
+      mockGroupAdmission.mockReset();
+    }
+  });
+});
+
 describe('ApiError', () => {
   it('creates with message and default status 500', () => {
     const err = new ApiError('Something went wrong');
@@ -233,13 +302,9 @@ describe('ApiError', () => {
     expect(err.code).toBe('VALIDATION_ERROR');
   });
 
-  it('name is ApiError', () => {
+  it('identifies itself as an ApiError and extends Error', () => {
     const err = new ApiError('test');
     expect(err.name).toBe('ApiError');
-  });
-
-  it('is instanceof Error', () => {
-    const err = new ApiError('test');
     expect(err instanceof Error).toBe(true);
   });
 });
@@ -247,6 +312,16 @@ describe('ApiError', () => {
 describe('handleApiError', () => {
   beforeEach(() => {
     mockNextResponseJson.mockClear();
+  });
+
+  it('preserves a bounded busy response retry interval', () => {
+    const err = new ApiError('Directory refresh in progress', 503);
+    err.retryAfterSeconds = 2;
+    handleApiError(err);
+    expect(mockNextResponseJson).toHaveBeenCalledWith(
+      expect.objectContaining({ error: 'Directory refresh in progress' }),
+      { status: 503, headers: { 'Retry-After': '2' } },
+    );
   });
 
   it('handles ApiError → returns correct status and body', () => {
@@ -1054,6 +1129,7 @@ describe('getAuthenticatedUser', () => {
         $set: expect.objectContaining({
           keycloak_sub: 'test-keycloak-sub',
           'metadata.keycloak_sub': 'test-keycloak-sub',
+          'metadata.role': 'user',
         }),
       }),
       { upsert: true }
@@ -1126,7 +1202,17 @@ describe('getAuthenticatedUser', () => {
     expect(result.user.role).toBe('user');
   });
 
-  it('caches valid cookie sessions for repeated API calls', async () => {
+  it.each([
+    ['SessionExpired', 401, 'session_expired', 'sign_in'],
+    ['SessionUnavailable', 503, 'session_unavailable', 'retry'],
+  ])('rejects %s before identity bookkeeping or anonymous fallback', async (error, statusCode, reason, action) => {
+    mockGetServerSession.mockResolvedValue({ error, expires: 'later' });
+    await expect(getAuthenticatedUser(new Request('http://example.test/api/chat') as unknown as NextRequest, { allowAnonymous: true }))
+      .rejects.toMatchObject({ statusCode, reason, action });
+    expect(mockGetCollection).not.toHaveBeenCalled();
+  });
+
+  it('resolves credentials on every cookie request while deduplicating identity writes', async () => {
     process.env.CAIPE_SESSION_AUTH_CACHE_TTL_MS = '10000';
     const updateOne = jest.fn().mockResolvedValue({ matchedCount: 1 });
     mockGetServerSession.mockResolvedValue({
@@ -1145,7 +1231,7 @@ describe('getAuthenticatedUser', () => {
     const second = await getAuthenticatedUser(makeRequest());
 
     expect(first.user).toEqual(second.user);
-    expect(mockGetServerSession).toHaveBeenCalledTimes(1);
+    expect(mockGetServerSession).toHaveBeenCalledTimes(2);
     expect(updateOne).toHaveBeenCalledTimes(1);
   });
 
@@ -1197,6 +1283,33 @@ describe('getAuthenticatedUser', () => {
     expect(updateMany).toHaveBeenCalledTimes(1);
   });
 
+  it('persists a role downgrade immediately within the identity-write dedup window', async () => {
+    const updateOne = jest.fn().mockResolvedValue({ matchedCount: 1 });
+    const updateMany = jest.fn().mockResolvedValue({ modifiedCount: 0 });
+    const session = {
+      user: { email: 'test-user@example.com', name: 'Test User' },
+      role: 'admin', sub: 'role-change-sub',
+    };
+    mockGetServerSession.mockResolvedValueOnce(session)
+      .mockResolvedValueOnce({ ...session, role: 'user' })
+      .mockResolvedValueOnce(session)
+      .mockResolvedValueOnce({ ...session, role: 'user' });
+    mockGetCollection.mockImplementation(async (name: string) => (
+      name === 'users' ? { updateOne } : { updateMany }
+    ));
+    const request = () => new Request('http://example.test/api/example') as unknown as NextRequest;
+    await getAuthenticatedUser(request());
+    await getAuthenticatedUser(request());
+    await getAuthenticatedUser(request());
+    await getAuthenticatedUser(request());
+    expect(updateOne).toHaveBeenCalledTimes(4);
+    expect(updateOne).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({ $set: expect.objectContaining({ 'metadata.role': 'user' }) }),
+      expect.anything(),
+    );
+  });
+
   it('re-runs keycloak sub mapping writes once the dedup window elapses', async () => {
     const updateOne = jest.fn().mockResolvedValue({ matchedCount: 1 });
     const updateMany = jest.fn().mockResolvedValue({ modifiedCount: 0 });
@@ -1224,7 +1337,7 @@ describe('getAuthenticatedUser', () => {
     nowSpy.mockRestore();
   });
 
-  it('refreshes session auth after the cache ttl expires', async () => {
+  it('rereads session auth without waiting for the former cache TTL', async () => {
     process.env.CAIPE_SESSION_AUTH_CACHE_TTL_MS = '50';
     const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(1000);
     mockGetServerSession.mockResolvedValue({
@@ -1243,8 +1356,31 @@ describe('getAuthenticatedUser', () => {
     nowSpy.mockReturnValue(1051);
     await getAuthenticatedUser(makeRequest());
 
-    expect(mockGetServerSession).toHaveBeenCalledTimes(2);
+    expect(mockGetServerSession).toHaveBeenCalledTimes(3);
     nowSpy.mockRestore();
+  });
+
+  it('sees fresh credentials immediately for the same browser cookie', async () => {
+    const session = { user: { email: 'test-user@example.test' }, sub: 'test-user',
+      expiresAt: Math.floor(Date.now() / 1000) + 600 };
+    mockGetServerSession.mockResolvedValueOnce({ ...session, accessToken: 'old' })
+      .mockResolvedValueOnce({ ...session, accessToken: 'fresh' });
+    const request = () => new Request('https://host.example.test/api/projects', {
+      headers: { cookie: 'next-auth.session-token=example-session' },
+    }) as unknown as NextRequest;
+    expect((await getAuthenticatedUser(request())).session.accessToken).toBe('old');
+    expect((await getAuthenticatedUser(request())).session.accessToken).toBe('fresh');
+  });
+
+  it('rejects an expired session even when its previous request authenticated', async () => {
+    const session = { user: { email: 'test-user@example.test' }, sub: 'test-user' };
+    mockGetServerSession.mockResolvedValueOnce({ ...session, expiresAt: Date.now() / 1000 + 600 })
+      .mockResolvedValueOnce({ ...session, expiresAt: 1 });
+    const request = () => new Request('https://host.example.test/api/projects', {
+      headers: { cookie: 'next-auth.session-token=example-session' },
+    }) as unknown as NextRequest;
+    await getAuthenticatedUser(request());
+    await expect(getAuthenticatedUser(request())).rejects.toMatchObject({ statusCode: 401, code: 'SESSION_EXPIRED' });
   });
 
   it('does not cache sessions denied by the Web UI admission gate', async () => {
@@ -1384,31 +1520,47 @@ describe('withAuth', () => {
         .filter((capability): capability is string => typeof capability === 'string');
     }
 
-    it('lets a non-admin signed-in user reach GET /api/admin/platform-config with an explicit system_config read audit row', async () => {
+    it.each(['/api/admin/platform-config', '/api/platform/features'])(
+      'lets an organization member without audit access reach GET %s',
+      async (path) => {
+        viewerSession();
+        mockCheckOpenFgaTuple.mockImplementation(async ({ relation }) => ({ allowed: relation === 'can_use' }));
+        (console.log as jest.Mock).mockClear();
+
+        const handler = jest.fn().mockResolvedValue('config-payload');
+        const req = new Request(`http://test.com${path}`, {
+          method: 'GET',
+        }) as unknown as NextRequest;
+
+        const result = await withAuth(req, handler);
+
+        expect(result).toBe('config-payload');
+        expect(handler).toHaveBeenCalledTimes(1);
+        // A member-only read uses the baseline organization relation.
+        const calls = mockCheckOpenFgaTuple.mock.calls as Array<[
+          { user: string; relation: string; object: string },
+        ]>;
+        const relations = calls.map((c) => c[0]?.relation);
+        expect(relations).toContain('can_use');
+        expect(relations).not.toContain('can_audit'); // admin_ui#view → can_audit
+        expect(loggedCapabilities()).toContain('system_config#read');
+        expect(loggedCapabilities()).not.toContain('admin_ui#view');
+      },
+    );
+
+    it('requires organization access for the shell policy and admin access for writes', async () => {
       viewerSession();
-      mockCheckOpenFgaTuple.mockResolvedValue({ allowed: true });
-      (console.log as jest.Mock).mockClear();
+      const handler = jest.fn();
+      const policy = new Request('http://test.com/api/platform/features') as unknown as NextRequest;
+      mockCheckOpenFgaTuple.mockResolvedValue({ allowed: false });
+      await expect(withAuth(policy, handler)).rejects.toMatchObject({ statusCode: 403 });
 
-      const handler = jest.fn().mockResolvedValue('config-payload');
-      const req = new Request('http://test.com/api/admin/platform-config', {
-        method: 'GET',
+      mockCheckOpenFgaTuple.mockImplementation(async ({ relation }) => ({ allowed: relation === 'can_use' }));
+      const patch = new Request('http://test.com/api/admin/platform-config', {
+        method: 'PATCH',
       }) as unknown as NextRequest;
-
-      const result = await withAuth(req, handler);
-
-      expect(result).toBe('config-payload');
-      expect(handler).toHaveBeenCalledTimes(1);
-      // Confirm the BFF asked OpenFGA for baseline org access, proving the
-      // admin_ui#view gate was bypassed and the narrower in-route
-      // system_config check is free to run.
-      const calls = mockCheckOpenFgaTuple.mock.calls as Array<[
-        { user: string; relation: string; object: string },
-      ]>;
-      const relations = calls.map((c) => c[0]?.relation);
-      expect(relations).toContain('can_use');
-      expect(relations).not.toContain('can_audit'); // admin_ui#view → can_audit
-      expect(loggedCapabilities()).toContain('system_config#read');
-      expect(loggedCapabilities()).not.toContain('admin_ui#view');
+      await expect(withAuth(patch, handler)).rejects.toMatchObject({ statusCode: 403 });
+      expect(handler).not.toHaveBeenCalled();
     });
 
     it.each([

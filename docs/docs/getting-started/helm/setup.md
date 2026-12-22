@@ -100,6 +100,45 @@ kubectl create secret generic caipe-runtime-secret \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 
+### Existing Secrets and External Secrets Operator
+
+If you already provision credentials, point the workloads at the existing
+Secrets with `dynamic-agents.llmSecret`, `mcp-<name>.agentSecrets.secretName`,
+and the `existingSecret` values for the UI and Dynamic Agents. For development,
+the chart also offers a [values file example](https://github.com/caipe-io/ai-platform-engineering/blob/main/charts/ai-platform-engineering/values-secrets.yaml.example).
+Keep any populated values file out of Git.
+
+With External Secrets Operator, create a `SecretStore` or `ClusterSecretStore`
+first. Enable `global.externalSecrets.enabled`, set `global.externalSecrets.secretStoreRef`,
+and map the provider keys listed above under `global.llmSecrets.externalSecrets.data`.
+Use the same `global.llmSecrets.secretName` for the generated Secret and the
+workloads that use it.
+
+```yaml
+global:
+  externalSecrets:
+    enabled: true
+    apiVersion: v1
+    secretStoreRef:
+      name: example-store
+      kind: ClusterSecretStore
+  llmSecrets:
+    secretName: llm-secret
+    externalSecrets:
+      data:
+        - secretKey: OPENAI_API_KEY
+          remoteRef:
+            key: example/llm
+            property: api-key
+```
+
+Add the remaining provider keys before installing. Select the API version served
+by your cluster. An explicit `global.externalSecrets.apiVersion` takes precedence
+over `global.llmSecrets.externalSecrets.apiVersion`. With both unset, the chart
+uses `v1beta1` for compatibility. Upgrade existing releases before the old API
+is removed. If Helm can no longer read the previous manifest, follow the
+[Helm API migration guide](https://helm.sh/docs/topics/kubernetes_apis/#updating-api-versions-of-a-release-manifest).
+
 ---
 
 ## Install from OCI
@@ -218,7 +257,11 @@ helm upgrade --install ai-platform-engineering "${CAIPE_CHART}" \
 | Slack bot | `tags.slack-bot=true` | Slack integration |
 | Webex bot | `tags.webex-bot=true` | Webex integration |
 
-Available MCP tags: `mcp-argocd`, `mcp-aws`, `mcp-backstage`, `mcp-confluence`, `mcp-github`, `mcp-gitlab`, `mcp-jira`, `mcp-komodor`, `mcp-pagerduty`, `mcp-slack`, `mcp-splunk`, `mcp-victorops`, `mcp-webex`, `mcp-netutils`.
+Available MCP tags: `mcp-argocd`, `mcp-aws`, `mcp-backstage`, `mcp-confluence`, `mcp-github`, `mcp-gitlab`, `mcp-jira`, `mcp-komodor`, `mcp-pagerduty`, `mcp-sharepoint`, `mcp-slack`, `mcp-splunk`, `mcp-victorops`, `mcp-webex`, `mcp-netutils`.
+
+See the [parent chart reference](../../installation/helm-charts/ai-platform-engineering/index.md)
+for the full parameter list, including [persistence](../../installation/persistence.md)
+and ingress. The repository includes an [ingress values example](https://github.com/caipe-io/ai-platform-engineering/blob/main/charts/ai-platform-engineering/values-ingress.yaml.example).
 
 ---
 
@@ -229,6 +272,31 @@ helm list -n ai-platform-engineering
 kubectl get pods -n ai-platform-engineering
 kubectl logs -n ai-platform-engineering -l app.kubernetes.io/name=dynamic-agents
 ```
+
+---
+
+## EKS Auto Mode node pools
+
+For an EKS Auto Mode cluster, apply the RAG NodePool and the Auto Mode storage
+class from the [EKS setup guide](../eks/setup.md). The optional values overlay
+places RAG workloads on that pool and enables PodDisruptionBudgets for platform
+services. Use it with your existing values and tags:
+
+```bash
+helm upgrade --install ai-platform-engineering "${CAIPE_CHART}" \
+  --version "${CAIPE_VERSION}" \
+  --namespace ai-platform-engineering \
+  --create-namespace \
+  --values values.yaml \
+  --values charts/ai-platform-engineering/values-karpenter.yaml
+```
+
+The RAG pool uses on-demand memory-optimized instances. Other services use
+the built-in `general-purpose` pool. A PodDisruptionBudget limits voluntary
+evictions, but a single replica can still be unavailable during a node drain.
+Use multiple replicas for uninterrupted service. See the
+[NodePool guide](https://github.com/caipe-io/ai-platform-engineering/blob/main/deploy/eks/karpenter/README.md)
+for verification and troubleshooting.
 
 ---
 

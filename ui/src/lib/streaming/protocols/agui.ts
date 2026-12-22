@@ -206,6 +206,12 @@ function handleRunFinished(
 ): boolean {
   const outcome = parsed.outcome as string;
 
+  if (outcome === "cancelled") {
+    if (callbacks.onCancelled) callbacks.onCancelled();
+    else callbacks.onError?.("The run was stopped before completion.");
+    return true;
+  }
+
   if (outcome === "interrupt") {
     const interrupt = parsed.interrupt as Record<string, unknown> | undefined;
     if (interrupt) {
@@ -252,6 +258,11 @@ function handleCustom(
   const value = parsed.value as Record<string, unknown> | undefined;
 
   switch (name) {
+    case "TOOL_OUTPUT":
+      if (typeof value?.tool_call_id === "string" && typeof value.result === "string") {
+        callbacks.onToolOutput?.(value.tool_call_id, value.result, (value.namespace as string[]) || state.currentNamespace);
+      }
+      return false;
     case CUSTOM_NAMESPACE_CONTEXT:
       state.currentNamespace = (value?.namespace as string[]) || [];
       return false;

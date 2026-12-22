@@ -1,8 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import {themes as prismThemes} from 'prism-react-renderer';
+import {GlobExcludeDefault} from '@docusaurus/utils';
 import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
+import consolidatedDocs from './scripts/consolidated-docs.cjs';
 
 // This runs in Node.js - Don't use client-side code here (browser APIs, JSX...)
 
@@ -21,6 +23,12 @@ const versionsConfig: VersionsConfig | null = fs.existsSync(versionsConfigPath)
 const currentDocsPrefix = versionsConfig?.versions.current.path
   ? `/docs/${versionsConfig.versions.current.path}`
   : '/docs';
+
+const docsPrefixes = ['/docs', ...Object.values(versionsConfig?.versions ?? {})
+  .map(({path}) => path).filter(Boolean).map((version) => `/docs/${version}`)];
+const docRoute = (id: string) => id.endsWith('/index') ? id.slice(0, -'index'.length) : id;
+const consolidatedRedirects = docsPrefixes.flatMap((prefix) => Object.entries(consolidatedDocs)
+  .map(([from, to]) => ({from: `${prefix}/${docRoute(from)}`, to: `${prefix}/${docRoute(to)}`})));
 
 // Release notes are published once per minor series, under the series' `x.y.0` slug, and
 // cover everything since the previous minor. Every retired per-patch post and standalone
@@ -43,6 +51,7 @@ const currentReleaseSlugs = ['release-0.4.0', 'release-0.5.0', 'release-0.6.0', 
 const retiredReleaseSlugs: Record<string, string[]> = {
   'release-0.4.0': ['release-0.3.2', ...patchSlugs('0.4', 1, 18), ...legacyMigrationSlugs],
   'release-0.5.0': [...patchSlugs('0.5', 1, 69), 'release-0.5.52-upgrade-guide'],
+  'release-1-2-0': ['release-1.2.0'],
 };
 
 const releaseRedirects = [
@@ -55,12 +64,15 @@ const releaseRedirects = [
     to: `/releases/${slug}`,
     from: [`/blog/releases/${slug}`],
   })),
-  {from: '/blog/releases', to: '/releases'},
+  {from: ['/blog', '/blog/releases'], to: '/releases'},
+  {from: ['/releases/tags', '/releases/tags/release'], to: '/releases'},
+  {from: '/releases/tags/release/page/2', to: '/releases/page/2'},
+  {from: '/blog/whats-new-in-0-5', to: '/releases/whats-new-in-0-5'},
 ];
 
 const config: Config = {
   title: 'CAIPE',
-  tagline: 'AI-powered Platform Engineering — deploy intelligent agents for your platform stack.',
+  tagline: 'Build, govern, and run AI agents, skills, and workflows in one place.',
   favicon: 'img/favicon.ico',
 
   // Future flags, see https://docusaurus.io/docs/api/docusaurus-config#future
@@ -94,7 +106,8 @@ const config: Config = {
 
   plugins: [
     [
-      require.resolve('docusaurus-lunr-search'), {
+      require.resolve('./plugins/scoped-docusaurus-lunr-search.cjs'), {
+        versionPaths: Object.values(versionsConfig?.versions ?? {}).map(({path}) => path).filter(Boolean),
         languages: ['en'],
         title: { boost: 200 },
         content: { boost: 2 },
@@ -117,6 +130,18 @@ const config: Config = {
           {from: '/docs/features/custom-agents', to: `${currentDocsPrefix}/features/agent-builder`},
           // /docs/index has no real page; redirect to Quick Start
           {from: '/docs/index', to: '/docs/getting-started/quick-start'},
+          {from: '/blog/2026/03/04/cncf-sandbox-application', to: `${currentDocsPrefix}/community/cncf-sandbox-application`},
+          {from: '/blog/ai-agent-vs-mcp-server', to: `${currentDocsPrefix}/architecture/ai-agent-vs-mcp-server`},
+          {from: '/blog/migrate-to-monorepo', to: `${currentDocsPrefix}/development/migrate-to-monorepo`},
+          ...['', ...Object.values(versionsConfig?.versions ?? {}).map(({path}) => path).filter(Boolean)]
+            .map((version) => {
+              const prefix = version ? `/docs/${version}` : '/docs';
+              return [
+                {from: `${prefix}/agent-ops/`, to: `${prefix}/development/ci-cd-and-releases`},
+                {from: `${prefix}/specs/`, to: `${prefix}/development/spec-driven-development`},
+              ];
+            }).flat(),
+          ...consolidatedRedirects,
           ...releaseRedirects,
         ],
       },
@@ -145,6 +170,8 @@ const config: Config = {
       {
         docs: {
           routeBasePath: '/docs',
+          exclude: [...GlobExcludeDefault, 'specs/**', 'agent-ops/**', 'changes/**',
+            ...Object.keys(consolidatedDocs).map((id) => `${id}.md`)],
           sidebarPath: './sidebars.ts',
           editUrl:
             'https://github.com/caipe-io/ai-platform-engineering/tree/main/docs',
@@ -155,21 +182,7 @@ const config: Config = {
               }
             : {}),
         },
-        blog: {
-          showReadingTime: true,
-          feedOptions: {
-            type: ['rss', 'atom'],
-            xslt: true,
-          },
-          // Please change this to your repo.
-          // Remove this to remove the "edit this page" links.
-          editUrl:
-            'https://github.com/caipe-io/ai-platform-engineering/tree/main/docs',
-          // Useful options to enforce blogging best practices
-          onInlineTags: 'warn',
-          onInlineAuthors: 'warn',
-          onUntruncatedBlogPosts: 'warn',
-        },
+        blog: false,
         theme: {
           customCss: './src/css/custom.css',
         },
@@ -201,7 +214,6 @@ const config: Config = {
         {to: '/roadmap', label: 'Roadmap', position: 'left'},
         {to: '/community', label: 'Community', position: 'left'},
         {to: '/releases', label: 'Releases', position: 'left'},
-        {to: '/blog', label: 'Blog', position: 'left'},
         ...(versionsConfig ? [{
           type: 'docsVersionDropdown' as const,
           position: 'right' as const,
@@ -209,15 +221,10 @@ const config: Config = {
         }] : []),
         {
           href: 'https://github.com/caipe-io/ai-platform-engineering',
-          label: '⭐ Star Repo',
           position: 'right',
-          className: 'navbar-star-btn',
-        },
-        {
-          href: 'https://github.com/caipe-io/ai-platform-engineering',
-          position: 'right',
+          label: 'GitHub',
           className: 'header-github-link',
-          'aria-label': 'GitHub repository',
+          'aria-label': 'GitHub repository (opens in a new tab)',
         },
       ],
     },
@@ -236,8 +243,8 @@ const config: Config = {
               to: '/docs/architecture',
             },
             {
-              label: 'Installation',
-              to: '/docs/installation',
+              label: 'Install with Helm',
+              to: '/docs/getting-started/helm/setup',
             },
             {
               label: 'Contributing',
@@ -253,54 +260,64 @@ const config: Config = {
           title: 'Project',
           items: [
             {
+              label: 'GitHub Organization',
+              href: 'https://github.com/caipe-io',
+            },
+            {
               label: 'GitHub Repository',
               href: 'https://github.com/caipe-io/ai-platform-engineering',
             },
             {
-              label: 'Project Roadmap',
-              href: 'https://github.com/orgs/cnoe-io/projects/9',
+              label: 'caipe-cli',
+              href: 'https://github.com/caipe-io/caipe-cli',
             },
             {
-              label: 'Github Issue Tracker',
+              label: 'caipe-sandbox',
+              href: 'https://github.com/caipe-io/caipe-sandbox',
+            },
+            {
+              label: 'Project Roadmap',
+              href: 'https://github.com/orgs/caipe-io/projects/1',
+            },
+            {
+              label: 'GitHub Issue Tracker',
               href: 'https://github.com/caipe-io/ai-platform-engineering/issues',
             },
             {
+              label: 'Governance',
+              href: 'https://github.com/caipe-io/governance',
+            },
+          ],
+        },
+        {
+          title: 'Community',
+          items: [
+            {
               label: 'Community Meeting',
-              href: 'https://caipe.io/community',
+              to: '/community',
             },
             {
-              label: 'Slack Channel',
+              label: 'CNCF Slack',
               href: 'https://cloud-native.slack.com/archives/C08N0AKR52S',
             },
             {
               label: 'Meeting Recordings',
               href: 'https://www.youtube.com/@caipe-io',
             },
-            {
-              label: 'Governance',
-              href: 'https://github.com/caipe-io/governance',
-            }
-          ],
-        },
-        {
-          title: 'More',
-          items: [
-            {
-              label: 'openapi-mcp-generator',
-              href: 'https://github.com/cnoe-io/openapi-mcp-codegen',
-            },
-            {
-              label: 'cnoe-agent-utils',
-              href: 'https://github.com/cnoe-io/cnoe-agent-utils',
-            },
-            {
-              label: 'CAIPE.io',
-              href: 'https://caipe.io',
-            },
           ],
         },
       ],
-      copyright: `Copyright © ${new Date().getFullYear()} CAIPE.io OSS Contributors. Built with Docusaurus.`,
+      logo: {
+        alt: 'The Linux Foundation',
+        src: 'img/foundation/lf-stacked-white.svg',
+        href: 'https://www.linuxfoundation.org/',
+        width: 160,
+      },
+      copyright: `Copyright © ${new Date().getFullYear()} CAIPE a Series of LF Projects, LLC.<br />
+        For website terms of use, trademark policy and other project policies please see
+        <a href="https://lfprojects.org/policies/">lfprojects.org/policies/</a>.<br />
+        The Linux Foundation and The Linux Foundation logo design are registered trademarks of The Linux Foundation.
+        Linux is a registered trademark of Linus Torvalds.`,
     },
     prism: {
       theme: prismThemes.github,

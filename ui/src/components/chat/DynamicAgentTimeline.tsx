@@ -28,6 +28,7 @@ AlertTriangle,
 CheckCircle,
 ChevronDown,
 Loader2,
+Square,
 Wrench,
 XCircle,
 } from "lucide-react";
@@ -175,6 +176,8 @@ interface AgentTimelineProps {
 
   /** When true, keep timeline expanded (e.g. waiting for HITL input) */
   pendingHitl?: boolean;
+  /** Keep replies and tools visible in their original order around a platform review. */
+  preserveContentOrder?: boolean;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -196,6 +199,7 @@ export function AgentTimeline({
   isDeletingFile,
   deletingFilePath,
   pendingHitl = false,
+  preserveContentOrder = false,
 }: AgentTimelineProps) {
   const { segments, finalAnswer, isStreaming, hasTools } = data;
 
@@ -203,7 +207,6 @@ export function AgentTimeline({
   const turnEnded = !isStreaming && finalAnswer !== null;
   const hasWarningsOrErrors = segments.some(s => s.type === "warning" || s.type === "error");
 
-  // assisted-by Codex Codex-sonnet-4-6
   // Collapse completed machinery, but keep warning/error details visible until the user collapses them.
   const [machineryExpanded, setMachineryExpanded] = useState(!turnEnded || hasWarningsOrErrors);
   const prevStreamingRef = useRef(isStreaming);
@@ -272,7 +275,7 @@ export function AgentTimeline({
   const hasMeaningfulSegments = segments.some(s => s.type !== "done" && s.type !== "status");
   
   // Should show timeline content (always show when streaming to include final answer as thinking)
-  const showTimeline = isStreaming || machineryExpanded;
+  const showTimeline = preserveContentOrder || isStreaming || machineryExpanded;
   
   // Streaming content display logic:
   // - If streaming with NO tools yet: show content as streaming text (like normal message)
@@ -318,7 +321,7 @@ export function AgentTimeline({
     <SubagentLookupContext.Provider value={getSubagentInfo}>
       <div className="space-y-3">
         {/* Summary bar - only shown when NOT streaming and has meaningful timeline segments */}
-        {!isStreaming && hasMeaningfulSegments && (
+        {!preserveContentOrder && !isStreaming && hasMeaningfulSegments && (
           <TimelineSummary
             expanded={machineryExpanded}
             onToggle={() => setMachineryExpanded(!machineryExpanded)}
@@ -407,7 +410,7 @@ export function AgentTimeline({
         )}
 
         {/* Warnings & Errors summary (only when collapsed) */}
-        {!machineryExpanded && hasWarningsOrErrors && (
+        {!showTimeline && hasWarningsOrErrors && (
           <WarningsSummary warningCount={warningCount} errorCount={errorCount} />
         )}
       </div>
@@ -456,21 +459,21 @@ function SegmentRenderer({
         return "muted";
       case "tool":
         return segment.data.status === "running" ? "amber" : 
-               segment.data.status === "failed" ? "red" : "emerald";
+               segment.data.status === "failed" ? "red" : segment.data.status === "cancelled" ? "muted" : "emerald";
       case "tool-group": {
         // Show amber if any tool is running, red if any failed, otherwise emerald
         const hasRunning = segment.tools.some(t => t.status === "running");
         const hasFailed = segment.tools.some(t => t.status === "failed");
-        return hasRunning ? "amber" : hasFailed ? "red" : "emerald";
+        return hasRunning ? "amber" : hasFailed ? "red" : segment.tools.some(t => t.status === "cancelled") ? "muted" : "emerald";
       }
       case "subagent":
-        return segment.info.status === "running" ? "sky" : "emerald";
+        return segment.info.status === "running" ? "sky" : segment.info.status === "cancelled" ? "muted" : "emerald";
       case "warning":
         return "amber";
       case "error":
         return "red";
       case "status":
-        return segment.status === "done" ? "emerald" : "amber";
+        return segment.status === "done" ? "emerald" : segment.status === "cancelled" ? "muted" : "amber";
       case "done":
         return "emerald";
       default:
@@ -549,10 +552,12 @@ function ToolSegmentView({ segment, isNested = false }: { segment: ToolSegment; 
   const thought = extractToolThought(tool.args);
   const isRunning = tool.status === "running";
   const isFailed = tool.status === "failed";
+  const isCancelled = tool.status === "cancelled";
   const errorDisplay = isFailed && tool.error ? formatToolError(tool.error) : null;
   const hasParams = tool.args && Object.keys(tool.args).length > 0;
   const hasDetails = hasParams || (!isFailed && tool.result);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const detailsVisible = detailsOpen || (isRunning && !!tool.result);
 
   return (
     <div
@@ -560,8 +565,9 @@ function ToolSegmentView({ segment, isNested = false }: { segment: ToolSegment; 
         "rounded-md",
         isNested ? "text-[10px] px-2 py-1" : "text-xs px-3 py-1.5",
         isRunning && "bg-amber-500/10 border border-amber-500/25",
-        !isRunning && !isFailed && "bg-emerald-500/8 border border-emerald-500/20",
-        isFailed && "bg-red-500/10 border border-red-500/25"
+        !isRunning && !isFailed && !isCancelled && "bg-emerald-500/8 border border-emerald-500/20",
+        isFailed && "bg-red-500/10 border border-red-500/25",
+        isCancelled && "bg-muted/30 border border-border/50"
       )}
     >
       {/* Header row with tool name, thought, and status — clickable to toggle details */}
@@ -571,6 +577,8 @@ function ToolSegmentView({ segment, isNested = false }: { segment: ToolSegment; 
       >
         {isRunning ? (
           <Loader2 className={cn("animate-spin text-amber-500 shrink-0", isNested ? "h-2.5 w-2.5" : "h-3 w-3")} />
+        ) : isCancelled ? (
+          <Square className={cn("text-muted-foreground shrink-0", isNested ? "h-2.5 w-2.5" : "h-3 w-3")} />
         ) : isFailed ? (
           <XCircle className={cn("text-red-500 shrink-0", isNested ? "h-2.5 w-2.5" : "h-3 w-3")} />
         ) : (
@@ -588,7 +596,7 @@ function ToolSegmentView({ segment, isNested = false }: { segment: ToolSegment; 
         {hasDetails && (
           <ChevronDown className={cn(
             "text-muted-foreground/50 transition-transform duration-150 shrink-0",
-            detailsOpen && "rotate-180",
+            detailsVisible && "rotate-180",
             isNested ? "h-2.5 w-2.5" : "h-3 w-3"
           )} />
         )}
@@ -597,11 +605,12 @@ function ToolSegmentView({ segment, isNested = false }: { segment: ToolSegment; 
             "ml-auto shrink-0",
             isNested ? "text-[9px]" : "text-[10px]",
             isRunning && "text-amber-500",
-            !isRunning && !isFailed && "text-emerald-500/70",
-            isFailed && "text-red-500"
+            !isRunning && !isFailed && !isCancelled && "text-emerald-500/70",
+            isFailed && "text-red-500",
+            isCancelled && "text-muted-foreground"
           )}
         >
-          {isRunning ? "running" : isFailed ? "failed" : "done"}
+          {isRunning ? "running" : isCancelled ? "stopped" : isFailed ? "failed" : "done"}
         </span>
       </div>
       {/* Error message for failed tools */}
@@ -617,7 +626,7 @@ function ToolSegmentView({ segment, isNested = false }: { segment: ToolSegment; 
       {hasDetails && (
         <div className={cn(
           "grid transition-all duration-150 ease-out",
-          detailsOpen ? "grid-rows-[1fr] mt-1.5" : "grid-rows-[0fr]"
+          detailsVisible ? "grid-rows-[1fr] mt-1.5" : "grid-rows-[0fr]"
         )}>
           <div className="overflow-hidden">
             <div>
@@ -642,9 +651,10 @@ function ToolSegmentView({ segment, isNested = false }: { segment: ToolSegment; 
                 <span className={cn(
                   "text-muted-foreground/50 font-medium",
                   isNested ? "text-[8px]" : "text-[10px]"
-                )}>output:</span>
+                )}>{isRunning ? "Streaming output:" : "output:"}</span>
                 <p className={cn(
-                  "text-muted-foreground/70 font-mono leading-snug whitespace-pre-wrap break-all line-clamp-6 mt-0.5",
+                  "text-muted-foreground/70 font-mono leading-snug whitespace-pre-wrap break-all mt-0.5",
+                  isRunning ? "max-h-48 overflow-y-auto" : "line-clamp-6",
                   isNested ? "text-[8px]" : "text-[10px]"
                 )}>
                   {tool.result}
@@ -712,6 +722,7 @@ function ToolGroupSegmentView({ segment, isNested = false }: { segment: ToolGrou
   const { tools } = segment;
   const completedCount = tools.filter(t => t.status === "completed").length;
   const hasRunning = tools.some(t => t.status === "running");
+  const groupExpanded = expanded || tools.some(t => t.status === "running" && !!t.result);
 
   return (
     <div className="rounded-lg border border-border/50 bg-card/50 overflow-hidden">
@@ -727,7 +738,7 @@ function ToolGroupSegmentView({ segment, isNested = false }: { segment: ToolGrou
         <span 
           className={cn(
             "shrink-0 transition-transform duration-150 ease-out",
-            expanded && "rotate-180"
+            groupExpanded && "rotate-180"
           )}
         >
           <ChevronDown className={cn("text-muted-foreground", isNested ? "h-2.5 w-2.5" : "h-3 w-3")} />
@@ -748,7 +759,7 @@ function ToolGroupSegmentView({ segment, isNested = false }: { segment: ToolGrou
       <div
         className={cn(
           "grid transition-[grid-template-rows] duration-150 ease-out",
-          expanded ? "grid-rows-[1fr]" : "grid-rows-[0fr]"
+          groupExpanded ? "grid-rows-[1fr]" : "grid-rows-[0fr]"
         )}
       >
         <div className="overflow-hidden">
@@ -768,10 +779,12 @@ function ToolItemView({ tool, isNested = false }: { tool: ToolInfo; isNested?: b
   const thought = extractToolThought(tool.args);
   const isRunning = tool.status === "running";
   const isFailed = tool.status === "failed";
+  const isCancelled = tool.status === "cancelled";
   const errorDisplay = isFailed && tool.error ? formatToolError(tool.error) : null;
   const hasParams = tool.args && Object.keys(tool.args).length > 0;
   const hasDetails = hasParams || (!isFailed && tool.result);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const detailsVisible = detailsOpen || (isRunning && !!tool.result);
 
   return (
     <div
@@ -779,8 +792,9 @@ function ToolItemView({ tool, isNested = false }: { tool: ToolInfo; isNested?: b
         "rounded-md",
         isNested ? "px-2 py-1 text-[10px]" : "px-2 py-1.5 text-xs",
         isRunning && "bg-amber-500/10 border border-amber-500/25",
-        !isRunning && !isFailed && "bg-emerald-500/8 border border-emerald-500/20",
-        isFailed && "bg-red-500/10 border border-red-500/25"
+        !isRunning && !isFailed && !isCancelled && "bg-emerald-500/8 border border-emerald-500/20",
+        isFailed && "bg-red-500/10 border border-red-500/25",
+        isCancelled && "bg-muted/30 border border-border/50"
       )}
     >
       {/* Header row with tool name, thought, and status — clickable to toggle details */}
@@ -790,6 +804,8 @@ function ToolItemView({ tool, isNested = false }: { tool: ToolInfo; isNested?: b
       >
         {isRunning ? (
           <Loader2 className={cn("animate-spin text-amber-500 shrink-0", isNested ? "h-2.5 w-2.5" : "h-3 w-3")} />
+        ) : isCancelled ? (
+          <Square className={cn("text-muted-foreground shrink-0", isNested ? "h-2.5 w-2.5" : "h-3 w-3")} />
         ) : isFailed ? (
           <XCircle className={cn("text-red-500 shrink-0", isNested ? "h-2.5 w-2.5" : "h-3 w-3")} />
         ) : (
@@ -807,7 +823,7 @@ function ToolItemView({ tool, isNested = false }: { tool: ToolInfo; isNested?: b
         {hasDetails && (
           <ChevronDown className={cn(
             "text-muted-foreground/50 transition-transform duration-150 shrink-0",
-            detailsOpen && "rotate-180",
+            detailsVisible && "rotate-180",
             isNested ? "h-2.5 w-2.5" : "h-3 w-3"
           )} />
         )}
@@ -816,11 +832,12 @@ function ToolItemView({ tool, isNested = false }: { tool: ToolInfo; isNested?: b
             "ml-auto shrink-0",
             isNested ? "text-[8px]" : "text-[10px]",
             isRunning && "text-amber-500",
-            !isRunning && !isFailed && "text-emerald-500/70",
-            isFailed && "text-red-500"
+            !isRunning && !isFailed && !isCancelled && "text-emerald-500/70",
+            isFailed && "text-red-500",
+            isCancelled && "text-muted-foreground"
           )}
         >
-          {isRunning ? "running" : isFailed ? "failed" : "done"}
+          {isRunning ? "running" : isCancelled ? "stopped" : isFailed ? "failed" : "done"}
         </span>
       </div>
       {/* Error message for failed tools */}
@@ -836,7 +853,7 @@ function ToolItemView({ tool, isNested = false }: { tool: ToolInfo; isNested?: b
       {hasDetails && (
         <div className={cn(
           "grid transition-all duration-150 ease-out",
-          detailsOpen ? "grid-rows-[1fr] mt-1.5" : "grid-rows-[0fr]"
+          detailsVisible ? "grid-rows-[1fr] mt-1.5" : "grid-rows-[0fr]"
         )}>
           <div className="overflow-hidden">
             <div>
@@ -861,9 +878,10 @@ function ToolItemView({ tool, isNested = false }: { tool: ToolInfo; isNested?: b
                 <span className={cn(
                   "text-muted-foreground/50 font-medium",
                   isNested ? "text-[8px]" : "text-[10px]"
-                )}>output:</span>
+                )}>{isRunning ? "Streaming output:" : "output:"}</span>
                 <p className={cn(
-                  "text-muted-foreground/70 font-mono leading-snug whitespace-pre-wrap break-all line-clamp-6 mt-0.5",
+                  "text-muted-foreground/70 font-mono leading-snug whitespace-pre-wrap break-all mt-0.5",
+                  isRunning ? "max-h-48 overflow-y-auto" : "line-clamp-6",
                   isNested ? "text-[8px]" : "text-[10px]"
                 )}>
                   {tool.result}
@@ -955,6 +973,8 @@ function SubagentSegmentView({
             <Loader2 className="h-3 w-3 text-sky-400 animate-spin" />
             <span className="text-[10px] text-sky-400">running</span>
           </div>
+        ) : info.status === "cancelled" ? (
+          <span className="text-[10px] text-muted-foreground">stopped</span>
         ) : (
           <CheckCircle className="h-3 w-3 text-emerald-500" />
         )
@@ -1045,14 +1065,15 @@ function StatusSegmentView({ segment, isNested = false }: { segment: StatusSegme
   const isWaiting = status === "waiting_for_input";
   
   // Status labels
-  const statusLabel = isDone ? "Done" : isInterrupted ? "Interrupted" : "Waiting for user response";
+  const statusLabel = isDone ? "Done" : status === "cancelled" ? "Stopped" : isInterrupted ? "Interrupted" : status === "unknown" ? "Completion unconfirmed" : "Waiting for user response";
   
   return (
     <div className={cn(
       "flex items-center gap-1.5",
       isNested ? "text-[10px]" : "text-xs",
       isDone && "text-emerald-500",
-      (isInterrupted || isWaiting) && "text-amber-500"
+      (isInterrupted || isWaiting || status === "unknown") && "text-amber-500",
+      status === "cancelled" && "text-muted-foreground"
     )}>
       {isDone ? (
         <CheckCircle className={cn("shrink-0", isNested ? "h-2.5 w-2.5" : "h-3 w-3")} />

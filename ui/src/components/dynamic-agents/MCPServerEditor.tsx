@@ -1,7 +1,5 @@
 "use client";
 
-// assisted-by Codex Codex-sonnet-4-6
-
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card,CardContent,CardDescription,CardHeader,CardTitle } from "@/components/ui/card";
@@ -981,7 +979,7 @@ export function MCPServerEditor({ server, readOnly, onSave, onCancel, initialVal
                     </Tooltip>
                   </TooltipProvider>
                 </div>
-                <p className="text-xs text-muted-foreground">
+                <p data-tour="mcp-auth" className="text-xs text-muted-foreground">
                   Choose saved secrets or connected apps. Secret values stay on the server.
                 </p>
                 {usesAgentGatewayRouting(transport) ? (

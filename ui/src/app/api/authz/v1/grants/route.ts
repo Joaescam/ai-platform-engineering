@@ -1,5 +1,3 @@
-// assisted-by Codex Codex-sonnet-4-6
-//
 // POST   /api/authz/v1/grants  — grant a capability to a grantee on a resource
 // DELETE /api/authz/v1/grants  — revoke it
 //
@@ -13,7 +11,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { getAuthFromBearerOrSession } from "@/lib/api-middleware";
-import { grant, revoke } from "@/lib/authz";
+import { grant, revoke, PolicyWritePendingError } from "@/lib/authz";
 import {
   HttpAuthzError,
   decisionContext,
@@ -60,6 +58,9 @@ async function handle(request: NextRequest, op: "grant" | "revoke"): Promise<Nex
     );
   } catch (err) {
     if (err instanceof HttpAuthzError) return metaErrorResponse(err);
+    if (err instanceof PolicyWritePendingError) {
+      return metaErrorResponse(new HttpAuthzError(503, err.code, err.message));
+    }
     throw err;
   }
 }

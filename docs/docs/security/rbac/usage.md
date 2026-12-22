@@ -14,6 +14,19 @@ COMPOSE_PROFILES='rbac,caipe-ui,caipe-mongodb' \
 docker compose -f docker-compose.dev.yaml ps keycloak
 ```
 
+## First-agent setup and token audiences
+
+The Setup Wizard requires Admin UI access and `system_config:platform_settings`
+permission. View as previews disable setup mutations. The starter-agent smoke
+test uses the signed-in user's chat permissions and the normal BFF on-behalf-of
+exchange. Configure `OIDC_ACCEPTED_AUDIENCES` to include the platform resource
+server audience when browser-client and runtime audiences differ; this does not
+bypass token validation or resource authorization.
+
+For no-ingress installs, the UI, runtime, and RAG validate the browser-facing
+Keycloak issuer while discovery and signing-key requests use the in-cluster
+address. The local ingestor uses that same advertised issuer for its client.
+
 ## Conversation History Compatibility
 
 Chat API routes accept both UUID conversation IDs and bounded legacy opaque IDs.
@@ -94,6 +107,21 @@ need the concrete OpenFGA `data_source:<id>#can_ingest` or
 `#can_manage` decision for datasource operations such as re-ingest; session
 `role=admin` is not a bypass.
 
+### RAG maintenance
+
+Open **Knowledge Bases → Ingest → Ingestors** on a live MongoDB deployment.
+Users with ordinary ingest access can still view their ingestors. Only super
+administrators see **Pause and drain RAG** and **Resume RAG writes**. Both
+actions require confirmation. A resume applies only to the displayed pause.
+
+The UI route `/api/admin/rag/maintenance` requires a signed-in human OIDC
+session with `role=admin` and `admin_ui#admin` access. It forwards the user's
+access token to `/v1/admin/maintenance`. For both status and actions, RAG
+requires a human identity and checks **both** `organization:<org>#can_manage`
+and `team:super-admins#admin` in OpenFGA. Direct calls enforce the same
+two grants. Service accounts and the local unsafe bypass cannot authorize
+maintenance. If OpenFGA is unavailable, the operation fails closed.
+
 ### Local Dev Auth Provider
 
 For local development without Keycloak/SSO, the Web UI uses a dedicated dev auth
@@ -117,7 +145,7 @@ never enable it in staging or production.
 but new UI auth paths should consume the dev auth provider rather than checking
 the env var directly.
 
-> **Heads-up: `caipe-ui` host port is hard-pinned to `3000`.** Keycloak's `caipe-ui` client only allow-lists `http://localhost:3000/*` as a redirect URI (see `deploy/keycloak/realm-config.json`). Remapping the UI breaks the OIDC redirect dance and login fails with `Invalid redirect_uri`. The spec-102 e2e lane (`make test-rbac-up`) honours this — it remaps Mongo (`28017`) to a `28xxx` band, but leaves `caipe-ui:3000` and Keycloak (`7080/7443`) untouched. See [spec 102 quickstart › E2E port band](../../specs/102-comprehensive-rbac-tests-and-completion/quickstart.md#e2e-port-band) for the full table and env-var contract.
+> **Heads-up: `caipe-ui` host port is hard-pinned to `3000`.** Keycloak's `caipe-ui` client only allow-lists `http://localhost:3000/*` as a redirect URI (see `deploy/keycloak/realm-config.json`). Remapping the UI breaks the OIDC redirect dance and login fails with `Invalid redirect_uri`. The spec-102 e2e lane (`make test-rbac-up`) honours this — it remaps Mongo (`28017`) to a `28xxx` band, but leaves `caipe-ui:3000` and Keycloak (`7080/7443`) untouched. See [spec 102 quickstart › E2E port band](https://github.com/caipe-io/ai-platform-engineering/blob/main/docs/docs/specs/102-comprehensive-rbac-tests-and-completion/quickstart.md#e2e-port-band) for the full table and env-var contract.
 
 ---
 
@@ -1136,7 +1164,7 @@ RBAC_E2E=1 make test-rbac-e2e
 make test-rbac-down
 ```
 
-Full details — port band rationale, the `E2E_COMPOSE_ENV` contract, and how the rules-as-data matrix in `tests/rbac/rbac-matrix.yaml` flows into both pytest and Jest — are in [spec 102 quickstart](../../specs/102-comprehensive-rbac-tests-and-completion/quickstart.md).
+Full details — port band rationale, the `E2E_COMPOSE_ENV` contract, and how the rules-as-data matrix in `tests/rbac/rbac-matrix.yaml` flows into both pytest and Jest — are in [spec 102 quickstart](https://github.com/caipe-io/ai-platform-engineering/blob/main/docs/docs/specs/102-comprehensive-rbac-tests-and-completion/quickstart.md).
 
 For `caipe-ui` unit coverage, run `npm test -- --coverage --runInBand` from
 `ui/`. The Jest coverage scope tracks the UI/BFF code that can be exercised
@@ -1180,3 +1208,77 @@ Both paths require a populated `session.sub`; without it `filterSkillsByOpenFga`
 **Q: Where do I look to change something?**
 
 See [the file map](./file-map.md). Every auth-relevant file is listed with what changing it actually does.
+
+## Admin migration-status polling
+
+- The header requests migration status only for an authenticated session with
+  confirmed admin eligibility. Non-admin sessions do not poll the admin endpoint.
+- A 401 or 403 suspends timer, focus and migration-refresh requests until admin
+  eligibility or the authenticated principal changes, or the page reloads.
+- Disabling the feature or changing accounts aborts in-flight requests and clears
+  stale status. Transient service failures remain retryable; server authorization
+  checks are unchanged.
+
+
+## Revoking conversation shares and permanent deletion
+
+- Removing a user or team from the sharing dialog revokes their conversation
+  reader and writer grants and updates the stored sharing state. Downgrading
+  a recipient to view-only removes their writer grant. These operations still
+  require the conversation's share permission.
+- Sharing writers and permanent deletion use the same Mongo-backed mutation
+  lock per conversation. Overlapping changes return HTTP 409 and can be retried;
+  permission updates for removed recipients return HTTP 404.
+- Each accepted access change is saved in `conversation_share_mutations` before
+  its grant diff is applied. A failed request retains that exact intent. The next
+  authorized sharing mutation resumes it, once recovery has safely released the
+  lock, before reading current recipients and
+  applying the new change. Access-row inserts reuse their original IDs, so
+  replay does not duplicate them. Recovery applies only the recorded diff; it
+  does not roll back unrelated or previously existing grants.
+- A user-only permission change does not rewrite conversation metadata. Empty
+  `$set` operations are skipped, including when replaying an older saved intent;
+  the conversation must still exist before the intent is finalized. A recovery
+  lock created by an older failing write still needs the verified recovery below.
+- Failed changes are not reported as successful. Idle conflicts can be retried;
+  uncertain write outcomes require the verified recovery procedure below.
+  Permanent deletion discards pending share intents while holding the same lock.
+- Idle conversation locks have a 60-second lease renewed every 20 seconds. An
+  expired idle lock can be reclaimed atomically using its observed owner token.
+  No TTL job is needed. A resumed idle caller must acquire a new write permit
+  before it can perform another effect.
+- Before dispatching **each** graph or database write, the caller atomically pins
+  the lock with an effect token while checking its owner and unexpired lease.
+  Reclaim rejects pinned locks, even after lease expiry. The pin remains until
+  that write acknowledges completion. This prevents an outstanding old grant
+  from completing after another writer has revoked access or deleted the chat.
+- An error or lost acknowledgement does not prove a remote write stopped. The
+  lock and pending intent are retained, and the API reports HTTP 503 with
+  `MUTATION_RECOVERY_REQUIRED`. This requires verified recovery rather than an
+  automatic age-based takeover. Automatic purge still leaves trash accessible.
+- For a pinned/uncertain write, an operator must stop the original writer and
+  verify that its downstream Mongo/OpenFGA requests have finished or been
+  cancelled. Only then remove the exact `conversation_mutation_locks` row using
+  **both** its observed owner token and effect token in the delete filter. Keep
+  `conversation_share_mutations`, retry through an authorized sharing or deletion
+  route, and verify effective access and exact grant cleanup. Never clear a pin
+  based solely on age: that would reintroduce stale grants after revocation.
+- Legacy lock rows without expiry also require verified operator recovery. Idle
+  lock-release failures can be reclaimed after expiry; in-flight/uncertain
+  effects are never released by `finally` merely because their request failed.
+- Automatic purge failures are logged without blocking the trash list. Explicit
+  permanent deletion still fails when cleanup cannot complete and retains the
+  owning record for retry.
+- Share mutations use the authorization reconciler so successful changes
+  invalidate cached decisions. If a grant or downgrade fails, the UI reports
+  an error rather than recording a successful permission change.
+- Permanent deletion enumerates all pages of conversation grants, including
+  service-account grants, and revokes them before removing sharing records,
+  messages, and applicable agent checkpoints. The conversation record is
+  removed last, keeping failed cleanup available for retry.
+- Before qualifying a release, verify revoked recipients cannot read or write
+  the conversation and verify permanent deletion leaves no conversation
+  grants. Unrelated access, such as ownership or a separate team grant, can
+  still authorize a recipient whose individual share was removed.
+- This cleanup applies to new permanent deletions. Existing grants orphaned by
+  earlier deletions require a separately scoped inventory and cleanup.

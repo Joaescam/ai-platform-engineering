@@ -26,6 +26,19 @@ The app remains responsible for its own screens, data, and business rules.
 Users do not need a second CAIPE login, but they still need the roles and scopes
 required by that app.
 
+## App assistants
+
+An installed app can show an assistant in the shared chat experience. The host
+resolves the assistant from the installed app's trusted bindings and checks
+whether the caller can use it. CAIPE 1.4.0 supports shared platform assistants and
+optional composer checkboxes declared through the [App SDK](https://github.com/caipe-io/ai-platform-engineering/tree/main/ui/app-sdk).
+See the [shared manifest](./agentic-app-manifest.md#app-identity-in-agent-catalogs)
+for how an assistant appears in the catalog.
+
+![The CAIPE host loads an eligible app from the installed catalog. It proxies allowed requests to the app runtime and opens the bound assistant through host chat.](/diagrams/app-assistants.svg)
+
+[Download editable Excalidraw](/diagrams/app-assistants.excalidraw)
+
 ## When to use External Apps
 
 Choose External Apps for a complete web experience with its own UI and domain
@@ -70,7 +83,28 @@ Routes outside `/apps` remain unframeable. The Apps surface and private runtime
 route permit only same-origin framing so registered applications can render in
 the host shell without allowing cross-origin embedding.
 
-## Trust boundary
+## Authentication modes
+
+The manifest selects one of two server-side Bearer-token modes:
+
+| Mode | Intended use | Upstream validation |
+| --- | --- | --- |
+| `app-scoped-token` | Default for independently operated or less-trusted apps | Verify CAIPE's short-lived app JWT, audience, app ID, and scopes. |
+| `forward-user-access-token` | Trusted first-party apps that need the user's existing OIDC/OpenFGA identity | Verify the original access token with the OIDC issuer's JWKS, issuer, audience, and expiry checks. |
+
+The default is `app-scoped-token` when `auth` is omitted. Direct forwarding is
+an explicit trust decision: the runtime receives the same access token held by
+CAIPE's server-side session, including all permissions granted to that token.
+Use it only for a first-party runtime on a private origin. The token is never
+returned to the extension's browser code.
+
+In both modes the gateway discards any browser-supplied `Authorization`,
+cookies, and `X-CAIPE-*` values. It creates the upstream `Authorization` header
+from the authenticated server session and identifies the selected contract in
+the host-controlled `X-CAIPE-Auth-Mode` header. Applications must validate the
+Bearer token; the routing headers are not standalone proof of identity.
+
+## App-scoped token trust boundary
 
 The app-scoped JWT is the authoritative identity contract:
 
@@ -90,9 +124,9 @@ identity headers, all `X-CAIPE-*` headers, and destination-specific identity
 headers before adding its own values. `X-CAIPE-*` response/request hints are
 useful for logs, but an app must authorize only after verifying the Bearer JWT.
 
-The signing key is symmetric in this first contract. Set a dedicated
+The app-scoped signing key is symmetric in this first contract. Set a dedicated
 `AGENTIC_APP_TOKEN_SECRET` of at least 32 random bytes in both the CAIPE UI and
-each registered app. Do not reuse `NEXTAUTH_SECRET`. Because this first slice
+each app using `app-scoped-token`. Do not reuse `NEXTAUTH_SECRET`. Because this first slice
 uses one verifier secret, every registered runtime that receives it is inside
 the same token-signing trust boundary. Per-app keys or host-only asymmetric
 signing with JWKS are required before treating runtimes as mutually untrusted.
@@ -111,6 +145,31 @@ AGENTIC_APP_TOKEN_ISSUER=caipe-agentic-apps
 The catalog is deployment-owned. It is not written to MongoDB and contains no
 built-in or vendor-specific registrations.
 
+### Helm catalog configuration
+
+Use an existing ConfigMap instead of the chart's empty starter catalog:
+
+```yaml
+caipe-ui:
+  config:
+    AGENTIC_APPS_INSTALL_ENABLED: "true"
+  agenticApps:
+    existingConfigMap: example-app-catalog
+    configMapKey: agentic-apps.yaml
+```
+
+- The ConfigMap must exist in the release namespace and contain the selected key.
+- `config.AGENTIC_APPS_CONFIG_PATH` controls the chart mount's destination.
+- Existing `volumeMounts` that supply that file or a parent directory take
+  precedence. The chart adds no catalog mount or empty catalog ConfigMap in
+  that case, so existing deployments can retain their paths and volumes.
+- Without an existing ConfigMap or covering custom mount, enabling External
+  Apps creates and mounts the empty starter catalog. Disabling External Apps
+  creates neither the chart-managed catalog nor its mount.
+- The chart-managed catalog uses a `subPath` mount. Restart or roll the UI
+  Deployment after editing its ConfigMap; Kubernetes does not refresh an
+  existing `subPath` mount. This also applies to `agenticApps.existingConfigMap`.
+
 `proxied-next-zone` is retained as the compatible manifest identifier from the
 previously accepted contract; it does not by itself promise support for an
 embedded Next.js App Router transport.
@@ -125,6 +184,9 @@ agentic_apps:
         displayName: Example App
         description: Example independently deployed application.
         apiVersion: "1.0"
+        auth:
+          # Optional; this is the default and preserves least privilege.
+          mode: app-scoped-token
         runtime:
           kind: proxied-next-zone
           origin: http://example-app.example.svc.cluster.local
@@ -166,7 +228,10 @@ agentic_apps:
 The UI validates the whole catalog at startup. Invalid IDs, non-HTTP origins,
 missing packages, duplicate mounts, unsupported runtime kinds, and malformed
 policy declarations stop startup instead of silently exposing a partial
-catalog. ConfigMap volume updates are read on subsequent requests.
+catalog. For a custom directory mount, catalog updates are read on subsequent
+requests after Kubernetes projects the ConfigMap change. File mounts using
+`subPath`, including the chart-managed catalog mount, require a UI Deployment
+restart or rollout to receive ConfigMap changes.
 
 ## Try the Weather example
 
@@ -218,7 +283,7 @@ grant every declared app scope when `requiredScopes` is omitted.
 
 ## Application requirements
 
-The external application must:
+An application using `app-scoped-token` must:
 
 1. Be reachable from the CAIPE UI pod at the configured private HTTP(S) origin.
 2. Serve browser traffic beneath the same-origin gateway prefix supplied in
@@ -231,6 +296,11 @@ The external application must:
 5. Require the appropriate `scp` value for every operation.
 6. Avoid session cookies; the gateway deliberately removes them.
 7. Keep its own resource model and fine-grained domain authorization.
+
+An application using `forward-user-access-token` replaces steps 3–5 with
+standard OIDC access-token validation against the configured issuer. It should
+use the validated `sub` as its stable OpenFGA subject and keep the access token
+server-side for any downstream user-delegated authorization call.
 
 This first runtime contract is tested for base-path-capable SPAs and ordinary
 HTTP assets/fetches. Host launch links use full document navigation. An embedded
@@ -249,7 +319,71 @@ registered app from CAIPE. Do not register arbitrary or less-trusted websites.
 Use a separate-origin or sandbox/message-channel design before widening the
 publisher trust boundary.
 
+### External MCP clients
+
+- Declare `api.mcp` to expose an app-owned MCP authentication boundary:
+
+  ```json
+  {
+    "path": "/api/example/mcp",
+    "metadataPath": "/.well-known/oauth-protected-resource/api/example/mcp",
+    "apiKeyHeader": "x-example-token"
+  }
+  ```
+
+- Declare allowed POST protocol and GET metadata policies. Installed/enabled state, method policy, private origin binding, and body limits still apply.
+- The app validates external bearer/API credentials and enforces resource authorization. External MCP access is independent of the host's browser-session/UI-role policy; enable it only when the app owns that complete authorization boundary.
+- The gateway forwards external credentials only to the exact declared protocol path. It strips host cookies and identity headers, preserves OAuth challenges, and never substitutes a browser identity for an invalid external credential.
+- GET/HEAD requests to metadata and the protocol's `openapi.json` document bypass host-session authentication only when an applicable allow policy exists. Declare each desired method/path policy or a `proxy:GET`/`proxy:HEAD` fallback.
+- Manifest validation requires POST protocol and GET metadata policies; it does not automatically allow `openapi.json` or HEAD requests.
+- No credentials are forwarded to metadata or schema routes. Other runtime paths retain host-session admission.
+- The iframe resource URL is `/apps/<app-id>/api/example/mcp`; compiled native API mounts retain their declared public URL. The app's metadata must advertise that exact resource URL and a public authorization server.
+- Path-derived RFC 9728 discovery is available at `/.well-known/oauth-protected-resource` followed by the resource path. Disabled, unknown, or ambiguous resources fail closed.
+
+#### Preserve saved external MCP connections
+
+- The declared root `api.mcp.path` and its `openapi.json` schema remain available when an app moves to an iframe installation. CAIPE proxies these exact routes through the existing app gateway without redirecting clients or rewriting saved connections.
+- Root discovery remains available at `/.well-known/oauth-protected-resource` followed by `api.mcp.path`. A root MCP claim cannot overlap another app's MCP path or API mount.
+- For root protocol, metadata, and schema requests, CAIPE supplies `x-caipe-mcp-resource-path` with the declared root MCP path. Caller-supplied values are stripped. This selects a public resource URL; it does not authenticate a caller or supply host identity.
+- The app must recognize that fixed root selector, advertise the matching root `resource` and metadata URL, and validate tokens against that resource. Hosted requests continue using the hosted resource. Apps that ignore the selector may accept existing credentials but still fail OAuth rediscovery.
+- Retain the OAuth issuer, client registrations, refresh grants, and authorization-server resource registrations for both URLs. With resource indicators enabled, removing the old permitted resource can cause token issuance or refresh to fail even when routing works. Revoked grants still require sign-in.
+- For secondary OIDC, retain both public URL keys in the host's `CAIPE_SECONDARY_AUTH_RESOURCES` bindings. Restoring routing does not grant an undeclared resource access to a secondary trust anchor.
+- Deploy matching host and app changes before asking users to reconnect. Check an existing token, a refresh, and a fresh authorization against the saved root URL. No client configuration or CAIPE database migration is required.
+
+### Host keyboard shortcuts
+
+- A connected iframe can receive `hostShortcuts: ["search"]` in its bridge capabilities.
+- The SDK forwards Cmd+K/Ctrl+K as a search intent. It does not transmit typed text or arbitrary key events.
+- The host accepts the intent only from the active app frame with the expected origin, app ID, and bridge version. The existing search component owns result authorization.
+- Without the advertised capability, the SDK leaves the key event untouched. Already handled events, repeats, composition, and alternate modifiers are not forwarded.
+
 ## Current authorization scope
+
+### Hosted presentation context
+
+The iframe host sends `caipe.microfrontend.initialize.v1` messages on document
+load and live theme changes. The envelope has `version: "1.0"`, `appId`, and a
+`context` containing the host pathname, resolved light/dark theme, locale,
+timezone, `surface: "hosted"`, and an empty preferences object. This existing
+presentation-message version is independent of manifest API 2.0.
+
+A child can request initialization after hydration with
+`{ type: "caipe.microfrontend.ready.v1", version: "1.0", appId }`. Both sides
+must validate the exact origin, window source, app ID, and message version.
+The host replies at most once per document load to avoid acknowledgement
+loops. Children that do not implement this protocol keep their own styling.
+
+This channel carries no JWT, session cookie, credential, user identity, or
+permission grant. Authentication and authorization stay in the server-side
+gateway. Theme synchronization does not sandbox a same-origin iframe or make
+its code less privileged.
+
+New declarations use [AgenticAppManifest 2.0](./agentic-app-manifest.md), shared
+with native UI packages. Existing hosted v1.0 manifests are normalized through
+a compatibility adapter. Installation visibility controls catalog/navigation;
+authorized hidden apps can now launch through direct lookup. Role and request
+policy checks remain enforced. Permission requests and capability references
+are metadata; they do not create CAS grants or provision agents/tools.
 
 This first forward-port provides deployment flags, OIDC identity continuity,
 role launch gates, per-route policy, app-bound tokens, and the protected
@@ -275,3 +409,20 @@ Every reverse proxy or ingress in front of the UI must also admit the configured
 per-app limit plus that transport headroom. For example, an app configured for
 64 MiB requests needs an upstream allowance of at least 65 MiB; otherwise the
 upstream proxy will reject the request before the app-specific limit is applied.
+
+## Query navigation in embedded apps
+
+- An app connects with `caipe.agenticApp.bridge.connect.v1` (`version: "1.0"`,
+  its `appId`). The host advertises `queryNavigation: true` in
+  `caipe.agenticApp.bridge.capabilities.v1`.
+- `caipe.agenticApp.navigate.v1` accepts a public `href` and optional
+  `history: "push" | "replace"`. Only query/hash changes on the current app's
+  exact path are allowed. Cross-app, API, and external routes are rejected.
+- The host validates iframe source, same origin, app ID, and version. This
+  capability works independently of assistant availability and grants no API access.
+- The host owns browser history and publishes `caipe.agenticApp.navigation.v1`
+  on navigation and Back/Forward. A connected frame keeps its original `src`;
+  it restores local state and replaces its runtime query without adding a second
+  history entry. Older apps retain their existing iframe behavior.
+- Only display state belongs in query parameters. Credentials, approvals, and
+  operations that change resources must never be restored from a URL.

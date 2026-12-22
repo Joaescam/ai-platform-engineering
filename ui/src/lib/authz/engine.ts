@@ -1,6 +1,13 @@
-// assisted-by claude code claude-sonnet-4-6
-
 import type { Action, AuthorizeRequest, AuthorizeResult, GrantIntent, ReasonCode, ResourceType, Subject } from "./contract";
+
+/** A durable write intent exists, but its outcome needs operator verification. */
+export class PolicyWritePendingError extends Error {
+  readonly code = "AUTHZ_WRITE_PENDING";
+  constructor(cause?: unknown) {
+    super("The access change is pending verification. An administrator must recover it before another change.", { cause });
+    this.name = "PolicyWritePendingError";
+  }
+}
 
 export interface ListObjectsResult {
   ids: Set<string>;

@@ -24,8 +24,12 @@ UserSettings,
 UserStats,
 } from '@/types/mongodb';
 import type { AuthFailureAction,AuthFailureReason } from "./auth-error";
+import { debugLog } from "./debug-log";
 
 export type ConversationListFilter = 'web' | 'all' | 'autonomous' | 'scheduled' | 'api';
+export type TrashedConversation = Pick<Conversation, '_id' | 'title' | 'deleted_at'> & {
+  kind?: 'platform-helper';
+};
 
 /**
  * Thrown by {@link APIClient.request} for any non-OK response. Carries the
@@ -59,7 +63,7 @@ class APIClient {
     options?: RequestInit
   ): Promise<T> {
     const url = `${this.baseURL}${endpoint}`;
-    console.log(`[APIClient] Making request to: ${url}`);
+    debugLog(`[APIClient] Making request to: ${url}`);
     
     const response = await fetch(url, {
       ...options,
@@ -70,7 +74,7 @@ class APIClient {
       },
     });
 
-    console.log(`[APIClient] Response status: ${response.status} ${response.statusText}`);
+    debugLog(`[APIClient] Response status: ${response.status} ${response.statusText}`);
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -78,19 +82,18 @@ class APIClient {
       // Don't log certain expected errors as console errors
       if (response.status === 401) {
         // 401: Authentication required - expected when auth is not configured
-        console.log(`[APIClient] Authentication required for ${endpoint} - user not logged in`);
+        debugLog(`[APIClient] Authentication required for ${endpoint} - user not logged in`);
       } else if (response.status === 404) {
         // 404: Resource not found - this is expected in many cases:
         // - New conversations not yet saved to MongoDB
         // - Deleted conversations
         // - Conversations being navigated away from
-        console.log(`[APIClient] Resource not found: ${endpoint}`);
+        debugLog(`[APIClient] Resource not found: ${endpoint}`);
       } else {
         // Log other errors
         console.error(`[APIClient] Error response:`, {
           status: response.status,
           statusText: response.statusText,
-          body: errorText
         });
       }
       
@@ -106,7 +109,7 @@ class APIClient {
       try {
         parsed = JSON.parse(errorText) as typeof parsed;
       } catch {
-        parsed = { error: response.statusText || errorText };
+        parsed = { error: `HTTP ${response.status}` };
       }
       throw new APIClientError(
         parsed.error || `HTTP ${response.status}`,
@@ -118,47 +121,22 @@ class APIClient {
     }
 
     const responseText = await response.text();
-    console.log(`[APIClient] Response body:`, responseText.substring(0, 500));
-    
     let result: ApiResponse<T>;
     try {
       result = JSON.parse(responseText);
-    } catch (parseError) {
-      console.error(`[APIClient] Failed to parse JSON:`, {
-        error: parseError,
-        responseText: responseText.substring(0, 500)
-      });
+    } catch {
+      console.error(`[APIClient] Failed to parse JSON response`);
       throw new Error('Invalid JSON response from server');
     }
-
-    console.log(`[APIClient] Parsed result:`, {
-      success: result.success,
-      hasData: !!result.data,
-      dataType: typeof result.data,
-      error: result.error
-    });
 
     if (!result.success) {
       throw new Error(result.error || 'Request failed');
     }
 
     if (result.data === undefined || result.data === null) {
-      console.error(`[APIClient] Result data is undefined/null:`, {
-        result,
-        success: result.success,
-        error: result.error,
-        hasData: result.data !== undefined,
-        dataValue: result.data
-      });
+      console.error('[APIClient] Result data is undefined/null');
       throw new Error(result.error || 'Response data is undefined');
     }
-
-    console.log(`[APIClient] Returning data:`, {
-      dataType: typeof result.data,
-      isArray: Array.isArray(result.data),
-      keys: result.data ? Object.keys(result.data) : [],
-      preview: JSON.stringify(result.data).substring(0, 200)
-    });
 
     return result.data as T;
   }
@@ -172,6 +150,7 @@ class APIClient {
     page_size?: number;
     archived?: boolean;
     pinned?: boolean;
+    non_empty?: boolean;
     /** Filter the unified chat history by its originating surface. */
     source?: ConversationListFilter;
     /** Pass null to include every non-Slack/Webex client type. */
@@ -182,6 +161,7 @@ class APIClient {
     if (params?.page_size) searchParams.set('page_size', params.page_size.toString());
     if (params?.archived !== undefined) searchParams.set('archived', params.archived.toString());
     if (params?.pinned !== undefined) searchParams.set('pinned', params.pinned.toString());
+    if (params?.non_empty) searchParams.set('non_empty', 'true');
     if (params?.source) searchParams.set('source', params.source);
     // Default to webui conversations. Null intentionally omits the client filter
     // for the unified All view; the server still excludes Slack and Webex there.
@@ -202,14 +182,14 @@ class APIClient {
   }
 
   async getConversation(id: string): Promise<Conversation> {
-    return this.request(`/api/chat/conversations/${id}`);
+    return this.request(`/api/chat/conversations/${encodeURIComponent(id)}`);
   }
 
   async updateConversation(
     id: string,
     data: UpdateConversationRequest
   ): Promise<Conversation> {
-    return this.request(`/api/chat/conversations/${id}`, {
+    return this.request(`/api/chat/conversations/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify(data),
     });
@@ -219,31 +199,33 @@ class APIClient {
     id: string,
     metadata: Record<string, unknown>,
   ): Promise<Conversation> {
-    return this.request(`/api/chat/conversations/${id}/metadata`, {
+    return this.request(`/api/chat/conversations/${encodeURIComponent(id)}/metadata`, {
       method: 'PATCH',
       body: JSON.stringify({ metadata }),
     });
   }
 
-  async deleteConversation(id: string): Promise<{ deleted: boolean; permanent: boolean }> {
-    return this.request(`/api/chat/conversations/${id}`, {
+  async deleteConversation(id: string, kind?: TrashedConversation['kind']): Promise<{ deleted: boolean; permanent: boolean }> {
+    return this.request(`/api/chat/conversations/${encodeURIComponent(id)}${kind ? `?kind=${kind}` : ''}`, {
       method: 'DELETE',
     });
   }
 
-  async permanentDeleteConversation(id: string): Promise<{ deleted: boolean; permanent: boolean }> {
-    return this.request(`/api/chat/conversations/${id}?permanent=true`, {
+  async permanentDeleteConversation(id: string, kind?: TrashedConversation['kind']): Promise<{ deleted: boolean; permanent: boolean }> {
+    return this.request(`/api/chat/conversations/${encodeURIComponent(id)}?permanent=true${kind ? `&kind=${kind}` : ''}`, {
       method: 'DELETE',
     });
   }
 
-  async restoreConversation(id: string): Promise<Conversation> {
-    return this.request(`/api/chat/conversations/${id}/restore`, {
+  async restoreConversation(id: string): Promise<Conversation>;
+  async restoreConversation(id: string, kind: TrashedConversation['kind']): Promise<Conversation | TrashedConversation>;
+  async restoreConversation(id: string, kind?: TrashedConversation['kind']): Promise<Conversation | TrashedConversation> {
+    return this.request(`/api/chat/conversations/${encodeURIComponent(id)}/restore${kind ? `?kind=${kind}` : ''}`, {
       method: 'POST',
     });
   }
 
-  async getTrash(params?: { page_size?: number }): Promise<PaginatedResponse<Conversation>> {
+  async getTrash(params?: { page_size?: number }): Promise<PaginatedResponse<TrashedConversation>> {
     const searchParams = new URLSearchParams();
     if (params?.page_size) searchParams.set('page_size', params.page_size.toString());
     const query = searchParams.toString();
@@ -251,13 +233,13 @@ class APIClient {
   }
 
   async archiveConversation(id: string): Promise<Conversation> {
-    return this.request(`/api/chat/conversations/${id}/archive`, {
+    return this.request(`/api/chat/conversations/${encodeURIComponent(id)}/archive`, {
       method: 'POST',
     });
   }
 
   async pinConversation(id: string): Promise<Conversation> {
-    return this.request(`/api/chat/conversations/${id}/pin`, {
+    return this.request(`/api/chat/conversations/${encodeURIComponent(id)}/pin`, {
       method: 'POST',
     });
   }
@@ -276,7 +258,7 @@ class APIClient {
     if (params?.order) searchParams.set('order', params.order);
 
     return this.request(
-      `/api/chat/conversations/${conversationId}/messages?${searchParams}`
+      `/api/chat/conversations/${encodeURIComponent(conversationId)}/messages?${searchParams}`
     );
   }
 
@@ -284,7 +266,7 @@ class APIClient {
     conversationId: string,
     data: AddMessageRequest
   ): Promise<Message> {
-    return this.request(`/api/chat/conversations/${conversationId}/messages`, {
+    return this.request(`/api/chat/conversations/${encodeURIComponent(conversationId)}/messages`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
@@ -299,7 +281,7 @@ class APIClient {
     removed_messages: number;
     checkpoint_id: string | null;
   }> {
-    return this.request(`/api/chat/conversations/${conversationId}/rewind`, {
+    return this.request(`/api/chat/conversations/${encodeURIComponent(conversationId)}/rewind`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
@@ -329,7 +311,7 @@ class APIClient {
     if (params?.page_size) searchParams.set('page_size', params.page_size.toString());
 
     return this.request(
-      `/api/chat/conversations/${conversationId}/turns?${searchParams}`
+      `/api/chat/conversations/${encodeURIComponent(conversationId)}/turns?${searchParams}`
     );
   }
 
@@ -337,7 +319,7 @@ class APIClient {
     conversationId: string,
     data: UpsertTurnRequest,
   ): Promise<Turn> {
-    return this.request(`/api/chat/conversations/${conversationId}/turns`, {
+    return this.request(`/api/chat/conversations/${encodeURIComponent(conversationId)}/turns`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
@@ -351,9 +333,30 @@ class APIClient {
     conversationId: string,
     data: ShareConversationRequest
   ): Promise<Conversation> {
-    return this.request(`/api/chat/conversations/${conversationId}/share`, {
+    return this.request(`/api/chat/conversations/${encodeURIComponent(conversationId)}/share`, {
       method: 'POST',
       body: JSON.stringify(data),
+    });
+  }
+
+  async updateConversationSharePermission(
+    conversationId: string,
+    target: { email?: string; team_id?: string },
+    permission: 'view' | 'comment',
+  ): Promise<Conversation> {
+    return this.request(`/api/chat/conversations/${conversationId}/share`, {
+      method: 'PATCH',
+      body: JSON.stringify({ ...target, permission }),
+    });
+  }
+
+  async revokeConversationShare(
+    conversationId: string,
+    target: { email?: string; team_id?: string },
+  ): Promise<Conversation> {
+    return this.request(`/api/chat/conversations/${conversationId}/share`, {
+      method: 'DELETE',
+      body: JSON.stringify(target),
     });
   }
 
@@ -424,9 +427,9 @@ class APIClient {
     });
   }
 
-  async searchUsers(query: string): Promise<UserPublicInfo[]> {
+  async searchUsers(query: string, signal?: AbortSignal): Promise<UserPublicInfo[]> {
     const searchParams = new URLSearchParams({ q: query });
-    return this.request(`/api/users/search?${searchParams}`);
+    return this.request(`/api/users/search?${searchParams}`, { signal });
   }
 
   async getUserStats(): Promise<UserStats> {
@@ -478,3 +481,55 @@ class APIClient {
 
 // Export singleton instance
 export const apiClient = new APIClient();
+
+/** Slightly above the server's app timeout, so a hung server still ends in an error state. */
+export const ASSISTANT_ACTION_CLIENT_TIMEOUT_MS = 35_000;
+
+export interface AssistantActionRequest {
+  conversationId: string;
+  agentId: string;
+  messageId: string;
+  actionId: string;
+  text?: string;
+}
+
+export interface AssistantActionResult {
+  ok: boolean;
+  /** Success text from the app, when it sent one. */
+  message?: string;
+  /** User-safe failure text. */
+  error?: string;
+  code?: string;
+}
+
+/** Run an app-declared action on a finished assistant answer; never throws. */
+export async function postAssistantAction(request: AssistantActionRequest): Promise<AssistantActionResult> {
+  try {
+    const response = await fetch("/api/v1/chat/assistant-actions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Client-Source": "caipe-ui" },
+      body: JSON.stringify({
+        conversation_id: request.conversationId,
+        agent_id: request.agentId,
+        message_id: request.messageId,
+        action_id: request.actionId,
+        ...(request.text !== undefined ? { input: { text: request.text } } : {}),
+      }),
+      signal: AbortSignal.timeout(ASSISTANT_ACTION_CLIENT_TIMEOUT_MS),
+    });
+    type Body = { error?: unknown; code?: unknown; data?: { message?: unknown } } | null;
+    if (response.ok) {
+      // A success whose body cannot be read is an error; the outer catch reports it.
+      const body = await response.json() as Body;
+      return { ok: true, ...(typeof body?.data?.message === "string" ? { message: body.data.message } : {}) };
+    }
+    const body = await response.json().catch(() => null) as Body;
+    return {
+      ok: false,
+      error: typeof body?.error === "string" && body.error ? body.error : "The action could not be completed",
+      ...(typeof body?.code === "string" ? { code: body.code } : {}),
+    };
+  } catch {
+    return { ok: false, error: "The action could not be completed. Try again." };
+  }
+}

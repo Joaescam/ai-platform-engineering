@@ -27,12 +27,21 @@ class CredentialExchangeClient:
         self._http_client = http_client
         self._token_provider = token_provider
 
+    @property
+    def uses_https(self) -> bool:
+        """Whether the credential service transport protects secret responses."""
+        return self._base_url.lower().startswith("https://")
+
     def _headers(self) -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self._token_provider()}",
             "x-caipe-credential-caller": "dynamic_agent",
             "x-caipe-credential-audience": self._audience,
         }
+
+    async def resolve_llm_model(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Resolve an authorized, model-scoped configuration; never return it to a browser."""
+        return await self._post("/llm-model", payload)
 
     async def retrieve_secret(self, secret_ref: str, *, intended_use: str) -> str:
         """Retrieve a BYO secret by reference for MCP/runtime use."""

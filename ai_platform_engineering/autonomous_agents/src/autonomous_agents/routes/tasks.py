@@ -7,24 +7,31 @@ changes take effect without a service restart.
 """
 
 import asyncio
+import json
 import logging
 import secrets
+import uuid
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response, status
+from pydantic import ValidationError
 
 from autonomous_agents.config import get_settings
 from autonomous_agents.models import (
     Acknowledgement,
     FollowUpContext,
+    ManualTaskRunCreate,
     TaskCreate,
     TaskDefinition,
     TaskRun,
     TaskRunFollowUpCreate,
+    TaskRunSummary,
     WebhookTrigger,
 )
 from autonomous_agents.services.chat_history import conversation_id_for_task
 from autonomous_agents.services.mongo import (
     TaskAlreadyExistsError,
+    TaskConflictError,
     TaskNotFoundError,
 )
 from autonomous_agents.services.task_id import generate_task_id
@@ -45,11 +52,23 @@ from autonomous_agents.services.task_runner import (
     task_chat_history_publishing_enabled,
 )
 from autonomous_agents.services.trigger_instances import DedupKey
+from autonomous_agents.services.webhook_limits import read_limited_webhook_body
 from autonomous_agents.services.webhook_runtime import dispatch_webhook_run
 
 logger = logging.getLogger("autonomous_agents")
 
 router = APIRouter(tags=["tasks"])
+
+
+def _assert_webhook_provider_enabled(task: TaskDefinition) -> None:
+    if (
+        isinstance(task.trigger, WebhookTrigger)
+        and task.trigger.provider not in get_settings().enabled_webhook_providers
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Webhook provider '{task.trigger.provider}' is not enabled",
+        )
 
 
 def _get_caller(request: Request) -> tuple[str | None, bool, str | None]:
@@ -173,9 +192,19 @@ def _serialize_task(task: TaskDefinition, next_run_iso: str | None) -> dict:
         ack_dump = raw_ack
 
     return {
+        "manual_run_context_version": 1,
         "id": task.id,
+        "revision": task.revision,
         "name": task.name,
         "description": task.description,
+        "metadata": task.metadata,
+        "created_at": task.created_at,
+        "updated_at": task.updated_at,
+        "version": task.version,
+        "versions": task.versions,
+        "last_run": task.last_run,
+        "misfire_grace_seconds": task.misfire_grace_seconds,
+        "retry_limit": task.retry_limit,
         "agent": task.agent,
         "dynamic_agent_id": getattr(task, "dynamic_agent_id", None),
         "prompt": task.prompt,
@@ -201,10 +230,12 @@ def _serialize_task(task: TaskDefinition, next_run_iso: str | None) -> dict:
 @router.get("/settings", response_model=dict)
 async def get_public_settings() -> dict:
     """Return non-sensitive runtime constraints needed by the task form."""
+    settings = get_settings()
     return {
         "minimum_schedule_interval_seconds": (
-            get_settings().minimum_schedule_interval_seconds
-        )
+            settings.minimum_schedule_interval_seconds
+        ),
+        "enabled_webhook_providers": settings.enabled_webhook_providers,
     }
 
 
@@ -220,7 +251,8 @@ async def list_tasks(request: Request) -> list[dict]:
         tasks = await store.list_all()
     else:
         tasks = await store.list_by_owner(caller_email)
-    return [_serialize_task(t, next_run_iso_for(t.id)) for t in tasks]
+    counts = await store.active_one_off_counts([task.id for task in tasks])
+    return [{**_serialize_task(t, next_run_iso_for(t)), "active_one_off_count": counts.get(t.id, 0)} for t in tasks]
 
 
 @router.get("/tasks/{task_id}", response_model=dict)
@@ -231,7 +263,8 @@ async def get_task(task_id: str, request: Request) -> dict:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
     caller_email, is_admin, _ = _get_caller(request)
     _assert_task_access(task, caller_email, is_admin)
-    return _serialize_task(task, next_run_iso_for(task_id))
+    counts = await get_task_store().active_one_off_counts([task_id])
+    return {**_serialize_task(task, next_run_iso_for(task)), "active_one_off_count": counts.get(task_id, 0)}
 
 _ID_GENERATION_ATTEMPTS = 5
 
@@ -257,9 +290,15 @@ async def create_task(payload: TaskCreate, request: Request) -> dict:
             ),
         )
 
+    _assert_webhook_provider_enabled(payload)
+
     # The server owns the id. Whatever the client sent is discarded
 
-    task = payload.model_copy(update={"id": generate_task_id(payload.name)})
+    task = payload.model_copy(update={
+        "id": generate_task_id(payload.name), "revision": 0, "version": 1, "versions": [],
+        "created_at": datetime.now(timezone.utc), "updated_at": datetime.now(timezone.utc), "last_run": None,
+        "next_run_at": None,
+    })
 
     # The service, never the create payload, owns initial webhook credentials.
     # This guarantees every newly-created webhook is signed and prevents a
@@ -314,6 +353,10 @@ async def create_task(payload: TaskCreate, request: Request) -> dict:
         elif task.owner_id is None:
             task = task.model_copy(update={"owner_id": caller_email, "owner_sub": caller_sub})
 
+    try:
+        validate_task_for_runtime(task)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Task definition could not be scheduled: {exc}") from exc
     store = get_task_store()
     created = None
     for _ in range(_ID_GENERATION_ATTEMPTS):
@@ -369,7 +412,7 @@ async def create_task(payload: TaskCreate, request: Request) -> dict:
     schedule_preflight(created.id)
 
     logger.info(f"[{created.id}] Created via API")
-    response = _serialize_task(created, next_run_iso_for(created.id))
+    response = _serialize_task(created, next_run_iso_for(created))
     if generated_webhook_secret is not None and isinstance(
         created.trigger, WebhookTrigger
     ):
@@ -395,7 +438,7 @@ async def update_task(task_id: str, task: TaskDefinition, request: Request) -> d
         # immutable text, but we don't want to trust that contract.
         task = task.model_copy(update={"id": task_id})
 
-    # last_ack is server-managed (spec #099 FR-002). Scrub the inbound
+    # last_ack is server-managed. Scrub the inbound
     # value here too so an UPDATE round-trip from the UI (which round-trips
     # the existing ack on the wire) doesn't accidentally pin an old badge.
     if task.last_ack is not None:
@@ -431,8 +474,18 @@ async def update_task(task_id: str, task: TaskDefinition, request: Request) -> d
         # it to None (which would drop the task into the per-owner-unauthorizable
         # path on its next run).
         task = task.model_copy(
-            update={"owner_id": existing.owner_id, "owner_sub": existing.owner_sub}
+            update={
+                "owner_id": existing.owner_id, "owner_sub": existing.owner_sub,
+                "created_at": existing.created_at,
+                "versions": existing.versions,
+                "next_run_at": existing.next_run_at,
+            }
         )
+
+    if "metadata" not in task.model_fields_set:
+        task = task.model_copy(update={"metadata": existing.metadata})
+
+    _assert_webhook_provider_enabled(task)
 
     # Webhook secret preservation: GET responses redact the secret to
     # ``has_secret: bool``, so when the UI submits an unchanged form
@@ -487,6 +540,8 @@ async def update_task(task_id: str, task: TaskDefinition, request: Request) -> d
 
     try:
         updated = await store.update(task_id, task)
+    except TaskConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except TaskNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -505,7 +560,7 @@ async def update_task(task_id: str, task: TaskDefinition, request: Request) -> d
         schedule_preflight(updated.id)
 
     logger.info(f"[{updated.id}] Updated via API")
-    response = _serialize_task(updated, next_run_iso_for(updated.id))
+    response = _serialize_task(updated, next_run_iso_for(updated))
     if generated_webhook_secret is not None and isinstance(
         updated.trigger, WebhookTrigger
     ):
@@ -592,13 +647,13 @@ async def follow_up_task_run(
     response: Response,
     background_tasks: BackgroundTasks,
 ) -> dict:
-    """Continue one webhook run from the authenticated UI.
+    """Continue one autonomous run from the authenticated UI.
 
     The task timeline is only a display grouping. This endpoint binds the new
     message to the explicitly selected parent run, and ``execute_task`` reuses
-    that run's execution context while keeping unrelated webhook deliveries
-    isolated. Provider HMAC is intentionally not used here: the UI proxy has
-    already authenticated the caller and ownership is enforced below.
+    that run's execution context while keeping unrelated executions isolated.
+    Provider HMAC is intentionally not used here: the UI proxy has already
+    authenticated the caller and ownership is enforced below.
     """
     task = await get_task_store().get(task_id)
     if task is None:
@@ -606,22 +661,29 @@ async def follow_up_task_run(
 
     caller_email, is_admin, _ = _get_caller(request)
     _assert_task_access(task, caller_email, is_admin)
-    if not isinstance(task.trigger, WebhookTrigger):
-        raise HTTPException(
-            status_code=400,
-            detail="Only webhook task runs can be continued from this endpoint.",
-        )
     if not task.enabled:
         raise HTTPException(
             status_code=409,
-            detail="This webhook task is disabled. Enable it before continuing a run.",
+            detail="This autonomous task is disabled. Enable it before continuing a run.",
         )
 
     recent = await get_run_store().list_by_task(task_id, limit=_MAX_TASK_RUNS)
-    if not any(candidate.run_id == run_id for candidate in recent):
+    parent_run = next(
+        (candidate for candidate in recent if candidate.run_id == run_id),
+        None,
+    )
+    if parent_run is None:
         raise HTTPException(
             status_code=404,
             detail=f"Run '{run_id}' not found for task '{task_id}'",
+        )
+    if not parent_run.execution_context_id:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This run predates isolated execution contexts and cannot be "
+                "continued individually. Run the task again first."
+            ),
         )
 
     user_text = payload.user_text.strip()
@@ -634,35 +696,51 @@ async def follow_up_task_run(
         user_ref=caller_email,
         transport="webui",
     )
-    settings = get_settings()
-    outcome = await dispatch_webhook_run(
-        task=task,
-        dedup_key=DedupKey(key=None, strategy="none"),
-        body=follow_up.model_dump_json().encode("utf-8"),
-        context={},
-        follow_up=follow_up,
-        background_tasks=background_tasks,
-        max_pending_per_task=settings.webhook_max_pending_per_task,
-        max_pending_per_owner=settings.webhook_max_pending_per_owner,
-        max_pending_global=settings.webhook_max_pending_global,
-        max_pending_payload_bytes_global=(
-            settings.webhook_max_pending_payload_bytes_global
-        ),
-        max_concurrent_per_owner=settings.webhook_max_concurrent_per_owner,
-        max_concurrent_global=settings.webhook_max_concurrent_global,
-    )
-    response.status_code = outcome.status_code
+    if isinstance(task.trigger, WebhookTrigger):
+        settings = get_settings()
+        outcome = await dispatch_webhook_run(
+            task=task,
+            dedup_key=DedupKey(key=None, strategy="none"),
+            body=follow_up.model_dump_json().encode("utf-8"),
+            context={},
+            follow_up=follow_up,
+            background_tasks=background_tasks,
+            max_pending_per_task=settings.webhook_max_pending_per_task,
+            max_pending_per_owner=settings.webhook_max_pending_per_owner,
+            max_pending_global=settings.webhook_max_pending_global,
+            max_pending_payload_bytes_global=(
+                settings.webhook_max_pending_payload_bytes_global
+            ),
+            max_concurrent_per_owner=settings.webhook_max_concurrent_per_owner,
+            max_concurrent_global=settings.webhook_max_concurrent_global,
+        )
+        new_run_id = outcome.run_id
+        response.status_code = outcome.status_code
+    else:
+        new_run_id = str(uuid.uuid4())
+        background_tasks.add_task(
+            execute_task,
+            task,
+            follow_up=follow_up,
+            run_id=new_run_id,
+        )
+
     return {
         "status": "accepted",
         "task_id": task_id,
-        "run_id": outcome.run_id,
+        "run_id": new_run_id,
         "parent_run_id": run_id,
     }
 
 
 @router.post("/tasks/{task_id}/run", response_model=dict)
-async def trigger_task_manually(task_id: str, request: Request) -> dict:
-    """Manually trigger a task to run immediately (for testing)."""
+async def trigger_task_manually(
+    task_id: str,
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+) -> dict:
+    """Trigger the task, optionally queueing authenticated, idempotent context."""
     task = await get_task_store().get(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
@@ -673,6 +751,49 @@ async def trigger_task_manually(task_id: str, request: Request) -> dict:
             "Admin %s acted on task %s (%r) owned by %s (action=%s)",
             caller_email, task_id, task.name, task.owner_id, "trigger",
         )
+    raw = await read_limited_webhook_body(request, max_bytes=32768)
+    try:
+        data = json.loads(raw) if raw.strip() else None
+        # JSON clients historically sent {} or unrelated options to this
+        # endpoint. Only the new fields opt a caller into context validation.
+        if isinstance(data, dict) and not {"request_id", "context"}.intersection(data):
+            data = None
+        payload = ManualTaskRunCreate.model_validate(data) if data is not None else None
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=422, detail="Manual run body must be valid JSON") from exc
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors(include_context=False, include_input=False)) from exc
+
+    if payload is not None:
+        if not caller_email:
+            raise HTTPException(status_code=403, detail="Authenticated caller required for manual context")
+        if not task.enabled:
+            raise HTTPException(status_code=409, detail="Enable the task before submitting context")
+        context = {
+            **payload.context,
+            "_caipe_manual_request": {
+                "source": "authenticated_ui",
+                "request_id": str(payload.request_id),
+                "actor": caller_email,
+            },
+        }
+        settings = get_settings()
+        outcome = await dispatch_webhook_run(
+            task=task,
+            dedup_key=DedupKey(key=f"{task.id}:manual:{payload.request_id}", strategy="manual"),
+            body=json.dumps(context, allow_nan=False).encode("utf-8"),
+            context=context,
+            follow_up=None,
+            background_tasks=background_tasks,
+            max_pending_per_task=settings.webhook_max_pending_per_task,
+            max_pending_per_owner=settings.webhook_max_pending_per_owner,
+            max_pending_global=settings.webhook_max_pending_global,
+            max_pending_payload_bytes_global=settings.webhook_max_pending_payload_bytes_global,
+            max_concurrent_per_owner=settings.webhook_max_concurrent_per_owner,
+            max_concurrent_global=settings.webhook_max_concurrent_global,
+        )
+        response.status_code = outcome.status_code
+        return {"status": "accepted", "task_id": task_id, "run_id": outcome.run_id}
 
     # Fire-and-forget -- the run is recorded in the store as it
     # progresses so the UI can poll /tasks/{id}/runs to see the result.
@@ -693,3 +814,16 @@ async def list_all_runs(request: Request) -> list[TaskRun]:
     return _hide_unpublished_chat_links(
         _filter_runs_for_caller(runs, caller_email, is_admin)
     )
+
+
+@router.get("/runs/latest", response_model=list[TaskRunSummary])
+async def list_latest_runs(request: Request) -> list[TaskRunSummary]:
+    """Return lightweight latest-run state for tasks the caller may list."""
+    caller_email, is_admin, _ = _get_caller(request)
+    store = get_task_store()
+    tasks = (
+        await store.list_all()
+        if is_admin or caller_email is None
+        else await store.list_by_owner(caller_email)
+    )
+    return await get_run_store().latest_by_tasks([task.id for task in tasks])

@@ -2,6 +2,10 @@ import { ApiError } from "@/lib/api-error";
 import { authorize, authorizeMany, listAccessible, type Action, type Subject } from "@/lib/authz";
 import type { UniversalRebacResourceType } from "@/types/rbac-universal";
 
+import {
+  isUnsafeRbacBypassEnabled,
+  warnUnsafeRbacBypassEnabled,
+} from "./bypass";
 import { type OpenFgaCheckResult, type OpenFgaTupleKey } from "./openfga";
 import { openFgaResourceObject } from "./openfga-resource-ids";
 import { caipeOrgKey, organizationObjectId } from "./organization";
@@ -39,6 +43,8 @@ export interface ResourceAuthzSession {
    * matches the relationships those callers are granted in OpenFGA.
    */
   isServiceAccount?: boolean;
+  /** OAuth client identity supplied by the verified bearer-auth path. */
+  serviceAccountClientId?: string;
   principalType?: 'oidc_user' | 'service_account' | 'catalog_api_key' | 'skills_api_key';
 }
 
@@ -157,7 +163,7 @@ async function isOrgAdmin(
 }
 
 /**
- * Authorize an ownership transfer (spec 2026-06-03, US3 / contract R3). The
+ * Authorize an ownership transfer. The
  * caller may transfer a shareable resource only if they can manage it
  * (current owner-team admin — `<type>:<id>#can_manage`) OR they are an org
  * admin. Returns true/false rather than throwing so callers can shape their
@@ -316,6 +322,11 @@ export async function requireResourcePermission(
   target: ResourcePermissionTarget,
   options: ResourcePermissionOptions = {},
 ): Promise<void> {
+  if (isUnsafeRbacBypassEnabled()) {
+    warnUnsafeRbacBypassEnabled("resource-authz requireResourcePermission");
+    return;
+  }
+
   const subject = subjectFromSession(session);
   const casSubject = casSubjectFromSession(session);
   if (!subject || !casSubject) {
@@ -376,6 +387,11 @@ export async function filterResourcesByPermission<T>(
   },
   options: ResourcePermissionOptions = {},
 ): Promise<T[]> {
+  if (isUnsafeRbacBypassEnabled()) {
+    warnUnsafeRbacBypassEnabled("resource-authz filterResourcesByPermission");
+    return [...resources];
+  }
+
   const subject = subjectFromSession(session);
   const casSubject = casSubjectFromSession(session);
   if (!subject || !casSubject) return [];

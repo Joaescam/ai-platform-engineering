@@ -21,6 +21,19 @@ or collecting an approval before a change is made.
 
 ## Create and run a workflow
 
+### Enable workflows
+
+If Workflows is unavailable, ask the deployment administrator to set
+`WORKFLOWS_ENABLED=true` and `WORKFLOW_RUNNER_ENABLED=true` in the CAIPE UI
+environment and restart or redeploy the UI. With Helm, set these under
+`caipe-ui.config` in the umbrella chart values. The agent runtime must also be
+deployed and reachable. See the [CAIPE UI chart](../installation/helm-charts/ai-platform-engineering/caipe-ui-chart)
+for deployment configuration.
+
+After the deployment is updated, refresh the UI and enable **Workflows** in the
+setup wizard's optional capabilities. That checkbox controls navigation visibility;
+it does not deploy services or grant access to workflow resources.
+
 1. Open **Workflows** and choose **Create Workflow**.
 2. Add the agents in the order they should run and give each step a focused
    prompt.
@@ -96,21 +109,27 @@ Workflow definitions are stored in MongoDB and can also be bootstrapped through 
 
 ## Passing context between steps
 
-Step prompts use Jinja-compatible templates. The available context includes:
+Step prompts can insert context with `{{ variable }}` references.
 
 | Variable | Purpose |
 |----------|---------|
 | `previous_output` | Output from the most recently completed step |
-| `steps` | Named results and metadata from completed steps |
+| `steps[0].output` | Output from the first step. Use a zero-based index to refer to another step |
 | `user_context` | Context supplied when the workflow run starts |
 
 For example:
 
-```jinja2
+```text
 Review the release evidence below and identify blocking risks:
 
 {{ previous_output }}
 ```
+
+Indexed step references also support `display_text`, `agent_id`, `status`,
+`index`, `error`, and `filesWritten`. A reference to a missing value inserts
+empty text. Convert saved prompts that use filters, function calls, control
+blocks, or whitespace control such as `{{- … -}}` to context references.
+Unsupported syntax fails when the workflow step runs.
 
 ## Run history and timelines
 
@@ -136,6 +155,18 @@ to use a protected tool.
 5. Execution resumes from that step and preserves the existing run history.
 
 Interrupts raised by a subagent are propagated to the parent workflow run.
+
+## Investigating incomplete steps
+
+- A stream that ends without an explicit completion event fails the current
+  step and follows its configured failure policy.
+- Agents can inspect `/workflow-state/step-{N}--{agent-id}/` for the step prompt,
+  tool-call log, and agent output. Treat these diagnostic files as read-only.
+- Write files passed to later steps at absolute paths outside `/workflow-state/`.
+  Each step should read back and validate its required outputs before reporting
+  completion.
+- Before retrying a failed step, inspect saved files and completed external
+  actions to avoid creating duplicate resources or pull requests.
 
 ## Starting a workflow
 

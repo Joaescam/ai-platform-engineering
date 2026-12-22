@@ -138,7 +138,6 @@ async function mcpJsonRpc(
 }
 
 async function listToolsDirect(server: MCPServerConfig & { endpoint: string }): Promise<DirectToolsResult | null> {
-  // assisted-by Codex Codex-sonnet-4-6
   // Direct HTTP MCP tool discovery avoids a runtime round trip when the
   // server exposes the standard tools/list method. Streamable HTTP servers
   // commonly require initialize first, so support both stateless and
@@ -254,6 +253,8 @@ async function smokeTestNoArgumentTool(
 export const POST = withErrorHandler(async (request: NextRequest) => {
   const { searchParams } = new URL(request.url);
   const id = searchParams.get("id");
+  // Builder selection discovers metadata without invoking a smoke-test tool.
+  const listOnly = searchParams.get("list_only") === "true";
 
   if (!id) {
     throw new ApiError("Server ID is required", 400);
@@ -283,7 +284,7 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
             server,
             serverId: id,
           });
-          const toolTest = await smokeTestNoArgumentTool(server, listed.tools, listed.sessionId);
+          const toolTest = listOnly ? undefined : await smokeTestNoArgumentTool(server, listed.tools, listed.sessionId);
           try {
             await cacheMcpToolCatalog({
               serverId: id,
@@ -304,7 +305,7 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
 
         const directResult = await listToolsDirect(server);
         if (directResult) {
-          const toolTest = await smokeTestNoArgumentTool(server, directResult.tools, directResult.sessionId);
+          const toolTest = listOnly ? undefined : await smokeTestNoArgumentTool(server, directResult.tools, directResult.sessionId);
           try {
             await cacheMcpToolCatalog({
               serverId: id,
@@ -327,9 +328,7 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
         }
       }
 
-      // Build headers with X-User-Context AND Authorization: Bearer
-      // (Spec 102 Phase 11.4 — DA now requires Bearer; X-User-Context kept
-      // for legacy claim hints but is no longer authoritative).
+      // Forward the bearer token so Dynamic Agents can verify the caller.
       const auth = await authenticateRequest(request);
       if (auth instanceof NextResponse) return auth;
       const headers = buildBackendHeaders("application/json", auth);

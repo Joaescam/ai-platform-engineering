@@ -33,9 +33,9 @@ from autonomous_agents.services.dynamic_agents_client import (
 def _reset_settings_cache():
     """Clear ``get_settings`` lru_cache so per-test env changes win."""
     get_settings.cache_clear()
-    da_client._service_token_cache = None
+    da_client._owner_token_cache.clear()
     yield
-    da_client._service_token_cache = None
+    da_client._owner_token_cache.clear()
     get_settings.cache_clear()
 
 
@@ -46,6 +46,7 @@ def configured(monkeypatch):
     monkeypatch.delenv("DYNAMIC_AGENTS_OAUTH2_TOKEN_URL", raising=False)
     monkeypatch.delenv("DYNAMIC_AGENTS_OAUTH2_CLIENT_ID", raising=False)
     monkeypatch.delenv("DYNAMIC_AGENTS_OAUTH2_CLIENT_SECRET", raising=False)
+    monkeypatch.delenv("DYNAMIC_AGENTS_OAUTH2_AUDIENCE", raising=False)
     monkeypatch.delenv("DYNAMIC_AGENTS_OAUTH2_SCOPE", raising=False)
     get_settings.cache_clear()
     yield
@@ -125,24 +126,26 @@ class TestInvokeDynamicAgent:
         call_url = client.post.await_args.args[0]
         assert call_url.endswith("/api/v1/chat/invoke")
         body = client.post.await_args.kwargs["json"]
-        assert body["message"] == "hi"
+        assert "executing an existing autonomous task" in body["message"]
+        assert "Do not treat it as a new scheduling request" in body["message"]
+        assert body["message"].endswith("Task:\nhi")
 
     @pytest.mark.asyncio
-    async def test_configured_service_token_is_sent_as_bearer(self, configured, monkeypatch):
-        """When OAuth2 service credentials are configured, the DA request carries Authorization."""
+    async def test_configured_owner_token_is_sent_as_bearer(self, configured, monkeypatch):
+        """When owner token exchange is configured, the DA request carries its result."""
         monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_TOKEN_URL", "http://keycloak/token")
-        monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_CLIENT_ID", "caipe-platform")
+        monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_CLIENT_ID", "caipe-scheduler-runner")
         monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_CLIENT_SECRET", "secret")
         get_settings.cache_clear()
 
-        token_mint = AsyncMock(return_value="svc-token")
+        token_mint = AsyncMock(return_value="owner-token")
         factory, client = _mock_async_client(
             _resp(200, {"success": True, "content": "ok"})
         )
 
         with (
             patch(
-                "autonomous_agents.services.dynamic_agents_client._mint_service_bearer_token",
+                "autonomous_agents.services.dynamic_agents_client._mint_owner_bearer_token",
                 token_mint,
             ),
             patch("autonomous_agents.services.dynamic_agents_client.httpx.AsyncClient", factory),
@@ -152,12 +155,91 @@ class TestInvokeDynamicAgent:
                 task_id="t1",
                 agent_id="agent-x",
                 owner_email="alice@example.com",
+                owner_sub="alice-uuid",
             )
 
         assert content == "ok"
-        token_mint.assert_awaited_once()
+        token_mint.assert_awaited_once_with("alice-uuid", 300.0)
         headers = client.post.await_args.kwargs["headers"]
-        assert headers["Authorization"] == "Bearer svc-token"
+        assert headers["Authorization"] == "Bearer owner-token"
+
+    @pytest.mark.asyncio
+    async def test_owner_bearer_uses_requested_subject_token_exchange(
+        self, configured, monkeypatch
+    ):
+        """The scheduler mints a user JWT, not a service-account JWT."""
+        monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_TOKEN_URL", "http://keycloak/token")
+        monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_CLIENT_ID", "caipe-scheduler-runner")
+        monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_CLIENT_SECRET", "secret")
+        monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_AUDIENCE", "caipe-platform")
+        get_settings.cache_clear()
+        factory, client = _mock_async_client(
+            _resp(200, {"access_token": "owner-token", "expires_in": 300})
+        )
+
+        with patch(
+            "autonomous_agents.services.dynamic_agents_client.httpx.AsyncClient",
+            factory,
+        ):
+            token = await da_client._mint_owner_bearer_token("alice-uuid", 300.0)
+
+        assert token == "owner-token"
+        form = client.post.await_args.kwargs["data"]
+        assert form == {
+            "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+            "client_id": "caipe-scheduler-runner",
+            "client_secret": "secret",
+            "requested_subject": "alice-uuid",
+            "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            "audience": "caipe-platform",
+        }
+
+    @pytest.mark.asyncio
+    async def test_configured_owner_exchange_rejects_legacy_task_without_sub(
+        self, configured, monkeypatch
+    ):
+        """Never fall back to service-account MCP credentials for an owned task."""
+        monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_TOKEN_URL", "http://keycloak/token")
+        monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_CLIENT_ID", "caipe-scheduler-runner")
+        monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_CLIENT_SECRET", "secret")
+        get_settings.cache_clear()
+
+        with pytest.raises(DynamicAgentsClientError, match="no owner subject"):
+            await da_client._mint_owner_bearer_token(None, 300.0)
+
+    @pytest.mark.asyncio
+    async def test_owner_bearer_cache_is_isolated_by_subject(
+        self, configured, monkeypatch
+    ):
+        """A cached bearer is never reused for a different task owner."""
+        monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_TOKEN_URL", "http://keycloak/token")
+        monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_CLIENT_ID", "caipe-scheduler-runner")
+        monkeypatch.setenv("DYNAMIC_AGENTS_OAUTH2_CLIENT_SECRET", "secret")
+        get_settings.cache_clear()
+        factory, client = _mock_async_client(
+            _resp(200, {"access_token": "user-one-token", "expires_in": 300})
+        )
+        client.post.side_effect = [
+            _resp(200, {"access_token": "user-one-token", "expires_in": 300}),
+            _resp(200, {"access_token": "user-two-token", "expires_in": 300}),
+        ]
+
+        with patch(
+            "autonomous_agents.services.dynamic_agents_client.httpx.AsyncClient",
+            factory,
+        ):
+            first = await da_client._mint_owner_bearer_token("user-one-sub", 300.0)
+            again = await da_client._mint_owner_bearer_token("user-one-sub", 300.0)
+            second = await da_client._mint_owner_bearer_token("user-two-sub", 300.0)
+
+        assert (first, again, second) == (
+            "user-one-token",
+            "user-one-token",
+            "user-two-token",
+        )
+        assert client.post.await_count == 2
+        subjects = [call.kwargs["data"]["requested_subject"] for call in client.post.await_args_list]
+        assert subjects == ["user-one-sub", "user-two-sub"]
 
     @pytest.mark.asyncio
     async def test_appends_context_to_message(self, configured):
@@ -174,7 +256,8 @@ class TestInvokeDynamicAgent:
             )
 
         body = client.post.await_args.kwargs["json"]
-        assert body["message"].startswith("inspect event\n\nContext:\n")
+        assert "executing an existing autonomous task" in body["message"]
+        assert "Task:\ninspect event\n\nContext:\n" in body["message"]
         assert '"event": "message.created"' in body["message"]
         assert '"roomId": "room-123"' in body["message"]
         assert "Routing directive" not in body["message"]
@@ -405,6 +488,16 @@ class TestInvokeDynamicAgentStreaming:
                 )
 
     @pytest.mark.asyncio
+    async def test_incompatible_target_has_safe_actionable_error(self, configured) -> None:
+        response = _stream_response(422, [])
+        response.json.return_value = {"detail": {"code": "autonomous_target_incompatible"}, "private": "redacted"}
+        factory, _ = _mock_streaming_client(response)
+        with patch("autonomous_agents.services.dynamic_agents_client.httpx.AsyncClient", factory):
+            with pytest.raises(DynamicAgentsClientError, match="Choose an enabled agent") as exc:
+                await invoke_dynamic_agent_streaming(prompt="hi", task_id="t1", agent_id="agent-x")
+        assert "redacted" not in str(exc.value)
+
+    @pytest.mark.asyncio
     async def test_404_raises_typed_error(self, configured):
         """404 raises ``DynamicAgentsClientError`` with ``no agent with id ...``."""
         response = _stream_response(404, [])
@@ -471,7 +564,8 @@ class TestInvokeDynamicAgentStreaming:
                 context={"event": "message.created", "roomId": "room-123"},
             )
         body = client.stream.call_args.kwargs["json"]
-        assert body["message"].startswith("inspect event\n\nContext:\n")
+        assert "executing an existing autonomous task" in body["message"]
+        assert "Task:\ninspect event\n\nContext:\n" in body["message"]
         assert '"event": "message.created"' in body["message"]
         assert "Routing directive" not in body["message"]
 
@@ -620,3 +714,43 @@ class TestAutonomousFlag:
             await invoke_dynamic_agent_streaming(prompt="hi", task_id="t1", agent_id="agent-x")
         body = client.stream.call_args.kwargs["json"]
         assert body["autonomous"] is True
+
+
+@pytest.mark.parametrize("failure,expected", [(httpx.ConnectError("refused"), True), (httpx.ConnectTimeout("timeout"), True), (httpx.ReadTimeout("uncertain acceptance"), False), (httpx.WriteError("partial request"), False)])
+async def test_only_pre_execution_connection_failures_are_retryable(configured, failure, expected):
+    factory, client = _mock_streaming_client(None)
+    client.stream.side_effect = failure
+    with patch("autonomous_agents.services.dynamic_agents_client.httpx.AsyncClient", factory):
+        with pytest.raises(DynamicAgentsClientError) as raised:
+            await invoke_dynamic_agent_streaming(prompt="Read status", task_id="example", agent_id="agent-example")
+    assert raised.value.retryable is expected
+
+
+@pytest.mark.parametrize("failure", ["sse", "transport", "http"])
+async def test_started_or_permanent_failures_are_not_retryable(configured, failure):
+    response = _stream_response(404 if failure == "http" else 200, _sse("tool_end", {"tool_call_id": "completed", "result": "done"}) + _sse("error", {"error": "runtime stopped"}))
+    if failure == "transport":
+        async def interrupted():
+            for line in _sse("tool_end", {"tool_call_id": "completed", "result": "done"}):
+                yield line
+            raise httpx.ReadTimeout("stream interrupted")
+        response.aiter_lines.return_value = interrupted()
+    factory, _ = _mock_streaming_client(response)
+    with patch("autonomous_agents.services.dynamic_agents_client.httpx.AsyncClient", factory):
+        with pytest.raises(DynamicAgentsClientError) as raised:
+            await invoke_dynamic_agent_streaming(prompt="Read status", task_id="example", agent_id="agent-example")
+    assert raised.value.retryable is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [204, 403, 422, 404, 500])
+async def test_restore_target_requires_explicit_success_and_sends_only_agent_id(configured, status):
+    factory, client = _mock_async_client(_resp(status, {}))
+    with patch.object(da_client.httpx, "AsyncClient", factory):
+        if status in (404, 500):
+            with pytest.raises(DynamicAgentsClientError):
+                await da_client.validate_restore_target("saved", "owner@example.com", "owner-sub")
+        else:
+            assert await da_client.validate_restore_target("saved", "owner@example.com", "owner-sub") is (status == 204)
+    assert client.post.call_args.args[0].endswith("/api/v1/chat/autonomous-target")
+    assert client.post.call_args.kwargs["json"] == {"agent_id": "saved"}

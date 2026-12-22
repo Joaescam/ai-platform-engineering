@@ -1,5 +1,5 @@
 /**
- * POST /api/v1/chat/invoke — proxy to Dynamic Agents and persist API turns.
+ * POST /api/v1/chat/invoke — Harness Gateway entry point with persisted API turns.
  *
  * Body: { message, conversation_id, agent_id, trace_id?, client_context? }
  * Response: JSON { success, content, agent_id, conversation_id, trace_id }
@@ -7,6 +7,11 @@
 
 import { getCollection, isMongoDBConfigured } from "@/lib/mongodb";
 import { reconcileConversationOwnerIdentity } from "@/lib/conversation-owner-identity";
+import {
+  invokeHarnessGatewayRun,
+  getHarnessGatewayNativeThread,
+  resolveHarnessGatewayTarget,
+} from "@/lib/harness-gateway";
 import { createAuthzTraceContext, type AuthzTraceContext } from "@/lib/rbac/authz-tracing";
 import { requireAgentUsePermission } from "@/lib/rbac/openfga-agent-authz";
 import {
@@ -20,13 +25,15 @@ import type { Conversation } from "@/types/mongodb";
 import type { Document, UpdateFilter } from "mongodb";
 import { NextRequest, NextResponse } from "next/server";
 import { v4 as uuidv4 } from "uuid";
-import { requireConversationWriteAccess } from "../_conversation-authz";
+import {
+authorizeConversationWriteAccess,
+resolveConversationRuntimeId,
+} from "../_conversation-authz";
 import {
   authenticateRequest,
   getDynamicAgentsConfig,
   proxyJSONRequest,
   type AuthResult,
-  type DynamicAgentsConfig,
 } from "../_helpers";
 
 export const runtime = "nodejs";
@@ -339,7 +346,6 @@ function ownerUserContextHeader(email: string): string {
 async function handleScheduledInvoke(
   request: NextRequest,
   body: Record<string, unknown>,
-  daConfig: DynamicAgentsConfig,
   traceContext: AuthzTraceContext,
 ): Promise<Response> {
   if (!isSchedulerTokenConfigured()) {
@@ -421,6 +427,21 @@ async function handleScheduledInvoke(
     isServiceAccount: false,
     traceparent: traceContext.traceparent,
     userContextHeader: ownerUserContextHeader(scheduledRun.email),
+    // The scheduler secret authenticates only the trigger. Downstream MCP checks
+    // use the DB-resolved owner and its freshly exchanged token, never the caller.
+    authenticatedUser: {
+      user: { email: scheduledRun.email, name: scheduledRun.email, role: "user" },
+      session: {
+        sub: scheduledRun.sub,
+        user: { email: scheduledRun.email, name: scheduledRun.email },
+        accessToken: ownerToken,
+        role: "user",
+        org: "default",
+        principalType: "oidc_user",
+        authMethod: "bearer",
+        isServiceAccount: false,
+      },
+    },
   };
 
   // Enforce agent#use as the owner — the same gate as an interactive run, so a
@@ -453,13 +474,24 @@ async function handleScheduledInvoke(
   }
   body = { ...body, conversation_id: conversationId };
 
-  const backendUrl = `${daConfig.dynamicAgentsUrl}/api/v1/chat/invoke`;
-  const response = await proxyJSONRequest(
-    backendUrl,
-    JSON.stringify(body),
-    authResult,
-    "[invoke]",
-  );
+  const target = await resolveHarnessGatewayTarget(String(body.agent_id), {
+    subject: authResult.subject, conversationId: String(body.conversation_id),
+  });
+  if (target instanceof NextResponse) return target;
+  let response: Response;
+  if (target.kind === "harness_engine") {
+    response = await invokeHarnessGatewayRun(body, authResult, request.signal, target.harnessId);
+  } else {
+    const daConfig = getDynamicAgentsConfig();
+    if (daConfig instanceof NextResponse) return daConfig;
+    const nativeId = await getHarnessGatewayNativeThread(String(body.agent_id), authResult.subject, String(body.conversation_id));
+    response = await proxyJSONRequest(
+        `${daConfig.dynamicAgentsUrl}/api/v1/chat/invoke`,
+        JSON.stringify({ ...body, conversation_id: nativeId }),
+        authResult,
+        "[invoke]",
+      );
+  }
 
   try {
     await persistInvokeMessages(
@@ -476,10 +508,6 @@ async function handleScheduledInvoke(
 }
 
 export async function POST(request: NextRequest): Promise<Response> {
-  // Check dynamic agents config
-  const daConfig = getDynamicAgentsConfig();
-  if (daConfig instanceof NextResponse) return daConfig;
-
   const traceContext = createAuthzTraceContext(request.headers.get("traceparent"));
 
   // Parse body
@@ -504,7 +532,7 @@ export async function POST(request: NextRequest): Promise<Response> {
   // user session. They take a dedicated path that mints a real owner bearer
   // and runs the owner gates (see handleScheduledInvoke).
   if (request.headers.get("X-Scheduler-Token")) {
-    return handleScheduledInvoke(request, body, daConfig, traceContext);
+    return handleScheduledInvoke(request, body, traceContext);
   }
 
   // Interactive caller (session cookie or Bearer token).
@@ -522,20 +550,38 @@ export async function POST(request: NextRequest): Promise<Response> {
   });
   if (authzResponse) return authzResponse;
 
-  const conversationAuthzResponse = await requireConversationWriteAccess(
+  const conversationAuthz = await authorizeConversationWriteAccess(
     authResult,
     String(body.conversation_id),
+    body.agent_id,
   );
-  if (conversationAuthzResponse) return conversationAuthzResponse;
+  if (conversationAuthz.denial) return conversationAuthz.denial;
 
-  // Forward body as-is to DA backend (same path, same body format).
-  const backendUrl = `${daConfig.dynamicAgentsUrl}/api/v1/chat/invoke`;
-  const response = await proxyJSONRequest(
-    backendUrl,
-    JSON.stringify(body),
-    authResult,
-    "[invoke]",
-  );
+  body = {
+    ...body,
+    conversation_id: await resolveConversationRuntimeId(
+      conversationAuthz.conversation,
+    ),
+  };
+
+  const target = await resolveHarnessGatewayTarget(String(body.agent_id), {
+    subject: authResult.subject, conversationId: String(body.conversation_id),
+  });
+  if (target instanceof NextResponse) return target;
+  let response: Response;
+  if (target.kind === "harness_engine") {
+    response = await invokeHarnessGatewayRun(body, authResult, request.signal, target.harnessId);
+  } else {
+    const daConfig = getDynamicAgentsConfig();
+    if (daConfig instanceof NextResponse) return daConfig;
+    const nativeId = await getHarnessGatewayNativeThread(String(body.agent_id), authResult.subject, String(body.conversation_id));
+    response = await proxyJSONRequest(
+      `${daConfig.dynamicAgentsUrl}/api/v1/chat/invoke`,
+      JSON.stringify({ ...body, conversation_id: nativeId }),
+      authResult,
+      "[invoke]",
+    );
+  }
 
   // The non-streaming API has no browser store to persist its transcript.
   // Keep the BFF message collection aligned so API conversations are readable

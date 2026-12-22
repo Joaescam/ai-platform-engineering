@@ -105,6 +105,20 @@ import { createStreamAdapter } from "@/lib/streaming";
 // Tests
 // ============================================================================
 
+describe("createTicketViaAgent service desk", () => {
+  const originalFetch = global.fetch;
+  afterEach(() => { global.fetch = originalFetch; });
+  it("posts a service-desk request to the report route without starting a chat", async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ data: { id: "#7", provider: "github", url: "https://example.test/issues/7" } }) });
+    const request = { description: "Need access", userEmail: "u@example.test", contextUrl: "https://host.example.test/", requestType: "service-desk" as const,
+      serviceDesk: { areas: ["Vault"], severity: "High", type: "Ticket" } };
+    const result = await createTicketViaAgent({ request });
+    expect(global.fetch).toHaveBeenCalledWith("/api/tickets/report", expect.objectContaining({ method: "POST", body: JSON.stringify(request) }));
+    expect(result).toMatchObject({ id: "#7", provider: "github" });
+    expect(mockCreateConversation).not.toHaveBeenCalled();
+  });
+});
+
 describe("createTicketViaAgent", () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -150,11 +164,11 @@ describe("createTicketViaAgent", () => {
     ).rejects.toThrow("Ticket provider is not configured");
   });
 
-  it("creates stream adapter with correct protocol and accessToken", async () => {
+  it("creates a same-origin browser stream adapter with the correct protocol", async () => {
     await createTicketViaAgent({
       request: {
         description: "something broke",
-        userEmail: "user@test.com",
+        userEmail: "user@example.com",
         contextUrl: "http://localhost/chat/abc",
       },
       accessToken: "tok-123",
@@ -163,7 +177,6 @@ describe("createTicketViaAgent", () => {
     expect(createStreamAdapter).toHaveBeenCalledWith(
       expect.objectContaining({
         protocol: "custom",
-        accessToken: "tok-123",
       })
     );
   });
@@ -172,7 +185,7 @@ describe("createTicketViaAgent", () => {
     await createTicketViaAgent({
       request: {
         description: "something broke",
-        userEmail: "user@test.com",
+        userEmail: "user@example.com",
         contextUrl: "http://localhost/chat/abc",
       },
       accessToken: "tok-123",
@@ -190,9 +203,32 @@ describe("createTicketViaAgent", () => {
         message: expect.stringContaining("something broke"),
         conversationId: "conv-1",
         agentId: "agent-1",
-        source: "web",
+        clientContext: expect.objectContaining({ source: "webui" }),
       }),
       expect.any(Object),
+    );
+  });
+
+  // Regression test for #2230: the custom stream consumer serializes only
+  // `client_context` into the POST body (params.source is dropped), and the
+  // backend ClientContext model requires `source` — so it MUST be inside
+  // clientContext or the request fails with 422 Unprocessable Content.
+  it("sends source inside clientContext so the backend does not 422", async () => {
+    await createTicketViaAgent({
+      request: {
+        description: "something broke",
+        userEmail: "user@example.com",
+        contextUrl: "http://localhost/chat/abc",
+      },
+    });
+
+    const callArg = mockStreamMessage.mock.calls[0][0];
+    expect(callArg.clientContext).toEqual(
+      expect.objectContaining({
+        source: "webui",
+        userEmail: "user@example.com",
+        ticketProvider: "jira",
+      })
     );
   });
 

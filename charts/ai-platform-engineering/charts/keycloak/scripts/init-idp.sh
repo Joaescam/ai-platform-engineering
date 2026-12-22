@@ -26,7 +26,6 @@ set -eu
 # Disable brace expansion — bash 3.2 (macOS /bin/sh) mis-expands `{a,b}`
 # inside `$(cat <<EOF)` even when the whole expression is quoted, which
 # splits our JSON payloads across args. No-op under dash/ash/POSIX sh.
-# assisted-by claude code claude-opus-4-7
 #
 # NB: busybox `sh` (alpine/curl) treats `set +B` as a parse-time error
 # and aborts with exit 2 *before* the `2>/dev/null || true` guard runs.
@@ -38,7 +37,7 @@ KC_URL="${KC_URL:-http://localhost:7080}"
 BOT_OBO_AUDIENCE_CLIENT_ID="${CAIPE_PLATFORM_AUDIENCE:-caipe-platform}"
 
 # -------------------------------------------------------------------
-# Persona seeding (spec 102 T019).
+# Persona seeding.
 #
 # Demo persona seeding has been removed from this script — pre-seeding
 # identity rows with hardcoded passwords is not appropriate for a script
@@ -148,7 +147,6 @@ seed_personas_main() {
   # pre-seeding identity rows in Keycloak: the upstream IdP (or JIT user
   # creation) is the source of truth, and tests/CI provision their own
   # ephemeral users via the Admin API.
-  # assisted-by Claude:claude-opus-4-7
   echo "[init-idp] [spec-102]   no demo personas seeded by this script (identity is upstream-IdP / JIT)."
 
   echo "[init-idp] [spec-102] persona seeding done. Verify with:"
@@ -162,7 +160,7 @@ else
 fi
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Spec 104: Team-scoped ReBAC seed
+# Team-scoped ReBAC seed
 #
 # Keycloak is identity-only for CAIPE authorization. Bootstrap admins are
 # handled by BOOTSTRAP_ADMIN_EMAILS in the application until durable
@@ -174,7 +172,7 @@ seed_spec104_main() {
 
 seed_spec104_main || echo "[init-idp] [spec-104] seed had errors (see above)"
 
-# Spec 103 + RBAC migration: realm-management role pinning for
+# Realm-management role pinning for
 # service-account-caipe-platform is a hard requirement for the slack-bot JIT
 # user path and for the BFF's Keycloak RBAC reconciliation migration. Run it
 # BEFORE the early-exit below so dev/CI stacks that don't wire IDP_ISSUER still
@@ -182,7 +180,7 @@ seed_spec104_main || echo "[init-idp] [spec-104] seed had errors (see above)"
 _ensure_caipe_platform_user_roles() {
   local desired_roles="view-realm manage-realm view-users query-users manage-users query-clients view-clients manage-clients view-authorization manage-authorization impersonation"
   echo "[init-idp] Ensuring caipe-platform service account has realm-management roles: ${desired_roles} ..."
-  # Spec 103: AUTH may not be set yet when this helper runs from the
+  # AUTH may not be set yet when this helper runs from the
   # pre-IdP path (we run it right after persona seeding so dev stacks without
   # IDP_ISSUER still get role-pinned). Acquire a master-realm admin token
   # locally if AUTH is empty. This mirrors the token-acquisition pattern used
@@ -198,9 +196,16 @@ _ensure_caipe_platform_user_roles() {
     fi
     AUTH="Authorization: Bearer ${_tok}"
   fi
-  CP_SA_ID=$(curl -sf -H "${AUTH}" \
-    "${KC_URL}/admin/realms/${REALM}/users?username=service-account-caipe-platform&exact=true" 2>/dev/null \
+  local CP_CLIENT_ID
+  CP_CLIENT_ID=$(curl -sf -H "${AUTH}" \
+    "${KC_URL}/admin/realms/${REALM}/clients?clientId=caipe-platform" 2>/dev/null \
     | grep -o '"id" *: *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"/\1/')
+  CP_SA_ID=""
+  if [ -n "$CP_CLIENT_ID" ]; then
+    CP_SA_ID=$(curl -sf -H "${AUTH}" \
+      "${KC_URL}/admin/realms/${REALM}/clients/$CP_CLIENT_ID/service-account-user" 2>/dev/null \
+      | grep -o '"id" *: *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"/\1/')
+  fi
   RM_CLIENT_ID=$(curl -sf -H "${AUTH}" \
     "${KC_URL}/admin/realms/${REALM}/clients?clientId=realm-management" 2>/dev/null \
     | grep -o '"id" *: *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"/\1/')
@@ -388,7 +393,6 @@ _reconcile_caipe_ui_client_secret
 # When KEYCLOAK_PLATFORM_CLIENT_SECRET is empty we leave the
 # Keycloak-managed value alone (default for dev installs).
 #
-# assisted-by Claude:claude-opus-4-7
 # -------------------------------------------------------------------
 _reconcile_caipe_platform_client_secret() {
   local PLATFORM_CLIENT_SECRET="${KEYCLOAK_PLATFORM_CLIENT_SECRET:-}"
@@ -483,7 +487,6 @@ _reconcile_caipe_platform_client_secret
 # (e.g. forge-cli) and tune callbacks/session length. Defaults mirror
 # the caipe-cli definition in realm-config.json.
 #
-# assisted-by Claude:claude-opus-4-8
 # -------------------------------------------------------------------
 _reconcile_cli_client() {
   local CLI_CLIENT_ID="${KEYCLOAK_CLI_CLIENT_ID:-caipe-cli}"
@@ -608,6 +611,89 @@ print(json.dumps(existing))
 
 _reconcile_cli_client
 
+# Reconcile anonymous MCP registration only when the operator enables it.
+# The CLI client is created first so its first token retains platform access
+# after the realm-wide profile audience mapper is moved.
+if [ "${MCP_DCR_ENABLED:-false}" = "true" ]; then
+  MCP_DCR_HELPER="${MCP_DCR_HELPER_PATH:-/scripts/mcp-dcr.sh}"
+  if [ -r "${MCP_DCR_HELPER}" ]; then
+    # shellcheck source=./mcp-dcr.sh
+    . "${MCP_DCR_HELPER}"
+    if ! _reconcile_mcp_dynamic_client_registration; then
+      echo "${TAG:-[init-idp]} ERROR: MCP DCR reconcile failed." >&2
+      exit 1
+    fi
+  else
+    echo "${TAG:-[init-idp]} ERROR: ${MCP_DCR_HELPER} is missing." >&2
+    exit 1
+  fi
+fi
+
+# -------------------------------------------------------------------
+# Ensure offline_access is in the realm default-role composite.
+#
+# Keycloak realm import does not reliably set composite memberships on
+# default-roles-<realm> (see realm-config.json's defaultRole.composites),
+# so patch it at runtime to guarantee all users — including plain local-
+# Keycloak logins with no upstream IdP broker configured — receive
+# offline_access automatically. Needed for MCP OAuth/PKCE clients (e.g.
+# Claude Code) that request offline_access; without it, first login fails
+# with "Offline tokens not allowed for the user or client". Must run
+# before the no-upstream-IdP early exit below, since local-Keycloak-only
+# installs never reach the upstream-IdP-broker code path.
+# -------------------------------------------------------------------
+_ensure_default_role_offline_access() {
+  local DEFAULT_REALM_ROLE="default-roles-${REALM}"
+  echo "[init-idp] Ensuring offline_access is in ${DEFAULT_REALM_ROLE} ..."
+  if [ -z "${AUTH:-}" ]; then
+    local _tok
+    _tok=$(curl -sf -X POST "${KC_URL}/realms/master/protocol/openid-connect/token" \
+      -d "grant_type=password&client_id=admin-cli&username=${KEYCLOAK_ADMIN:-admin}&password=${KEYCLOAK_ADMIN_PASSWORD:-admin}" 2>/dev/null \
+      | grep -o '"access_token" *: *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+    if [ -z "${_tok}" ]; then
+      echo "[init-idp]   WARNING: could not acquire admin token — skipping offline_access default-role check."
+      return 0
+    fi
+    AUTH="Authorization: Bearer ${_tok}"
+  fi
+
+  local DEFAULT_ROLE_ID
+  DEFAULT_ROLE_ID=$(curl -sf -H "${AUTH}" \
+    "${KC_URL}/admin/realms/${REALM}/roles" 2>/dev/null \
+    | json_id_by_field "name" "${DEFAULT_REALM_ROLE}")
+  if [ -z "${DEFAULT_ROLE_ID}" ]; then
+    echo "[init-idp]   WARNING: ${DEFAULT_REALM_ROLE} role not found."
+    return 0
+  fi
+
+  local COMPOSITES
+  COMPOSITES=$(curl -sf -H "${AUTH}" \
+    "${KC_URL}/admin/realms/${REALM}/roles-by-id/${DEFAULT_ROLE_ID}/composites" 2>/dev/null || echo "[]")
+  if echo "${COMPOSITES}" | grep -q '"offline_access"'; then
+    echo "[init-idp]   offline_access already in ${DEFAULT_REALM_ROLE}."
+    return 0
+  fi
+
+  local OFFLINE_ROLE_ID
+  OFFLINE_ROLE_ID=$(curl -sf -H "${AUTH}" \
+    "${KC_URL}/admin/realms/${REALM}/roles" 2>/dev/null \
+    | json_id_by_field "name" "offline_access")
+  if [ -z "${OFFLINE_ROLE_ID}" ]; then
+    echo "[init-idp]   WARNING: offline_access role not found in realm."
+    return 0
+  fi
+
+  curl -sf -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+    "${KC_URL}/admin/realms/${REALM}/roles-by-id/${DEFAULT_ROLE_ID}/composites" \
+    -d "[{\"id\":\"${OFFLINE_ROLE_ID}\",\"name\":\"offline_access\"}]" && \
+    echo "[init-idp]   Added offline_access to ${DEFAULT_REALM_ROLE}." || \
+    echo "[init-idp]   WARNING: failed to add offline_access to ${DEFAULT_REALM_ROLE}."
+}
+
+if [ "${MCP_DCR_ENABLED:-false}" = "true" ]; then
+  _ensure_default_role_offline_access
+fi
+
 # -------------------------------------------------------------------
 # Strict client-secret mode guard (init-idp scope: caipe-ui + caipe-platform).
 #
@@ -632,7 +718,6 @@ _reconcile_cli_client
 #   - the network is unreachable (curl error)
 # Only an HTTP 200 with a real access_token is treated as a failure.
 #
-# assisted-by Claude:claude-opus-4-7
 # -------------------------------------------------------------------
 _assert_dev_placeholders_rejected() {
   if [ "${KEYCLOAK_STRICT_CLIENT_SECRETS:-false}" != "true" ]; then
@@ -686,98 +771,9 @@ if ! _assert_dev_placeholders_rejected; then
   exit 1
 fi
 
-# The Web UI BFF calls the Slack bot admin API with a Keycloak
-# client_credentials token. The same caipe-ui confidential client is used for
-# NextAuth's browser sign-in flow, so patch it idempotently rather than relying
-# on a destructive realm re-import. The Slack bot verifies the token via JWKS
-# and expects the configured admin audience.
-_ensure_caipe_ui_slack_admin_client_credentials() {
-  local BFF_CLIENT_ID="${OIDC_CLIENT_ID:-caipe-ui}"
-  local SLACK_ADMIN_AUDIENCE="${SLACK_BOT_ADMIN_AUDIENCE:-caipe-slack-bot-admin}"
-  local AUDIENCE_MAPPER_NAME="slack-bot-admin-audience"
-
-  echo "[init-idp] Ensuring ${BFF_CLIENT_ID} supports client_credentials for Slack bot admin API ..."
-  if [ -z "${AUTH:-}" ]; then
-    local _tok
-    _tok=$(curl -sf -X POST "${KC_URL}/realms/master/protocol/openid-connect/token" \
-      -d "grant_type=password&client_id=admin-cli&username=${KEYCLOAK_ADMIN:-admin}&password=${KEYCLOAK_ADMIN_PASSWORD:-admin}" 2>/dev/null \
-      | grep -o '"access_token" *: *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
-    if [ -z "${_tok}" ]; then
-      echo "[init-idp]   WARNING: could not acquire admin token — skipping ${BFF_CLIENT_ID} client_credentials setup."
-      return 0
-    fi
-    AUTH="Authorization: Bearer ${_tok}"
-  fi
-
-  local UI_CLIENT_UUID
-  UI_CLIENT_UUID=$(curl -sf -H "${AUTH}" \
-    "${KC_URL}/admin/realms/${REALM}/clients?clientId=${BFF_CLIENT_ID}" 2>/dev/null \
-    | grep -o '"id" *: *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"/\1/')
-
-  if [ -z "${UI_CLIENT_UUID}" ]; then
-    echo "[init-idp]   WARNING: client ${BFF_CLIENT_ID} not found — skipping Slack bot admin client_credentials setup."
-    return 0
-  fi
-
-  local UI_CLIENT_JSON
-  UI_CLIENT_JSON=$(curl -sf -H "${AUTH}" \
-    "${KC_URL}/admin/realms/${REALM}/clients/${UI_CLIENT_UUID}" 2>/dev/null || echo "")
-  if [ -z "${UI_CLIENT_JSON}" ]; then
-    echo "[init-idp]   WARNING: could not fetch client ${BFF_CLIENT_ID} — skipping Slack bot admin client_credentials setup."
-    return 0
-  fi
-
-  local UPDATED_UI_CLIENT_JSON
-  UPDATED_UI_CLIENT_JSON=$(printf '%s' "${UI_CLIENT_JSON}" | \
-    SLACK_ADMIN_AUDIENCE="${SLACK_ADMIN_AUDIENCE}" \
-    AUDIENCE_MAPPER_NAME="${AUDIENCE_MAPPER_NAME}" \
-    python3 -c '
-import json
-import os
-import sys
-
-client = json.load(sys.stdin)
-client["serviceAccountsEnabled"] = True
-client["publicClient"] = False
-client["bearerOnly"] = False
-client.setdefault("protocol", "openid-connect")
-
-mapper_name = os.environ["AUDIENCE_MAPPER_NAME"]
-audience = os.environ["SLACK_ADMIN_AUDIENCE"]
-mappers = client.setdefault("protocolMappers", [])
-mapper = next((item for item in mappers if item.get("name") == mapper_name), None)
-mapper_payload = {
-    "name": mapper_name,
-    "protocol": "openid-connect",
-    "protocolMapper": "oidc-audience-mapper",
-    "consentRequired": False,
-    "config": {
-        "included.custom.audience": audience,
-        "id.token.claim": "false",
-        "access.token.claim": "true",
-        "introspection.token.claim": "true",
-    },
-}
-if mapper is None:
-    mappers.append(mapper_payload)
-else:
-    mapper.update(mapper_payload)
-
-json.dump(client, sys.stdout)
-' 2>/dev/null)
-
-  if [ -z "${UPDATED_UI_CLIENT_JSON}" ]; then
-    echo "[init-idp]   WARNING: failed to patch ${BFF_CLIENT_ID} client JSON."
-    return 0
-  fi
-
-  curl -sf -X PUT -H "${AUTH}" -H "Content-Type: application/json" \
-    "${KC_URL}/admin/realms/${REALM}/clients/${UI_CLIENT_UUID}" \
-    -d "${UPDATED_UI_CLIENT_JSON}" && \
-    echo "[init-idp]   ${BFF_CLIENT_ID} service account and ${AUDIENCE_MAPPER_NAME} mapper are ready." || \
-    echo "[init-idp]   WARNING: failed to update ${BFF_CLIENT_ID} for Slack bot admin client_credentials."
-}
-
+SLACK_DIRECTORY_HELPER="${SLACK_DIRECTORY_HELPER_PATH:-$(dirname "$0")/reconcile-slack-directory.sh}"
+# shellcheck source=./reconcile-slack-directory.sh
+. "${SLACK_DIRECTORY_HELPER}"
 _ensure_caipe_ui_slack_admin_client_credentials
 
 # Web UI BFF → Webex bot admin API (parallel to Slack; audience caipe-webex-bot-admin).
@@ -1080,37 +1076,10 @@ if [ -z "${TOKEN_EP}" ] || [ -z "${AUTHZ_EP}" ]; then
   exit 1
 fi
 
-# --- ensure offline_access is in the realm default-role composite ---
-# Keycloak realm import does not reliably set composite memberships,
-# so we patch it at runtime to guarantee all users (including SSO-
-# brokered users) receive the offline_access role automatically.
-DEFAULT_REALM_ROLE="default-roles-${REALM}"
-echo "[init-idp] Ensuring offline_access is in ${DEFAULT_REALM_ROLE} ..."
-DEFAULT_ROLE_ID=$(curl -sf -H "${AUTH}" \
-  "${KC_URL}/admin/realms/${REALM}/roles" 2>/dev/null \
-  | json_id_by_field "name" "${DEFAULT_REALM_ROLE}")
-
-if [ -n "${DEFAULT_ROLE_ID}" ]; then
-  COMPOSITES=$(curl -sf -H "${AUTH}" \
-    "${KC_URL}/admin/realms/${REALM}/roles-by-id/${DEFAULT_ROLE_ID}/composites" 2>/dev/null || echo "[]")
-  if echo "${COMPOSITES}" | grep -q '"offline_access"'; then
-    echo "[init-idp]   offline_access already in ${DEFAULT_REALM_ROLE}."
-  else
-    OFFLINE_ROLE_ID=$(curl -sf -H "${AUTH}" \
-      "${KC_URL}/admin/realms/${REALM}/roles" 2>/dev/null \
-      | json_id_by_field "name" "offline_access")
-    if [ -n "${OFFLINE_ROLE_ID}" ]; then
-      curl -sf -X POST -H "${AUTH}" -H "Content-Type: application/json" \
-        "${KC_URL}/admin/realms/${REALM}/roles-by-id/${DEFAULT_ROLE_ID}/composites" \
-        -d "[{\"id\":\"${OFFLINE_ROLE_ID}\",\"name\":\"offline_access\"}]" && \
-        echo "[init-idp]   Added offline_access to ${DEFAULT_REALM_ROLE}." || \
-        echo "[init-idp]   WARNING: failed to add offline_access to ${DEFAULT_REALM_ROLE}."
-    else
-      echo "[init-idp]   WARNING: offline_access role not found in realm."
-    fi
-  fi
-else
-  echo "[init-idp]   WARNING: ${DEFAULT_REALM_ROLE} role not found."
+# Preserve the existing brokered-SSO role reconciliation when MCP DCR is off.
+# When enabled, it already ran before the local-Keycloak early exit.
+if [ "${MCP_DCR_ENABLED:-false}" != "true" ]; then
+  _ensure_default_role_offline_access
 fi
 
 # CAIPE business authorization is OpenFGA-backed. Do not add application roles
@@ -1308,8 +1277,6 @@ ENDJSON
 # FORCE would re-run mappers on every login and rebuild the user's
 # attributes from the IdP claims, wiping any sidecar attributes set by
 # other surfaces (Slack, future Teams/Webex bots, manual Admin patches).
-# Spec 103 R-12: see docs/docs/specs/103-slack-jit-user-creation/plan.md
-# for the full discussion of FORCE vs IMPORT vs selective-FORCE trade-offs.
 #
 # If you need live propagation of a specific IdP claim (e.g. group changes),
 # add a per-mapper syncMode=FORCE override on JUST that mapper — never
@@ -1510,6 +1477,70 @@ else
   echo "[init-idp]   WARNING: profile client scope not found."
 fi
 
+# Forward fresh broker profile claims through session notes. IMPORT stays in
+# place for persistent user attributes; the BFF fills only missing name fields.
+# curl uses a complete header; urllib receives only the header value.
+echo "[init-idp] Reconciling broker profile session-note mappers ..."
+PROFILE_KC_URL="${KC_URL}" PROFILE_REALM="${REALM}" PROFILE_IDP_ALIAS="${ALIAS}" \
+PROFILE_AUTH="${AUTH#Authorization: }" PROFILE_UI_CLIENT_ID="${KEYCLOAK_UI_CLIENT_ID:-${OIDC_CLIENT_ID:-caipe-ui}}" \
+python3 - <<'PY_PROFILE_NAMES'
+import json
+import os
+from typing import Any
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+base = os.environ["PROFILE_KC_URL"].rstrip("/") + "/admin/realms/" + quote(os.environ["PROFILE_REALM"], safe="")
+auth = os.environ["PROFILE_AUTH"]
+alias = os.environ["PROFILE_IDP_ALIAS"]
+client_id = os.environ["PROFILE_UI_CLIENT_ID"]
+claims = ("given_name", "family_name", "firstname", "lastname")
+
+
+def request(path: str, method: str = "GET", body: object | None = None) -> Any:
+    payload = None if body is None else json.dumps(body).encode()
+    req = Request(base + path, data=payload, method=method,
+                  headers={"Authorization": auth, "Content-Type": "application/json"})
+    with urlopen(req, timeout=10) as response:
+        data = response.read()
+        return json.loads(data) if data else None
+
+
+def reconcile(path: str, desired: dict[str, Any]) -> None:
+    rows = request(path)
+    matches = [row for row in rows if row.get("name") == desired["name"]]
+    if len(matches) > 1:
+        raise RuntimeError("Duplicate profile mapper: " + desired["name"])
+    if not matches:
+        request(path, "POST", desired)
+    elif any(matches[0].get(key) != value for key, value in desired.items()):
+        mapper_id = matches[0]["id"]
+        request(path + "/" + quote(mapper_id, safe=""), "PUT", {**desired, "id": mapper_id})
+
+
+clients = request("/clients?" + urlencode({"clientId": client_id}))
+if len(clients) != 1:
+    raise RuntimeError("Expected one UI client for broker profile mappers")
+reconcile("/identity-provider/instances/" + quote(alias, safe="") + "/mappers", {
+    "name": alias + "-profile-session-notes",
+    "identityProviderAlias": alias,
+    "identityProviderMapper": "oidc-user-session-note-idp-mapper",
+    "config": {"syncMode": "FORCE", "are.claim.values.regex": "true",
+               "claims": json.dumps([{"key": claim, "value": ".+"} for claim in claims])},
+})
+for claim in claims:
+    reconcile("/clients/" + quote(clients[0]["id"], safe="") + "/protocol-mappers/models", {
+        "name": "idp-profile-" + claim,
+        "protocol": "openid-connect",
+        "protocolMapper": "oidc-usersessionmodel-note-mapper",
+        "config": {"user.session.note": claim, "claim.name": "caipe_idp_" + claim,
+                   "jsonType.label": "String", "id.token.claim": "true",
+                   "access.token.claim": "false", "userinfo.token.claim": "false",
+                   "introspection.token.claim": "false"},
+    })
+print("[init-idp] Broker profile session-note mappers reconciled.")
+PY_PROFILE_NAMES
+
 # --- disable "Review Profile" in first broker login flow ---
 # Prevents Keycloak from showing the "Update Account Information" page
 # on first SSO login — username/email/name are already provided by the IdP mappers.
@@ -1708,15 +1739,11 @@ else
   update_browser_execution_requirement "${FORMS_ID}" "${FORMS_PROVIDER_ID}" "ALTERNATIVE" "forms"
 fi
 
-# Spec 103: caipe-platform realm-management role pinning was already invoked
-# above (right after persona seeding) so it runs even on stacks without an
-# external IdP. Re-running here is idempotent and harmless when this branch
-# is reached (i.e. when IDP_ISSUER was set), and it serves as a final audit
-# pass after the IdP setup is complete.
+# Recheck role grants after IdP setup. This operation is idempotent.
 _ensure_caipe_platform_user_roles
 
 # -------------------------------------------------------------------
-# Spec 104: register `agentgateway` as a known audience in the realm.
+# Register `agentgateway` as a known audience in the realm.
 #
 # Bot OBO exchanges now target the CAIPE UI BFF audience (`caipe-platform`
 # by default), but AgentGateway still accepts `agentgateway` for direct
@@ -1747,7 +1774,7 @@ else
 fi
 
 # -------------------------------------------------------------------
-# Spec 104: allow caipe-slack-bot to perform token-exchange whose
+# Allow caipe-slack-bot to perform token-exchange whose
 # *target audience* is the CAIPE UI BFF resource server (`caipe-platform`
 # by default). Keycloak gates token-exchange
 # per target client via a scope-permission on the realm-management
@@ -1791,7 +1818,7 @@ else
 fi
 
 # -------------------------------------------------------------------
-# Spec 104: bind built-in client scopes (`roles`, `profile`, `email`,
+# Bind built-in client scopes (`roles`, `profile`, `email`,
 # `web-origins`) as DEFAULT scopes on the `agentgateway` client.
 #
 # Why: Keycloak's RFC 8693 token exchange (with `requested_subject`)
@@ -1835,7 +1862,7 @@ else
 fi
 
 # -------------------------------------------------------------------
-# Spec 104: ensure the `roles` client scope's `realm-roles` mapper
+# Ensure the `roles` client scope's `realm-roles` mapper
 # writes to the standard nested OIDC claim `realm_access.roles`,
 # NOT a flat top-level `roles` claim.
 #
@@ -1845,7 +1872,6 @@ fi
 # don't implement. Keycloak's default is `realm_access.roles` (which
 # AGW handles correctly); some bootstrap scripts in this repo's
 # history flipped it to flat `roles`. We force the standard form here.
-# assisted-by claude composer-2-fast
 # -------------------------------------------------------------------
 echo "[init-idp] Ensuring 'roles' client scope writes nested 'realm_access.roles' (gateway RBAC compatibility) ..."
 ROLES_SCOPE_ID=$(curl -sf -H "${AUTH}" "${KC_URL}/admin/realms/${REALM}/client-scopes" 2>/dev/null \
@@ -1869,7 +1895,7 @@ for m in json.load(sys.stdin):
       || echo "[init-idp]   WARNING: failed to update realm-roles mapper."
   fi
 
-  # Spec 104: ensure the standard `client roles` mapper exists in the
+  # Ensure the standard `client roles` mapper exists in the
   # `roles` scope, writing the OIDC-standard nested claim
   # `resource_access.${client_id}.roles`. Without this, Keycloak's own
   # realm-management API refuses tokens issued to service accounts
@@ -1898,7 +1924,6 @@ fi
 # 'caipe-ui' as an audience. The bot talks to caipe-ui with a Bearer
 # token; caipe-ui validates audience==OIDC_CLIENT_ID (which is caipe-ui).
 # Without this mapper the default audience is caipe-platform only.
-# assisted-by claude code claude-opus-4-7
 # -------------------------------------------------------------------
 echo "[init-idp] Ensuring caipe-slack-bot token includes 'caipe-ui' audience ..."
 SB_CLIENT_ID=$(curl -sf -H "${AUTH}" \
@@ -2068,10 +2093,8 @@ fi
 
 
 # -------------------------------------------------------------------
-# Spec 103 / dev unblock — first-party service callers (Slack bot today,
-# Webex/Teams bots later) authenticate to caipe-ui via Bearer JWT minted
-# from their own Keycloak client. Keycloak remains identity-only for CAIPE
-# product authorization; OpenFGA handles the allow/deny decision. We still need:
+# Bots use Keycloak client credentials for first-party requests.
+# OpenFGA evaluates access. Token exchange also requires the following grants.
 #
 #   (a) the bot to be able to mint impersonated (OBO) tokens that carry
 #       the *real Slack user's* identity → grant token-exchange + users
@@ -2083,7 +2106,6 @@ fi
 # Implemented imperatively (not via realm import) because Keycloak's
 # realm export does not round-trip the realm-management authz policies
 # in a stable way across versions.
-# assisted-by claude code claude-sonnet-4-7
 # -------------------------------------------------------------------
 echo "[init-idp] Configuring caipe-slack-bot OBO permissions ..."
 

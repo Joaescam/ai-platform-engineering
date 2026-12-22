@@ -881,7 +881,7 @@ FROM python:3.14-slim
 
 WORKDIR /app
 
-COPY --from=ghcr.io/astral-sh/uv:0.12.6 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.4 /uv /usr/local/bin/uv
 
 COPY ai_platform_engineering/mcp/example/pyproject.toml ./
 COPY ai_platform_engineering/mcp/example/mcp_example/ ./mcp_example/
@@ -956,7 +956,7 @@ spec:
 
 - **[Connect an agent to MCP](./creating-an-agent.md)** - Use your MCP server in an agent
 - **[Add Evaluations](../evaluations/index.md)** - Test MCP server quality
-- **[Deploy to Production](../installation/index.md)** - Deploy with Kubernetes
+- **[Deploy with Helm](../getting-started/helm/setup.md)** - Deploy with Kubernetes
 
 ## Resources
 

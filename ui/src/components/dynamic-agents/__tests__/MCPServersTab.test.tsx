@@ -122,6 +122,14 @@ describe("MCPServersTab", () => {
     }) as unknown as typeof fetch;
   });
 
+  it("opens the remote catalog when requested on an already mounted tab", async () => {
+    const view = render(<MCPServersTab openRemoteCatalog={false} />);
+    await screen.findByText("Jira");
+    expect(screen.queryByRole("heading", { name: "Add MCP Server" })).not.toBeInTheDocument();
+    view.rerender(<MCPServersTab openRemoteCatalog />);
+    expect(await screen.findByRole("heading", { name: "Add MCP Server" })).toBeInTheDocument();
+  });
+
   it("does not expose the unsafe AgentGateway repair action", async () => {
     render(<MCPServersTab />);
 
@@ -383,6 +391,7 @@ describe("MCPServersTab", () => {
     render(<MCPServersTab />);
 
     await screen.findByText("Jira");
+    expect(screen.queryByRole("button", { name: /Repair AgentGateway/i })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Probe tools for Jira/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /test mcp tools for jira/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Delete Jira/i })).toBeInTheDocument();

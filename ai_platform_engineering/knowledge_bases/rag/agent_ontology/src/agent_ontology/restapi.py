@@ -2,6 +2,7 @@ import os
 from contextlib import asynccontextmanager
 from typing import List
 
+from agent_ontology.maintenance import MaintenanceGate
 from agent_ontology.agent import OntologyAgent, RelationCandidateManager
 from common.graph_db.base import GraphDB
 from fastapi import FastAPI, HTTPException, BackgroundTasks
@@ -13,7 +14,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 import dotenv
 import uvicorn
-import redis.asyncio as redis
+from common.mongo_storage import MongoStorage
 
 # Load environment variables from .env file
 dotenv.load_dotenv()
@@ -38,7 +39,7 @@ logger.info("Initializing ontology graph database...")
 ontology_graph_db: GraphDB = Neo4jDB(tenant_label=constants.DEFAULT_SCHEMA_LABEL)
 
 logger.info("Initializing key-value store...")
-redis_client = redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379"), decode_responses=True)
+redis_client = MongoStorage()
 
 logger.info("Initializing ontology agent...")
 logger.info("Config:\nMax concurrent processing: %s\nMax concurrent evaluation: %s\nCount change threshold ratio: %s\nMin count for eval: %s", MAX_CONCURRENT_PROCESSING, MAX_CONCURRENT_EVALUATION, COUNT_CHANGE_THRESHOLD_RATIO, MIN_COUNT_FOR_EVAL)
@@ -47,14 +48,21 @@ agent: OntologyAgent = OntologyAgent(
 )
 
 
+async def run_ontology() -> None:
+  async with redis_client.admit_writer() as allowed:
+    if allowed:
+      await agent.process_and_evaluate_all()
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-  logger.info("Setting up key-value store with ontology version")
-  if SYNC_INTERVAL == 0:
+  await redis_client.setup()
+  logger.info("Setting up MongoDB ontology storage")
+  if SYNC_INTERVAL == 0 or os.getenv("RAG_WRITES_PAUSED", "false").lower() == "true":
     logger.warning("Automatic heuristics processing and evaluation is disabled, heuristics will be updated only on demand (via REST endpoints)")
   else:
     logger.info("Running the ontology agent periodically every %s seconds ...", SYNC_INTERVAL)
-    scheduler.add_job(agent.process_and_evaluate_all, trigger=IntervalTrigger(seconds=SYNC_INTERVAL))
+    scheduler.add_job(run_ontology, trigger=IntervalTrigger(seconds=SYNC_INTERVAL))
     scheduler.start()
 
   try:
@@ -75,6 +83,9 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Ontology Agent Admin Server", lifespan=lifespan)
+
+
+app.add_middleware(MaintenanceGate, storage=redis_client)
 
 
 async def get_rc_manager_with_latest_ontology() -> RelationCandidateManager | None:
@@ -100,7 +111,7 @@ async def accept_relation(relation_id: str, relation_name: str, property_mapping
 
   """
   logger.warning("Accepting foreign key relation %s", relation_id)
-  if agent.is_evaluating or agent.is_processing:
+  if agent.is_busy:
     return JSONResponse(status_code=400, content={"message": "Ontology processing/evaluation is in progress"})
 
   rc_manager = await get_rc_manager_with_latest_ontology()
@@ -144,7 +155,7 @@ async def reject_relation(relation_id: str, justification: str):
       justification: Justification for rejecting the relation
   """
   logger.warning("Rejecting foreign key relation %s", relation_id)
-  if agent.is_evaluating or agent.is_processing:
+  if agent.is_busy:
     return JSONResponse(status_code=400, content={"message": "Ontology processing/evaluation is in progress"})
   rc_manager = await get_rc_manager_with_latest_ontology()
   if rc_manager is None:
@@ -184,7 +195,7 @@ async def undo_evaluation(relation_id: str):
   Undo an accepted or rejected foreign key relation
   """
   logger.warning("Un-rejecting foreign key relation %s", relation_id)
-  if agent.is_evaluating or agent.is_processing:
+  if agent.is_busy:
     return JSONResponse(status_code=400, content={"message": "Ontology processing/evaluation is in progress"})
 
   rc_manager = await get_rc_manager_with_latest_ontology()
@@ -219,7 +230,7 @@ async def sync_relation(relation_id: str):
   Syncs a single foreign key relation with the graph database
   """
   logger.warning("Syncing foreign key relation %s", relation_id)
-  if agent.is_evaluating or agent.is_processing:
+  if agent.is_busy:
     return JSONResponse(status_code=400, content={"message": "Ontology processing/evaluation is in progress"})
   rc_manager = await get_rc_manager_with_latest_ontology()
   if rc_manager is None:
@@ -303,7 +314,7 @@ async def regenerate_ontology(background_tasks: BackgroundTasks):
   Asks the agent to regenerate the ontology graph based on current foreign key relations in the data graph
   """
   logger.warning("Regenerating ontology graph")
-  if agent.is_processing or agent.is_evaluating:
+  if agent.is_busy:
     return JSONResponse(status_code=400, content={"message": "Heuristics processing is in progress"})
   background_tasks.add_task(agent.process_and_evaluate_all)
   return JSONResponse(status_code=200, content={"message": "Submitted"})
@@ -315,7 +326,7 @@ async def clear_ontology():
   Clears all foreign key relations and the ontology graph
   """
   logger.warning("Clearing all foreign key relations and the ontology graph")
-  if agent.is_processing or agent.is_evaluating:
+  if agent.is_busy:
     return JSONResponse(status_code=400, content={"message": "Ontology processing is in progress"})
   ontology_version_id = await redis_client.get(constants.KV_ONTOLOGY_VERSION_ID_KEY)
   if ontology_version_id is None:
@@ -400,11 +411,12 @@ async def liveness():
 async def healthz():
   return {
     "status": "healthy",
-    "redis_ready": "true",
+    "mongodb_ready": "true",
     "graph_db_ready": "true",
     "ontology_graph_db_ready": "true",
     "is_processing": agent.is_processing,
     "is_evaluating": agent.is_evaluating,
+    "is_generating": agent.is_generating,
     "last_evaluation_run_timestamp": agent.last_evaluation_run_timestamp,
     "max_concurrent_processing": MAX_CONCURRENT_PROCESSING,
     "max_concurrent_evaluation": MAX_CONCURRENT_EVALUATION,

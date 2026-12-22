@@ -121,6 +121,13 @@ curl -sf -X PUT -H "${AUTH}" -H "Content-Type: application/json" \
   echo "${TAG}   ${REALM} realm sslRequired=${SSL_REQ}" || \
   echo "${TAG}   WARNING: could not update ${REALM} realm."
 
+if [ "${SLACK_DIRECTORY_RECONCILE_ENABLED:-false}" = "true" ]; then
+  SLACK_DIRECTORY_HELPER="${SLACK_DIRECTORY_HELPER_PATH:-$(dirname "$0")/reconcile-slack-directory.sh}"
+  # shellcheck source=./reconcile-slack-directory.sh
+  . "${SLACK_DIRECTORY_HELPER}"
+  _ensure_caipe_ui_slack_admin_client_credentials
+fi
+
 # ------------------------------------------------------------------
 # 2. Configure user profile: unmanagedAttributePolicy + slack_user_id
 # ------------------------------------------------------------------
@@ -675,15 +682,6 @@ if [ -n "${RM_CLIENT_ID:-}" ]; then
   fi
 fi
 
-# ------------------------------------------------------------------
-# Phase 3 of spec 2026-05-24-derive-team-from-channel removed the
-# team-personal client scope, the `active_team=__personal__` hardcoded
-# claim mapper, and the optional-scope binding on the bot client. The
-# `active_team` mechanism never shipped to production, so we do not
-# need an idempotent cleanup branch here — operators starting from
-# scratch get a clean realm, and any realm that was provisioned by an
-# older version of this script can drop the scope manually if needed.
-# ------------------------------------------------------------------
 
 # ------------------------------------------------------------------
 # 9. Seed the bot service accounts' OpenFGA grants
@@ -812,6 +810,23 @@ seed_openfga_service_account_grants() {
 
 seed_openfga_service_account_grants
 
+if [ "${MCP_DCR_ENABLED:-false}" = "true" ]; then
+  MCP_DCR_HELPER="${MCP_DCR_HELPER_PATH:-/scripts/mcp-dcr.sh}"
+  if [ -r "${MCP_DCR_HELPER}" ]; then
+    # shellcheck source=./mcp-dcr.sh
+    . "${MCP_DCR_HELPER}"
+    # The helper obtains a fresh admin token; earlier bootstrap work may
+    # outlive the token held in AUTH.
+    if ! _reconcile_mcp_dynamic_client_registration; then
+      echo "${TAG:-[init-token-exchange]} ERROR: MCP DCR reconcile failed." >&2
+      exit 1
+    fi
+  else
+    echo "${TAG:-[init-token-exchange]} ERROR: ${MCP_DCR_HELPER} is missing." >&2
+    exit 1
+  fi
+fi
+
 # -------------------------------------------------------------------
 # Reconcile the public CLI client (caipe-cli / forge-cli).
 #
@@ -836,7 +851,6 @@ seed_openfga_service_account_grants
 # (e.g. forge-cli) and tune callbacks/session length. Defaults mirror
 # the caipe-cli definition in realm-config.json.
 #
-# assisted-by Claude:claude-opus-4-8
 # -------------------------------------------------------------------
 _reconcile_cli_client() {
   CLI_CLIENT_ID="${KEYCLOAK_CLI_CLIENT_ID:-caipe-cli}"

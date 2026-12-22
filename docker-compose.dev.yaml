@@ -466,6 +466,41 @@ services:
     profiles:
       - netutils-agent
       - mcp-servers
+      - all-agents
+
+  # Optional app-only SharePoint integration. Keep this out of mcp-servers so
+  # first-time OSS installs do not require Microsoft credentials.
+  mcp-sharepoint:
+    build:
+      context: .
+      dockerfile: build/agents/Dockerfile.mcp
+      args:
+        - AGENT_NAME=sharepoint
+    image: ghcr.io/caipe-io/mcp-sharepoint:${IMAGE_TAG:-localtag}
+    container_name: mcp-sharepoint
+    env_file: [.env]
+    ports: ["18014:8000"]
+    volumes:
+      - ./ai_platform_engineering/mcp/sharepoint:/app/ai_platform_engineering/mcp/sharepoint
+    environment:
+      - MCP_MODE=http
+      - MCP_HOST=0.0.0.0
+      - MCP_PORT=8000
+      - MCP_AUTH_MODE=${SHAREPOINT_MCP_AUTH_MODE:-none}
+      - SHAREPOINT_TENANT_ID=${SHAREPOINT_TENANT_ID}
+      - SHAREPOINT_CLIENT_ID=${SHAREPOINT_CLIENT_ID}
+      - SHAREPOINT_CLIENT_SECRET=${SHAREPOINT_CLIENT_SECRET}
+      - SHAREPOINT_SITE_URL=${SHAREPOINT_SITE_URL}
+      - SHAREPOINT_REQUEST_TIMEOUT_SECONDS=${SHAREPOINT_REQUEST_TIMEOUT_SECONDS:-30}
+      - SHAREPOINT_MAX_DOWNLOAD_BYTES=${SHAREPOINT_MAX_DOWNLOAD_BYTES:-2000000}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(); s.settimeout(1); result=s.connect_ex(('localhost', 8000)); s.close(); exit(0 if result == 0 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    profiles:
+      - sharepoint
 
   ####################################################################################################
   #                                      CAIPE UI                                                    #
@@ -514,6 +549,14 @@ services:
     env_file:
       - .env
     environment:
+      - CAIPE_CACHE_REDIS_URL=${CAIPE_CACHE_REDIS_URL:-}
+      # Override provider credentials inherited from the shared Compose environment.
+      - SLACK_BOT_TOKEN=
+      - SLACK_APP_TOKEN=
+      - SLACK_SIGNING_SECRET=
+      - SLACK_INTEGRATION_BOT_TOKEN=
+      - SLACK_INTEGRATION_APP_TOKEN=
+      - SLACK_INTEGRATION_SIGNING_SECRET=
       - NODE_ENV=development
       # Safe release metadata shown by System Health. A specific
       # PLATFORM_COMPONENT_VERSION_* value may override this shared tag.
@@ -534,12 +577,20 @@ services:
       # Generate a secret with: openssl rand -base64 32
       - NEXTAUTH_SECRET=${NEXTAUTH_SECRET:-caipe-dev-secret-change-in-production}
       - NEXTAUTH_URL=${NEXTAUTH_URL:-http://localhost:3000}
+      - CAIPE_PLATFORM_MCP_ENABLED=${CAIPE_PLATFORM_MCP_ENABLED:-false}
+      - CAIPE_PLATFORM_MCP_OAUTH_ENABLED=${MCP_DCR_ENABLED:-false}
       # SSO Configuration - reads from .env file
       # The app reads SSO_ENABLED, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_ISSUER directly
       - SSO_ENABLED=${SSO_ENABLED:-false}
       - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
       - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
       - OIDC_ISSUER=${OIDC_ISSUER:-}
+      - CAIPE_SECONDARY_OIDC_JWKS_URI=${CAIPE_SECONDARY_OIDC_JWKS_URI:-}
+      - CAIPE_SECONDARY_OIDC_ISSUER=${CAIPE_SECONDARY_OIDC_ISSUER:-}
+      - CAIPE_SECONDARY_OIDC_AUDIENCES=${CAIPE_SECONDARY_OIDC_AUDIENCES:-}
+      - CAIPE_SECONDARY_OIDC_PROVIDER_ID=${CAIPE_SECONDARY_OIDC_PROVIDER_ID:-}
+      - CAIPE_SECONDARY_OIDC_REQUIRE_VERIFIED_EMAIL=${CAIPE_SECONDARY_OIDC_REQUIRE_VERIFIED_EMAIL:-}
+      - CAIPE_SECONDARY_AUTH_RESOURCES=${CAIPE_SECONDARY_AUTH_RESOURCES:-}
       # Spec 104 — Slack-bot OBO tokens are minted with `aud=agentgateway` so they
       # can hit AGW directly. The same token also flows through the BFF on its
       # way to AGW, so the BFF must accept that audience too. Adding it here
@@ -568,6 +619,7 @@ services:
       # fetch the well-known doc without going via the host. Browser still uses
       # OIDC_ISSUER (localhost:7080) for the auth redirect.
       - OIDC_DISCOVERY_URL=${OIDC_DISCOVERY_URL:-http://keycloak:7080/realms/caipe}
+      - OIDC_TOKEN_ENDPOINT=${OIDC_TOKEN_ENDPOINT:-}
       - OIDC_GROUP_CLAIM=${OIDC_GROUP_CLAIM:-}
       - OIDC_REQUIRED_GROUP=${OIDC_REQUIRED_GROUP:-}
       - OIDC_REQUIRED_ADMIN_GROUP=${OIDC_REQUIRED_ADMIN_GROUP:-}
@@ -595,6 +647,8 @@ services:
       - DESCRIPTION=${DESCRIPTION:-}
       - LOGO_URL=${LOGO_URL:-}
       - LOGO_STYLE=${LOGO_STYLE:-}
+      - LOGO_THEMED=${LOGO_THEMED:-}
+      - SEASONAL_THEME_PATH=${SEASONAL_THEME_PATH-/}
       - SPINNER_COLOR=${SPINNER_COLOR:-}
       - SHOW_POWERED_BY=${SHOW_POWERED_BY:-}
       - SUPPORT_EMAIL=${SUPPORT_EMAIL:-}
@@ -605,14 +659,20 @@ services:
       - PROJECTS_ENABLED=${PROJECTS_ENABLED:-false}
       # Workflows tab - set WORKFLOWS_ENABLED=true to show the top-level Workflows UI
       - WORKFLOWS_ENABLED=${WORKFLOWS_ENABLED:-false}
-      - SCHEDULER_ENABLED=${SCHEDULER_ENABLED:-false}
+      - SCHEDULER_ENABLED=${SCHEDULER_ENABLED:-true}
       - SCHEDULER_ADMIN_ONLY=${SCHEDULER_ADMIN_ONLY:-false}
+      - SCHEDULER_URL=${SCHEDULER_URL:-http://caipe-scheduler:8080}
+      - SCHEDULER_SERVICE_TOKEN=${SCHEDULER_SERVICE_TOKEN:-caipe-scheduler-local-token}
+      - REPORT_PROBLEM_ENABLED=${REPORT_PROBLEM_ENABLED:-false}
       - PROVIDE_FEEDBACK_ENABLED=${PROVIDE_FEEDBACK_ENABLED:-false}
       # Dynamic Agents - set DYNAMIC_AGENTS_ENABLED=true and add dynamic-agents profile to enable Custom Agents tab
       - DYNAMIC_AGENTS_ENABLED=${DYNAMIC_AGENTS_ENABLED:-false}
+      - SETUP_WIZARD_ENABLED=${SETUP_WIZARD_ENABLED:-true}
       # Chat runtime health endpoint URL
       - A2A_BASE_URL=${A2A_BASE_URL:-http://dynamic-agents:8001}
       - DYNAMIC_AGENTS_URL=${DYNAMIC_AGENTS_URL:-http://dynamic-agents:8001}
+      - HARNESS_ENGINE_URL=${HARNESS_ENGINE_URL:-http://harness-engine:8010}
+      - HARNESS_ENGINE_INTERNAL_TOKEN=${HARNESS_ENGINE_INTERNAL_TOKEN:-}
       # Feature gate for autonomous-task UI surfaces and /api/autonomous proxy.
       - ENABLE_AUTONOMOUS_AGENTS=${ENABLE_AUTONOMOUS_AGENTS:-false}
       # Autonomous Agents - URL the UI's /api/autonomous proxy targets.
@@ -622,6 +682,11 @@ services:
       # The Autonomous tab in the UI is admin-gated; in local dev (SSO off) you also need
       # ALLOW_DEV_ADMIN_WHEN_SSO_DISABLED=true (set below) so the dev-admin fallback is enabled.
       - AUTONOMOUS_AGENTS_URL=${AUTONOMOUS_AGENTS_URL:-http://autonomous-agents:8002}
+      # External Apps are available in local Compose with an empty
+      # deployment-owned catalog mounted below.
+      - AGENTIC_APPS_INSTALL_ENABLED=${AGENTIC_APPS_INSTALL_ENABLED:-true}
+      - AGENTIC_APPS_CONFIG_PATH=/app/config/agentic-apps.yaml
+      - AGENTIC_APP_TOKEN_SECRET=${AGENTIC_APP_TOKEN_SECRET:-local-agentic-app-token-secret-change-me}
       # Dev-admin fallback for local testing without SSO. NEVER enable this in production --
       # it grants admin to anonymous browser sessions. Required for the Autonomous tab to be
       # visible/usable in the dev compose stack since admin gating depends on either an OIDC
@@ -647,7 +712,7 @@ services:
       # Connections & Secrets. Local OAuth connector bootstrap reads these
       # values from .env; Kubernetes deployments use ESO to inject the same
       # variable names into caipe-ui.
-      - CAIPE_CREDENTIALS_ENABLED=${CAIPE_CREDENTIALS_ENABLED:-false}
+      - CAIPE_CREDENTIALS_ENABLED=${CAIPE_CREDENTIALS_ENABLED:-true}
       - CREDENTIAL_STORE_BACKEND=${CREDENTIAL_STORE_BACKEND:-mongodb-envelope}
       - CREDENTIAL_KEY_PROVIDER=${CREDENTIAL_KEY_PROVIDER:-local-cmk}
       - CREDENTIAL_KMS_CMK_ID=${CREDENTIAL_KMS_CMK_ID:-}
@@ -656,9 +721,9 @@ services:
       # run under NODE_ENV=production for prod-parity testing. INSECURE — keys
       # are wrapped with locally-derived material, not a real KMS/HSM. Never set
       # this true in a real production deployment.
-      - CREDENTIAL_ALLOW_INSECURE_LOCAL_KEY_WRAP=${CREDENTIAL_ALLOW_INSECURE_LOCAL_KEY_WRAP:-false}
+      - CREDENTIAL_ALLOW_INSECURE_LOCAL_KEY_WRAP=${CREDENTIAL_ALLOW_INSECURE_LOCAL_KEY_WRAP:-true}
       - CREDENTIAL_SERVICE_AUDIENCE=${CREDENTIAL_SERVICE_AUDIENCE:-caipe-credential-service}
-      - CREDENTIAL_BOOTSTRAP_OAUTH_CONNECTORS=${CREDENTIAL_BOOTSTRAP_OAUTH_CONNECTORS:-false}
+      - CREDENTIAL_BOOTSTRAP_OAUTH_CONNECTORS=${CREDENTIAL_BOOTSTRAP_OAUTH_CONNECTORS:-true}
       - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID:-}
       - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET:-}
       - GITHUB_REDIRECT_URI=${GITHUB_REDIRECT_URI:-}
@@ -682,7 +747,7 @@ services:
       - KEYCLOAK_CLIENT_SECRET=${KEYCLOAK_CLIENT_SECRET:-caipe-platform-dev-secret}
       - RBAC_CACHE_TTL_SECONDS=${RBAC_CACHE_TTL_SECONDS:-60}
       # 098 Enterprise RBAC — Keycloak Admin API (US6: role/mapping CRUD from Admin UI)
-      - KEYCLOAK_ADMIN_CLIENT_ID=${KEYCLOAK_ADMIN_CLIENT_ID:-admin-cli}
+      - KEYCLOAK_ADMIN_CLIENT_ID=${KEYCLOAK_ADMIN_CLIENT_ID:-caipe-platform}
       - KEYCLOAK_ADMIN_CLIENT_SECRET=${KEYCLOAK_ADMIN_CLIENT_SECRET:-}
       # Production-safety gate (R1) for the BFF admin/admin fallback in
       # `ui/src/lib/rbac/keycloak-admin.ts`. Default-on in dev so a fresh
@@ -691,7 +756,6 @@ services:
       # chart values file — see the comment in
       # charts/.../caipe-ui/values.yaml.
       - ALLOW_KEYCLOAK_ADMIN_PASSWORD_FALLBACK=${ALLOW_KEYCLOAK_ADMIN_PASSWORD_FALLBACK:-true}
-      - SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN:-}
       # Canonical Slack workspace namespace used by UI-managed Slack ReBAC/routes.
       - SLACK_WORKSPACE_ALIAS=${SLACK_WORKSPACE_ALIAS:-CAIPE}
       # UI BFF -> Slack bot admin API. The browser never calls the bot directly;
@@ -724,9 +788,12 @@ services:
       - AUDIT_LOG_BACKEND=${AUDIT_LOG_BACKEND:-service}
       - AUDIT_SERVICE_URL=${AUDIT_SERVICE_URL:-http://audit-service:8010}
     volumes:
+      - harness_token:/run/harness-engine:ro
+      - ./deploy/harness-engine/run-with-token.sh:/opt/harness/run-with-token.sh:ro
       # APP_CONFIG_FILE remains accepted as an alias for CAIPE_APP_CONFIG_FILE.
       # If neither is set, mount the committed example template config/app-config.yaml.
       - ${CAIPE_APP_CONFIG_FILE:-${APP_CONFIG_FILE:-./config/app-config.yaml}}:/app/config/app-config.yaml:ro
+      - ${AGENTIC_APPS_CONFIG_FILE:-./config/agentic-apps.yaml}:/app/config/agentic-apps.yaml:ro
       - ./charts/ai-platform-engineering/data/skills:/charts/ai-platform-engineering/data/skills:ro
       # Hot-reload bind mounts. These are SAFE in prod because the
       # `runner` stage uses Next standalone output and never reads
@@ -745,8 +812,15 @@ services:
       # bind-mounts only selected source/config files, so the dev image's
       # installed dependencies and generated Next cache stay intact.
     # Hot-reload command: next dev rebuilds on edits to bind-mounted ./ui/src.
-    command: npm run dev
+    command: ["/bin/sh", "/opt/harness/run-with-token.sh", "npm", "run", "dev"]
     depends_on:
+      # On Keycloak 26.8+, wait until keycloak-init assigns kc-admin-api to
+      # caipe-platform so the first cached Admin API token carries it.
+      keycloak-init:
+        condition: service_completed_successfully
+        required: false
+      harness-token-init:
+        condition: service_completed_successfully
       # RBAC profile: wait for realm/JWKS readiness before UI startup seed/scope sync
       # calls Keycloak Admin APIs. Non-RBAC UI runs keep working because this
       # dependency is optional when the keycloak service is not selected.
@@ -797,6 +871,14 @@ services:
     env_file:
       - .env
     environment:
+      - CAIPE_CACHE_REDIS_URL=${CAIPE_CACHE_REDIS_URL:-}
+      # Override provider credentials inherited from the shared Compose environment.
+      - SLACK_BOT_TOKEN=
+      - SLACK_APP_TOKEN=
+      - SLACK_SIGNING_SECRET=
+      - SLACK_INTEGRATION_BOT_TOKEN=
+      - SLACK_INTEGRATION_APP_TOKEN=
+      - SLACK_INTEGRATION_SIGNING_SECRET=
       - NODE_ENV=production
       # Safe release metadata shown by System Health. A specific
       # PLATFORM_COMPONENT_VERSION_* value may override this shared tag.
@@ -810,12 +892,23 @@ services:
       - RAG_SERVER_URL=${RAG_SERVER_URL:-http://rag-server:9446}
       - RAG_URL=${RAG_URL:-http://localhost:9446}
       - AUTONOMOUS_AGENTS_URL=${AUTONOMOUS_AGENTS_URL:-http://autonomous-agents:8002}
+      - AGENTIC_APPS_INSTALL_ENABLED=${AGENTIC_APPS_INSTALL_ENABLED:-true}
+      - AGENTIC_APPS_CONFIG_PATH=/app/config/agentic-apps.yaml
+      - AGENTIC_APP_TOKEN_SECRET=${AGENTIC_APP_TOKEN_SECRET:-local-agentic-app-token-secret-change-me}
       - NEXTAUTH_SECRET=${NEXTAUTH_SECRET:-caipe-dev-secret-change-in-production}
       - NEXTAUTH_URL=${NEXTAUTH_URL:-http://localhost:3000}
+      - CAIPE_PLATFORM_MCP_ENABLED=${CAIPE_PLATFORM_MCP_ENABLED:-false}
+      - CAIPE_PLATFORM_MCP_OAUTH_ENABLED=${MCP_DCR_ENABLED:-false}
       - SSO_ENABLED=${SSO_ENABLED:-false}
       - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
       - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
       - OIDC_ISSUER=${OIDC_ISSUER:-}
+      - CAIPE_SECONDARY_OIDC_JWKS_URI=${CAIPE_SECONDARY_OIDC_JWKS_URI:-}
+      - CAIPE_SECONDARY_OIDC_ISSUER=${CAIPE_SECONDARY_OIDC_ISSUER:-}
+      - CAIPE_SECONDARY_OIDC_AUDIENCES=${CAIPE_SECONDARY_OIDC_AUDIENCES:-}
+      - CAIPE_SECONDARY_OIDC_PROVIDER_ID=${CAIPE_SECONDARY_OIDC_PROVIDER_ID:-}
+      - CAIPE_SECONDARY_OIDC_REQUIRE_VERIFIED_EMAIL=${CAIPE_SECONDARY_OIDC_REQUIRE_VERIFIED_EMAIL:-}
+      - CAIPE_SECONDARY_AUTH_RESOURCES=${CAIPE_SECONDARY_AUTH_RESOURCES:-}
       - OIDC_EXTRA_AUDIENCES=${OIDC_EXTRA_AUDIENCES:-agentgateway}
       - OIDC_ACCEPTED_AUDIENCES=${OIDC_ACCEPTED_AUDIENCES:-caipe-platform}
       - OPENFGA_RECONCILE_ENABLED=${OPENFGA_RECONCILE_ENABLED:-true}
@@ -829,6 +922,7 @@ services:
       - AUTHZ_TRACING_ENABLED=${AUTHZ_TRACING_ENABLED:-false}
       - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
       - OIDC_DISCOVERY_URL=${OIDC_DISCOVERY_URL:-http://keycloak:7080/realms/caipe}
+      - OIDC_TOKEN_ENDPOINT=${OIDC_TOKEN_ENDPOINT:-}
       - OIDC_GROUP_CLAIM=${OIDC_GROUP_CLAIM:-}
       - OIDC_REQUIRED_GROUP=${OIDC_REQUIRED_GROUP:-}
       - OIDC_REQUIRED_ADMIN_GROUP=${OIDC_REQUIRED_ADMIN_GROUP:-}
@@ -849,6 +943,8 @@ services:
       - DESCRIPTION=${DESCRIPTION:-}
       - LOGO_URL=${LOGO_URL:-}
       - LOGO_STYLE=${LOGO_STYLE:-}
+      - LOGO_THEMED=${LOGO_THEMED:-}
+      - SEASONAL_THEME_PATH=${SEASONAL_THEME_PATH-/}
       - SPINNER_COLOR=${SPINNER_COLOR:-}
       - SHOW_POWERED_BY=${SHOW_POWERED_BY:-}
       - SUPPORT_EMAIL=${SUPPORT_EMAIL:-}
@@ -856,19 +952,25 @@ services:
       - WORKFLOW_RUNNER_ENABLED=${WORKFLOW_RUNNER_ENABLED:-false}
       - PROJECTS_ENABLED=${PROJECTS_ENABLED:-false}
       - WORKFLOWS_ENABLED=${WORKFLOWS_ENABLED:-false}
-      - SCHEDULER_ENABLED=${SCHEDULER_ENABLED:-false}
+      - SCHEDULER_ENABLED=${SCHEDULER_ENABLED:-true}
       - SCHEDULER_ADMIN_ONLY=${SCHEDULER_ADMIN_ONLY:-false}
+      - SCHEDULER_URL=${SCHEDULER_URL:-http://caipe-scheduler:8080}
+      - SCHEDULER_SERVICE_TOKEN=${SCHEDULER_SERVICE_TOKEN:-caipe-scheduler-local-token}
+      - REPORT_PROBLEM_ENABLED=${REPORT_PROBLEM_ENABLED:-false}
       - PROVIDE_FEEDBACK_ENABLED=${PROVIDE_FEEDBACK_ENABLED:-false}
       - DYNAMIC_AGENTS_ENABLED=${DYNAMIC_AGENTS_ENABLED:-false}
+      - SETUP_WIZARD_ENABLED=${SETUP_WIZARD_ENABLED:-true}
       # Chat runtime health endpoint URL
       - A2A_BASE_URL=${A2A_BASE_URL:-http://dynamic-agents:8001}
       - DYNAMIC_AGENTS_URL=${DYNAMIC_AGENTS_URL:-http://dynamic-agents:8001}
+      - HARNESS_ENGINE_URL=${HARNESS_ENGINE_URL:-http://harness-engine:8010}
+      - HARNESS_ENGINE_INTERNAL_TOKEN=${HARNESS_ENGINE_INTERNAL_TOKEN:-}
       - SKILL_SCANNER_URL=${SKILL_SCANNER_URL:-http://skill-scanner:8000}
       - GITHUB_TOKEN=${GITHUB_TOKEN:-${GITHUB_PERSONAL_ACCESS_TOKEN:-}}
       - MONGODB_URI=${MONGODB_URI:-mongodb://admin:changeme@caipe-mongodb:27017/caipe?authSource=admin}
       - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
       - AGENTGATEWAY_TARGETS_TOKEN=${AGENTGATEWAY_TARGETS_TOKEN:-agentgateway-config-bridge-dev-token}
-      - CAIPE_CREDENTIALS_ENABLED=${CAIPE_CREDENTIALS_ENABLED:-false}
+      - CAIPE_CREDENTIALS_ENABLED=${CAIPE_CREDENTIALS_ENABLED:-true}
       - CREDENTIAL_STORE_BACKEND=${CREDENTIAL_STORE_BACKEND:-mongodb-envelope}
       - CREDENTIAL_KEY_PROVIDER=${CREDENTIAL_KEY_PROVIDER:-local-cmk}
       - CREDENTIAL_KMS_CMK_ID=${CREDENTIAL_KMS_CMK_ID:-}
@@ -876,10 +978,10 @@ services:
       # DEV-ONLY escape hatch (prod-parity image runs NODE_ENV=production). Lets
       # the local key wrapper run despite production. INSECURE — never set true
       # in a real production deployment. See build/Dockerfile.caipe-ui header.
-      - CREDENTIAL_ALLOW_INSECURE_LOCAL_KEY_WRAP=${CREDENTIAL_ALLOW_INSECURE_LOCAL_KEY_WRAP:-false}
+      - CREDENTIAL_ALLOW_INSECURE_LOCAL_KEY_WRAP=${CREDENTIAL_ALLOW_INSECURE_LOCAL_KEY_WRAP:-true}
       - CREDENTIAL_ALLOW_LOCALHOST_OAUTH_REDIRECTS=${CREDENTIAL_ALLOW_LOCALHOST_OAUTH_REDIRECTS:-true}
       - CREDENTIAL_SERVICE_AUDIENCE=${CREDENTIAL_SERVICE_AUDIENCE:-caipe-credential-service}
-      - CREDENTIAL_BOOTSTRAP_OAUTH_CONNECTORS=${CREDENTIAL_BOOTSTRAP_OAUTH_CONNECTORS:-false}
+      - CREDENTIAL_BOOTSTRAP_OAUTH_CONNECTORS=${CREDENTIAL_BOOTSTRAP_OAUTH_CONNECTORS:-true}
       - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID:-}
       - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET:-}
       - GITHUB_REDIRECT_URI=${GITHUB_REDIRECT_URI:-}
@@ -901,10 +1003,9 @@ services:
       - KEYCLOAK_RESOURCE_SERVER_ID=${KEYCLOAK_RESOURCE_SERVER_ID:-caipe-platform}
       - KEYCLOAK_CLIENT_SECRET=${KEYCLOAK_CLIENT_SECRET:-caipe-platform-dev-secret}
       - RBAC_CACHE_TTL_SECONDS=${RBAC_CACHE_TTL_SECONDS:-60}
-      - KEYCLOAK_ADMIN_CLIENT_ID=${KEYCLOAK_ADMIN_CLIENT_ID:-admin-cli}
+      - KEYCLOAK_ADMIN_CLIENT_ID=${KEYCLOAK_ADMIN_CLIENT_ID:-caipe-platform}
       - KEYCLOAK_ADMIN_CLIENT_SECRET=${KEYCLOAK_ADMIN_CLIENT_SECRET:-}
       - ALLOW_KEYCLOAK_ADMIN_PASSWORD_FALLBACK=${ALLOW_KEYCLOAK_ADMIN_PASSWORD_FALLBACK:-true}
-      - SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN:-}
       - SLACK_WORKSPACE_ALIAS=${SLACK_WORKSPACE_ALIAS:-CAIPE}
       - SLACK_BOT_ADMIN_URL=${SLACK_BOT_ADMIN_URL:-http://slack-bot:3001}
       - SLACK_BOT_ADMIN_AUDIENCE=${SLACK_BOT_ADMIN_AUDIENCE:-caipe-slack-bot-admin}
@@ -929,15 +1030,25 @@ services:
       - AUDIT_LOG_BACKEND=${AUDIT_LOG_BACKEND:-service}
       - AUDIT_SERVICE_URL=${AUDIT_SERVICE_URL:-http://audit-service:8010}
     volumes:
+      - harness_token:/run/harness-engine:ro
+      - ./deploy/harness-engine/run-with-token.sh:/opt/harness/run-with-token.sh:ro
       # App config only — NO source bind-mounts. The runner stage uses the
       # prebuilt .next/standalone bundle and ignores ./ui/src etc., so any
       # bind-mount here would either be dead weight or actively shadow
       # the prod runner's prebuilt assets (e.g. ui/public, which the
       # entrypoint writes env-config.js into).
       - ${CAIPE_APP_CONFIG_FILE:-${APP_CONFIG_FILE:-./config/app-config.yaml}}:/app/config/app-config.yaml:ro
+      - ${AGENTIC_APPS_CONFIG_FILE:-./config/agentic-apps.yaml}:/app/config/agentic-apps.yaml:ro
       - ./charts/ai-platform-engineering/data/skills:/charts/ai-platform-engineering/data/skills:ro
-    command: /app/entrypoint.sh
+    command: ["/bin/sh", "/opt/harness/run-with-token.sh", "/app/entrypoint.sh"]
     depends_on:
+      # On Keycloak 26.8+, wait until keycloak-init assigns kc-admin-api to
+      # caipe-platform so the first cached Admin API token carries it.
+      keycloak-init:
+        condition: service_completed_successfully
+        required: false
+      harness-token-init:
+        condition: service_completed_successfully
       keycloak:
         condition: service_healthy
         required: false
@@ -1014,16 +1125,74 @@ services:
   #
   # Ports:
   #   - 8100: Dynamic Agents API (proxied via UI at /api/dynamic-agents)
+  # Portable execution backends, available with the standard agent profile.
+  # Provider profiles stay empty until an operator configures credentials/targets.
+  # Persist a private per-install credential before either consumer starts.
+  harness-token-init:
+    image: ghcr.io/caipe-io/caipe-harness-engine:${HARNESS_ENGINE_IMAGE_TAG:-1.3.7-rc.7}
+    command: ["python", "/opt/harness/init-token.py"]
+    environment:
+      HARNESS_ENGINE_INTERNAL_TOKEN: ${HARNESS_ENGINE_INTERNAL_TOKEN:-}
+    network_mode: none
+    read_only: true
+    mem_limit: 64m
+    pids_limit: 32
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - harness_token:/workspace
+      - ./deploy/harness-engine/init-token.py:/opt/harness/init-token.py:ro
+    profiles: [dynamic-agents, harness-engine, caipe-ui, caipe-ui-prod]
+
+  harness-engine:
+    image: ghcr.io/caipe-io/caipe-harness-engine:${HARNESS_ENGINE_IMAGE_TAG:-1.3.7-rc.7}
+    build:
+      context: .
+      dockerfile: ai_platform_engineering/harness_engine/build/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 128
+    command: ["/bin/sh", "/opt/harness/run-with-token.sh", "python", "-m", "harness_engine.main"]
+    volumes:
+      - harness_workspace:/workspace
+      - harness_token:/run/harness-engine:ro
+      - ./deploy/harness-engine/run-with-token.sh:/opt/harness/run-with-token.sh:ro
+    depends_on:
+      harness-token-init:
+        condition: service_completed_successfully
+    env_file: [.env]
+    environment:
+      HARNESS_ENGINE_INTERNAL_TOKEN: ${HARNESS_ENGINE_INTERNAL_TOKEN:-}
+      HARNESS_ENGINE_STORAGE_BACKEND: mongodb
+      HARNESS_ENGINE_MONGODB_URI: ${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/harness_engine?authSource=admin}
+      HARNESS_ENGINE_MONGODB_DATABASE: harness_engine
+      HARNESS_ENGINE_CLAUDE_SDK_PROFILES_JSON: ${HARNESS_ENGINE_CLAUDE_SDK_PROFILES_JSON:-{}}
+      HARNESS_ENGINE_AGENTCORE_RUNTIMES_JSON: ${HARNESS_ENGINE_AGENTCORE_RUNTIMES_JSON:-{}}
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    profiles: [dynamic-agents, harness-engine]
+
   dynamic-agents:
     build:
-      context: ./ai_platform_engineering/dynamic_agents
-      dockerfile: build/Dockerfile
+      context: .
+      dockerfile: ai_platform_engineering/dynamic_agents/build/Dockerfile
     image: ghcr.io/caipe-io/caipe-dynamic-agents:${IMAGE_TAG:-localtag}
     container_name: dynamic-agents
     ports: ["8100:8001"]
     volumes:
       # Mount source for hot reload in development
       - ./ai_platform_engineering/dynamic_agents/src:/app/dynamic_agents/src
+      - ./docs/docs:/app/help-docs:ro
       - ${HOME}/.aws:/home/app/.aws:ro
       # Spec 102 — PDP-unavailable fallback (no-op in dev).
       - ${RBAC_FALLBACK_FILE:-/dev/null}:/etc/keycloak/realm-config-extras.json:ro
@@ -1033,6 +1202,7 @@ services:
       - dynamic_agents_attachments:/var/lib/caipe-attachments
     env_file: [.env]
     environment:
+      - REMOTE_A2A_ALLOWED_HTTP_ORIGINS=${REMOTE_A2A_ALLOWED_HTTP_ORIGINS:-[]}
       # Dev-only: DEV_HOT_RELOAD toggles the existing DEBUG-driven uvicorn reload
       # on the bind-mounted source under /app/dynamic_agents/src. Default off.
       - DEBUG=${DEV_HOT_RELOAD:-false}
@@ -1093,7 +1263,7 @@ services:
       # Connections & Secrets credential exchange. Disabled by default; when
       # USE_IMPERSONATION_TOKENS=true, DA resolves MCP credential refs via the
       # server-to-server credential API instead of browser/session cookies.
-      - CAIPE_CREDENTIALS_ENABLED=${CAIPE_CREDENTIALS_ENABLED:-false}
+      - CAIPE_CREDENTIALS_ENABLED=${CAIPE_CREDENTIALS_ENABLED:-true}
       - CREDENTIAL_API_URL=${CREDENTIAL_API_URL:-http://caipe-ui:3000/api/credentials}
       - CAIPE_API_URL=${CAIPE_API_URL:-http://caipe-ui:3000}
       # Browser-reachable Grid URL for workflow run links returned by workflow tools.
@@ -1149,6 +1319,41 @@ services:
       - dynamic-agents
 
   ####################################################################################################
+  #                                     Scheduler Service                                           #
+  ####################################################################################################
+  caipe-scheduler:
+    image: ghcr.io/caipe-io/caipe-scheduler:${SCHEDULER_IMAGE_TAG:-1.1.1}
+    container_name: caipe-scheduler
+    env_file: [.env]
+    environment:
+      - SCHEDULER_BACKEND=${SCHEDULER_BACKEND:-local}
+      - SCHEDULER_SERVICE_TOKEN=${SCHEDULER_SERVICE_TOKEN:-caipe-scheduler-local-token}
+      - SCHEDULER_JWT_JWKS_URL=${SCHEDULER_JWT_JWKS_URL:-http://keycloak:7080/realms/caipe/protocol/openid-connect/certs}
+      - SCHEDULER_JWT_ISSUER=${SCHEDULER_JWT_ISSUER:-${OIDC_ISSUER:-http://localhost:7080/realms/caipe}}
+      - SCHEDULER_JWT_AUDIENCES=${SCHEDULER_JWT_AUDIENCES:-caipe-platform}
+      - MONGODB_URI=${MONGODB_URI:-mongodb://admin:changeme@caipe-mongodb:27017/caipe?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
+      - CAIPE_API_URL=${SCHEDULER_CAIPE_API_URL:-http://caipe-ui:3000}
+      - CAIPE_CHAT_PATH=/api/v1/chat/invoke
+      - SCHEDULER_INTERNAL_URL=http://caipe-scheduler:8080
+    depends_on:
+      caipe-mongodb:
+        condition: service_healthy
+        required: false
+      keycloak:
+        condition: service_started
+        required: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+    profiles:
+      - dynamic-agents
+
+  ####################################################################################################
   #                                    Autonomous Agents Service                                     #
   ####################################################################################################
   # Autonomous Agents - Standalone service that fires tasks (cron / interval / webhook) at the
@@ -1168,6 +1373,20 @@ services:
   #
   # Ports:
   #   - 8002: Autonomous Agents API (proxied via UI at /api/autonomous)
+  mcp-autonomous:
+    image: ghcr.io/caipe-io/mcp-autonomous:${IMAGE_TAG:-localtag}
+    build:
+      context: .
+      dockerfile: build/agents/Dockerfile.mcp
+      args:
+        AGENT_NAME: autonomous
+    environment:
+      - AUTONOMOUS_API_URL=http://caipe-ui:3000/api/autonomous
+      - MCP_MODE=streamable-http
+      - MCP_HOST=0.0.0.0
+      - MCP_PORT=8000
+    profiles: [mcp-autonomous]
+
   autonomous-agents:
     build:
       # Dockerfile itself lives at the repo root under build/
@@ -1175,7 +1394,8 @@ services:
       dockerfile: ../../build/Dockerfile.autonomous-agents
     image: ghcr.io/caipe-io/caipe-autonomous-agents:${IMAGE_TAG:-localtag}
     container_name: autonomous-agents
-    ports: ["8002:8002"]
+    # Caller headers are trusted only from the authenticated UI proxy.
+    # Keep the task-management API on the Compose network.
     env_file: [.env]
     environment:
       # Dynamic-agents runtime endpoint -- every autonomous task runs against a
@@ -1261,7 +1481,11 @@ services:
       - AWS_SHARED_CREDENTIALS_FILE=/home/app/.aws/credentials
       - LOG_LEVEL=${RAG_SERVER_LOG_LEVEL:-INFO}
       - RBAC_FALLBACK_CONFIG_PATH=${RBAC_FALLBACK_CONFIG_PATH:-}
-      - REDIS_URL=redis://rag-redis:6379/0
+      - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
+      - RAG_WRITES_PAUSED=${RAG_WRITES_PAUSED:-false}
+      - RAG_REDIS_MIGRATION_ENABLED=${RAG_REDIS_MIGRATION_ENABLED:-false}
+      - RAG_LEGACY_REDIS_URL=${RAG_LEGACY_REDIS_URL:-redis://rag-redis:6379/0}
       - NEO4J_ADDR=neo4j://neo4j:7687
       - NEO4J_ONTOLOGY_ADDR=neo4j://neo4j-ontology:7688
       - NEO4J_USERNAME=neo4j
@@ -1301,8 +1525,12 @@ services:
     restart: unless-stopped
     env_file: [.env]
     depends_on:
-      rag-redis:
-        condition: service_started
+      caipe-mongodb:
+        condition: service_healthy
+        required: false
+      caipe-documentdb:
+        condition: service_healthy
+        required: false
       milvus-standalone:
         condition: service_healthy
     profiles:
@@ -1311,18 +1539,22 @@ services:
 
   agent_ontology:
     build:
-      context: ./ai_platform_engineering/knowledge_bases/rag
-      dockerfile: ./build/Dockerfile.agent-ontology
+      context: .
+      dockerfile: ./ai_platform_engineering/knowledge_bases/rag/build/Dockerfile.agent-ontology
     image: ghcr.io/caipe-io/caipe-rag-agent-ontology:${IMAGE_TAG:-localtag}
     container_name: agent_ontology
     volumes:
-      - ./ai_platform_engineering/knowledge_bases/rag/agent_ontology/src/agent_ontology:/app/agent_ontology/src/agent_ontology
-      - ./ai_platform_engineering/knowledge_bases/rag/common/src/common:/app/common/src/common
+      - ./ai_platform_engineering/knowledge_bases/rag/agent_ontology/src/agent_ontology:/app/ai_platform_engineering/knowledge_bases/rag/agent_ontology/src/agent_ontology
+      - ./ai_platform_engineering/knowledge_bases/rag/common/src/common:/app/ai_platform_engineering/knowledge_bases/rag/common/src/common
+      - ./ai_platform_engineering/llm_wrapper/src/llm_wrapper:/app/ai_platform_engineering/llm_wrapper/src/llm_wrapper
     ports: ["8098:8098"]
     environment:
-      - PYTHONPATH=/app/common/src:/app/agent_ontology/src
+      - PYTHONPATH=/app/ai_platform_engineering/knowledge_bases/rag/common/src:/app/ai_platform_engineering/llm_wrapper/src:/app/ai_platform_engineering/knowledge_bases/rag/agent_ontology/src
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
-      - REDIS_URL=redis://rag-redis:6379/0
+      - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
+      - RAG_WRITES_PAUSED=${RAG_WRITES_PAUSED:-false}
+      - RAG_REDIS_MIGRATION_ENABLED=${RAG_REDIS_MIGRATION_ENABLED:-false}
       - NEO4J_ADDR=neo4j://neo4j:7687
       - NEO4J_ONTOLOGY_ADDR=neo4j://neo4j-ontology:7688
       - NEO4J_USERNAME=neo4j
@@ -1336,7 +1568,17 @@ services:
       - LANGFUSE_USER_ID=${LANGFUSE_USER_ID}
     env_file: [.env]
     restart: unless-stopped
-    depends_on: [rag-server, neo4j, rag-redis]
+    depends_on:
+      rag-server:
+        condition: service_started
+      neo4j:
+        condition: service_started
+      caipe-mongodb:
+        condition: service_healthy
+        required: false
+      caipe-documentdb:
+        condition: service_healthy
+        required: false
     profiles:
       - graph_rag
 
@@ -1356,7 +1598,10 @@ services:
       - PYTHONPATH=/app/common/src:/app/ingestors/src
       - INGESTOR_TYPE=webloader
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
-      - REDIS_URL=redis://rag-redis:6379/0
+      - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
+      - RAG_WRITES_PAUSED=${RAG_WRITES_PAUSED:-false}
+      - RAG_REDIS_MIGRATION_ENABLED=${RAG_REDIS_MIGRATION_ENABLED:-false}
       - RAG_SERVER_URL=${RAG_SERVER_URL:-http://rag-server:9446}
       - SYNC_INTERVAL=${WEBLOADER_CHECK_INTERVAL:-86400}
       - EXIT_AFTER_FIRST_SYNC=${EXIT_AFTER_FIRST_SYNC:-false}
@@ -1371,7 +1616,15 @@ services:
       - CAIPE_API_URL=${CAIPE_API_URL:-http://caipe-ui:3000}
     env_file: [.env]
     restart: unless-stopped
-    depends_on: [rag-server, rag-redis]
+    depends_on:
+      rag-server:
+        condition: service_started
+      caipe-mongodb:
+        condition: service_healthy
+        required: false
+      caipe-documentdb:
+        condition: service_healthy
+        required: false
     profiles:
       - web-ingestor
       - web_ingestor
@@ -1388,6 +1641,10 @@ services:
     environment:
       - PYTHONPATH=/app/common/src:/app/ingestors/src
       - INGESTOR_TYPE=backstage
+      - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
+      - RAG_WRITES_PAUSED=${RAG_WRITES_PAUSED:-false}
+      - RAG_REDIS_MIGRATION_ENABLED=${RAG_REDIS_MIGRATION_ENABLED:-false}
       - BACKSTAGE_URL=${BACKSTAGE_URL}
       - BACKSTAGE_API_TOKEN=${BACKSTAGE_API_TOKEN}
       - RAG_SERVER_URL=${RAG_SERVER_URL:-http://rag-server:9446}
@@ -1416,6 +1673,10 @@ services:
     environment:
       - PYTHONPATH=/app/common/src:/app/ingestors/src
       - INGESTOR_TYPE=aws
+      - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
+      - RAG_WRITES_PAUSED=${RAG_WRITES_PAUSED:-false}
+      - RAG_REDIS_MIGRATION_ENABLED=${RAG_REDIS_MIGRATION_ENABLED:-false}
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
       - AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN:-}
@@ -1450,6 +1711,8 @@ services:
     environment:
       - PYTHONPATH=/app/common/src:/app/ingestors/src
       - INGESTOR_TYPE=k8s
+      - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
       - CLUSTER_NAME=${CLUSTER_NAME}
       - KUBECONFIG=${KUBECONFIG:-/home/app/.kube/config}
       - KUBE_CONTEXT=${KUBE_CONTEXT:-}
@@ -1486,7 +1749,10 @@ services:
       - SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}
       - SLACK_BOT_NAME=${SLACK_BOT_NAME}
       - SLACK_WORKSPACE_URL=${SLACK_WORKSPACE_URL:-https://slack.com}
-      - REDIS_URL=redis://rag-redis:6379/0
+      - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
+      - RAG_WRITES_PAUSED=${RAG_WRITES_PAUSED:-false}
+      - RAG_REDIS_MIGRATION_ENABLED=${RAG_REDIS_MIGRATION_ENABLED:-false}
       - RAG_SERVER_URL=${RAG_SERVER_URL:-http://rag-server:9446}
       - SYNC_INTERVAL=${SYNC_INTERVAL:-86400}
       - INIT_DELAY_SECONDS=${INIT_DELAY_SECONDS:-0}
@@ -1495,7 +1761,15 @@ services:
       - MAX_DOCUMENTS_PER_INGEST=${MAX_DOCUMENTS_PER_INGEST:-1000}
     restart: unless-stopped
     env_file: [.env]
-    depends_on: [rag-server, rag-redis]
+    depends_on:
+      rag-server:
+        condition: service_started
+      caipe-mongodb:
+        condition: service_healthy
+        required: false
+      caipe-documentdb:
+        condition: service_healthy
+        required: false
     profiles:
       - slack-ingestor
 
@@ -1513,7 +1787,10 @@ services:
       - INGESTOR_TYPE=webex
       - WEBEX_ACCESS_TOKEN=${WEBEX_ACCESS_TOKEN}
       - WEBEX_BOT_NAME=${WEBEX_BOT_NAME}
-      - REDIS_URL=redis://rag-redis:6379/0
+      - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
+      - RAG_WRITES_PAUSED=${RAG_WRITES_PAUSED:-false}
+      - RAG_REDIS_MIGRATION_ENABLED=${RAG_REDIS_MIGRATION_ENABLED:-false}
       - RAG_SERVER_URL=${RAG_SERVER_URL:-http://rag-server:9446}
       - SYNC_INTERVAL=${SYNC_INTERVAL:-86400}
       - INIT_DELAY_SECONDS=${INIT_DELAY_SECONDS:-60}
@@ -1522,7 +1799,15 @@ services:
       - MAX_DOCUMENTS_PER_INGEST=${MAX_DOCUMENTS_PER_INGEST:-1000}
     restart: unless-stopped
     env_file: [.env]
-    depends_on: [rag-server, rag-redis]
+    depends_on:
+      rag-server:
+        condition: service_started
+      caipe-mongodb:
+        condition: service_healthy
+        required: false
+      caipe-documentdb:
+        condition: service_healthy
+        required: false
     profiles:
       - webex-ingestor
 
@@ -1538,6 +1823,10 @@ services:
     environment:
       - PYTHONPATH=/app/common/src:/app/ingestors/src
       - INGESTOR_TYPE=argocdv3
+      - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
+      - RAG_WRITES_PAUSED=${RAG_WRITES_PAUSED:-false}
+      - RAG_REDIS_MIGRATION_ENABLED=${RAG_REDIS_MIGRATION_ENABLED:-false}
       - SERVER_URL=${SERVER_URL}
       - ARGOCD_AUTH_TOKEN=${ARGOCD_AUTH_TOKEN}
       - ARGOCD_VERIFY_SSL=${ARGOCD_VERIFY_SSL:-true}
@@ -1565,6 +1854,10 @@ services:
     environment:
       - PYTHONPATH=/app/common/src:/app/ingestors/src
       - INGESTOR_TYPE=github
+      - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
+      - RAG_WRITES_PAUSED=${RAG_WRITES_PAUSED:-false}
+      - RAG_REDIS_MIGRATION_ENABLED=${RAG_REDIS_MIGRATION_ENABLED:-false}
       # Authentication: Use either PAT or GitHub App
       - GITHUB_TOKEN=${GITHUB_TOKEN:-}
       # GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, GITHUB_APP_INSTALLATION_ID for GitHub App auth
@@ -1601,7 +1894,8 @@ services:
       - JIRA_EMAIL=${JIRA_EMAIL}
       - ATLASSIAN_TOKEN=${ATLASSIAN_TOKEN}
       - JIRA_PAGE_SIZE=${JIRA_PAGE_SIZE:-100}
-      - REDIS_URL=redis://rag-redis:6379/0
+      - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
       - RAG_SERVER_URL=http://rag-server:9446
       - SYNC_INTERVAL=${SYNC_INTERVAL:-86400}
       - INIT_DELAY_SECONDS=${INIT_DELAY_SECONDS:-0}
@@ -1610,7 +1904,15 @@ services:
       - MAX_DOCUMENTS_PER_INGEST=${MAX_DOCUMENTS_PER_INGEST:-1000}
     restart: unless-stopped
     env_file: [.env]
-    depends_on: [rag-server, rag-redis]
+    depends_on:
+      rag-server:
+        condition: service_started
+      caipe-mongodb:
+        condition: service_healthy
+        required: false
+      caipe-documentdb:
+        condition: service_healthy
+        required: false
     profiles:
       - jira-ingestor
 
@@ -1634,11 +1936,22 @@ services:
       - CONFLUENCE_MAX_CONCURRENCY=${CONFLUENCE_MAX_CONCURRENCY:-5}
       - CONFLUENCE_MAX_INGESTION_TASKS=${CONFLUENCE_MAX_INGESTION_TASKS:-5}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
-      - REDIS_URL=redis://rag-redis:6379/0
+      - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
+      - RAG_WRITES_PAUSED=${RAG_WRITES_PAUSED:-false}
+      - RAG_REDIS_MIGRATION_ENABLED=${RAG_REDIS_MIGRATION_ENABLED:-false}
       - RAG_SERVER_URL=${RAG_SERVER_URL:-http://rag-server:9446}
     env_file: [.env]
     restart: unless-stopped
-    depends_on: [rag-server, rag-redis]
+    depends_on:
+      rag-server:
+        condition: service_started
+      caipe-mongodb:
+        condition: service_healthy
+        required: false
+      caipe-documentdb:
+        condition: service_healthy
+        required: false
     profiles:
       - confluence-ingestor
 
@@ -1654,6 +1967,8 @@ services:
     environment:
       - RAG_SERVER_URL=${RAG_SERVER_URL:-http://rag-server:9446}
       - INGESTOR_TYPE=dummy_structured_ingestor
+      - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
       - DUMMY_ENTITIES_FILE=/app/data/dummy_entities.json
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
     volumes:
@@ -1682,30 +1997,35 @@ services:
       - graph_rag
       - deps
 
-  rag-redis:
-    image: redis
-    container_name: rag-redis
-    volumes:
-      - rag_redis_data:/data
-    command: ["/bin/sh", "-c", "redis-server --save 60 1 --appendonly yes"]
-    ports: [":6379"]
-    restart: unless-stopped
-    profiles:
-      - rag
-      - graph_rag
 
   caipe-redis:
-    image: redis
+    image: redis:7.2-alpine
     container_name: caipe-redis
-    command:
-      - /bin/sh
-      - -c
-      - redis-server
+    command: [redis-server, --save, "60 1", --appendonly, "yes", --maxmemory, 512mb, --maxmemory-policy, allkeys-lru]
+    volumes:
+      - caipe_cache_data:/data
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 5
     restart: unless-stopped
     profiles:
       - deps
+      - caipe-cache
+
+  # The migration profile reuses the original RAG Redis volume.
+  rag-redis:
+    image: redis:7.2-alpine
+    container_name: rag-redis
+    volumes:
+      - rag_redis_data:/data
+    command: ["redis-server", "--save", "60", "1", "--appendonly", "yes"]
+    restart: unless-stopped
+    profiles:
+      - rag-legacy-migration
 
   milvus-standalone:
     image: milvusdb/milvus:v2.6.0
@@ -1753,7 +2073,7 @@ services:
       - deps
 
   milvus-minio:
-    image: quay.io/minio/minio:RELEASE.2024-05-28T17-19-04Z
+    image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
     container_name: milvus-minio
     environment:
       - MINIO_ACCESS_KEY=minioadmin
@@ -1827,7 +2147,7 @@ services:
         condition: service_healthy
       langfuse-clickhouse:
         condition: service_healthy
-    ports: ["3001:3000"]
+    ports: ["${LANGFUSE_PORT:-3001}:3000"]
     environment:
       - DATABASE_URL=postgresql://postgres:postgres@langfuse-postgres:5432/postgres
       - SALT=mysalt
@@ -1854,7 +2174,7 @@ services:
       - LANGFUSE_S3_MEDIA_UPLOAD_PREFIX=media/
       - REDIS_HOST=langfuse-redis
       - REDIS_AUTH=myredissecret
-      - NEXTAUTH_URL=http://localhost:3001
+      - NEXTAUTH_URL=http://localhost:${LANGFUSE_PORT:-3001}
       - NEXTAUTH_SECRET=mysecret
     profiles:
       - tracing
@@ -1882,8 +2202,10 @@ services:
       - tracing
 
   langfuse-minio:
-    image: quay.io/minio/minio
+    image: cgr.dev/chainguard/minio
     container_name: langfuse-minio
+    # Keep root: existing langfuse_minio_data volumes are root-owned.
+    user: "0:0"
     restart: always
     entrypoint: sh
     command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
@@ -1967,6 +2289,8 @@ services:
     env_file: [.env]
     ports: ["8030:3000"]  # Only used in HTTP mode (SLACK_INTEGRATION_BOT_MODE=http)
     environment:
+      - CAIPE_CACHE_REDIS_URL=${CAIPE_CACHE_REDIS_URL:-}
+      - SLACK_HARNESS_GATEWAY_ENABLED=${SLACK_HARNESS_GATEWAY_ENABLED:-false}
       # Force unbuffered stdio so loguru/print output reaches `docker logs`
       # in real time. Without this, Python block-buffers stderr when the fd
       # is a pipe (docker captures aren't a TTY), which means INFO lines
@@ -2006,7 +2330,7 @@ services:
       - SLACK_ADMIN_API_PORT=${SLACK_ADMIN_API_PORT:-3001}
       - SLACK_ADMIN_DEV_AUTH_ENABLED=${SLACK_ADMIN_DEV_AUTH_ENABLED:-false}
       - SLACK_ADMIN_DEV_TOKEN=${SLACK_ADMIN_DEV_TOKEN:-}
-      - SLACK_ADMIN_JWT_ISSUER=${SLACK_ADMIN_JWT_ISSUER:-http://localhost:7080/realms/caipe}
+      - SLACK_ADMIN_JWT_ISSUER=${SLACK_ADMIN_JWT_ISSUER:-${OIDC_ISSUER:-http://localhost:7080/realms/caipe}}
       - SLACK_ADMIN_JWKS_URL=${SLACK_ADMIN_JWKS_URL:-http://keycloak:7080/realms/caipe/protocol/openid-connect/certs}
       - SLACK_ADMIN_JWT_AUDIENCE=${SLACK_ADMIN_JWT_AUDIENCE:-caipe-slack-bot-admin}
       - SLACK_ADMIN_ALLOWED_CLIENT_IDS=${SLACK_ADMIN_ALLOWED_CLIENT_IDS:-caipe-ui}
@@ -2068,6 +2392,7 @@ services:
     env_file: [.env]
     ports: ["8032:3002"]
     environment:
+      - WEBEX_HARNESS_GATEWAY_ENABLED=${WEBEX_HARNESS_GATEWAY_ENABLED:-false}
       - DEV_HOT_RELOAD=${DEV_HOT_RELOAD:-false}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - WEBEX_INTEGRATION_BOT_ACCESS_TOKEN=${WEBEX_INTEGRATION_BOT_ACCESS_TOKEN:-}
@@ -2079,6 +2404,7 @@ services:
       - MONGODB_URI=${MONGODB_URI:-mongodb://${MONGODB_ROOT_USERNAME:-admin}:${MONGODB_ROOT_PASSWORD:-changeme}@caipe-mongodb:27017/${MONGODB_DATABASE:-caipe}?authSource=admin}
       - MONGODB_DATABASE=${MONGODB_DATABASE:-caipe}
       - WEBEX_AGENT_ROUTES_MODE=${WEBEX_AGENT_ROUTES_MODE:-db_prefer}
+      - WEBEX_FEEDBACK_HINT_ENABLED=${WEBEX_FEEDBACK_HINT_ENABLED:-false}
       - WEBEX_THREAD_CONTEXT_ENABLED=${WEBEX_THREAD_CONTEXT_ENABLED:-true}
       - WEBEX_THREAD_CONTEXT_MAX_MESSAGES=${WEBEX_THREAD_CONTEXT_MAX_MESSAGES:-10}
       - WEBEX_THREAD_CONTEXT_MAX_CHARS=${WEBEX_THREAD_CONTEXT_MAX_CHARS:-4000}
@@ -2172,7 +2498,7 @@ services:
       - rbac
 
   keycloak:
-    image: quay.io/keycloak/keycloak:26.3
+    image: quay.io/keycloak/keycloak:26.8.2
     container_name: keycloak
     environment:
       # Keycloak 26 requires hostname as a full URL when backchannel-dynamic
@@ -2189,6 +2515,7 @@ services:
       KEYCLOAK_ADMIN_PASSWORD: admin
       KC_HEALTH_ENABLED: "true"
       KC_LOG_LEVEL: info
+      KC_FEATURES: "${KEYCLOAK_FEATURES:-token-exchange,admin-fine-grained-authz:v1}"
       # Persist KC state in Postgres instead of the ephemeral embedded H2 DB.
       # Without this, every container recreate wipes users, roles, role
       # assignments, per-team client scopes, identity links, etc. — and
@@ -2206,7 +2533,7 @@ services:
     # `--import-realm` is still safe with a durable DB: KC only imports on
     # an empty realm, so subsequent boots become idempotent no-ops and your
     # runtime mutations (teams, role assignments, identity links) survive.
-    command: ["start-dev", "--import-realm", "--http-port", "7080", "--https-port", "7443", "--features=token-exchange,admin-fine-grained-authz:v1"]
+    command: ["start-dev", "--import-realm", "--http-port", "7080", "--https-port", "7443"]
     volumes:
       - ./charts/ai-platform-engineering/charts/keycloak/realm-config.json:/opt/keycloak/data/import/realm-config.json:ro
       - ./deploy/keycloak/themes/caipe:/opt/keycloak/themes/caipe:ro
@@ -2239,18 +2566,51 @@ services:
   # broker in Keycloak from IDP_* env vars (set in .env).
   # Skips silently when IDP_ISSUER is unset — local-only users + test
   # personas still work via direct Keycloak login.
+  keycloak-secondary-auth-profile:
+    image: ${KEYCLOAK_INIT_IMAGE:-caipe/keycloak-init:dev}
+    build:
+      context: .
+      dockerfile: build/Dockerfile.keycloak-init
+    entrypoint: ["/bin/sh", "/scripts/reconcile-secondary-auth.sh"]
+    volumes:
+      - ./charts/ai-platform-engineering/charts/keycloak/scripts/reconcile-secondary-auth.sh:/scripts/reconcile-secondary-auth.sh:ro
+    environment:
+      KC_URL: http://keycloak:7080
+      KC_REALM: caipe
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    profiles: [rbac]
+
   keycloak-init:
     image: ${KEYCLOAK_INIT_IMAGE:-caipe/keycloak-init:dev}
     build:
       context: .
       dockerfile: build/Dockerfile.keycloak-init
     container_name: keycloak-init
-    entrypoint: ["/bin/sh", "/scripts/init-idp.sh"]
+    # After seeding the realm, assign Keycloak's built-in kc-admin-api scope
+    # to caipe-platform. Keycloak 26.8+ rejects Admin API calls from
+    # client-credentials tokens that lack it. The Helm chart runs the same
+    # script in its admin-api-scopes Job.
+    entrypoint: ["/bin/sh", "-c", "/bin/sh /scripts/init-idp.sh && python3 /scripts/reconcile-admin-api.py"]
     volumes:
       - ./charts/ai-platform-engineering/charts/keycloak/scripts/init-idp.sh:/scripts/init-idp.sh:ro
+      - ./charts/ai-platform-engineering/charts/keycloak/scripts/reconcile-admin-api.py:/scripts/reconcile-admin-api.py:ro
+      - ./charts/ai-platform-engineering/charts/keycloak/scripts/mcp-dcr.sh:/scripts/mcp-dcr.sh:ro
+      - ./charts/ai-platform-engineering/charts/keycloak/scripts/reconcile-slack-directory.sh:/scripts/reconcile-slack-directory.sh:ro
     environment:
       KEYCLOAK_ADMIN: admin
       KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_URL: http://localhost:7080
+      KEYCLOAK_ADMIN_CLIENT_ID: ${KEYCLOAK_ADMIN_CLIENT_ID:-caipe-platform}
+      KEYCLOAK_ADMIN_CLIENT_SECRET: ${KEYCLOAK_ADMIN_CLIENT_SECRET:-}
+      KEYCLOAK_WEBEX_BOT_ADMIN_CLIENT_ID: ${KEYCLOAK_WEBEX_BOT_ADMIN_CLIENT_ID:-caipe-platform}
+      KEYCLOAK_WEBEX_BOT_ADMIN_CLIENT_SECRET: ${KEYCLOAK_WEBEX_BOT_ADMIN_CLIENT_SECRET:-caipe-platform-dev-secret}
+      KEYCLOAK_ADMIN_API_CLIENTS: '["caipe-platform"]'
+      MCP_DCR_ENABLED: ${MCP_DCR_ENABLED:-false}
+      MCP_DCR_RESOURCE_URL: ${MCP_DCR_RESOURCE_URL:-}
       IDP_ALIAS: ${IDP_ALIAS:-}
       IDP_DISPLAY_NAME: ${IDP_DISPLAY_NAME:-}
       IDP_ISSUER: ${IDP_ISSUER:-}
@@ -2262,6 +2622,7 @@ services:
       KEYCLOAK_FORCE_IDP_REDIRECT: ${KEYCLOAK_FORCE_IDP_REDIRECT:-false}
       KEYCLOAK_ADMIN_FRONTEND_URL: ${KEYCLOAK_ADMIN_FRONTEND_URL:-}
       CAIPE_UNSAFE_RBAC_BYPASS: ${CAIPE_UNSAFE_RBAC_BYPASS:-false}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-caipe-ui}
       SLACK_BOT_ADMIN_AUDIENCE: ${SLACK_BOT_ADMIN_AUDIENCE:-caipe-slack-bot-admin}
       KC_REALM: caipe
       # Spec 104: comma-separated emails that get the admin_user role and the
@@ -2294,6 +2655,7 @@ services:
     entrypoint: ["/bin/sh", "/scripts/init-token-exchange.sh"]
     volumes:
       - ./charts/ai-platform-engineering/charts/keycloak/scripts/init-token-exchange.sh:/scripts/init-token-exchange.sh:ro
+      - ./charts/ai-platform-engineering/charts/keycloak/scripts/mcp-dcr.sh:/scripts/mcp-dcr.sh:ro
     environment:
       KEYCLOAK_ADMIN: admin
       KEYCLOAK_ADMIN_PASSWORD: admin
@@ -2318,6 +2680,10 @@ services:
       # Need the OpenFGA store + model seeded before we can write the bot's
       # platform-settings grant tuple.
       openfga-init:
+        condition: service_completed_successfully
+      # Marks the user-profile reconcile job as a one-shot so that
+      # `docker compose up --wait` accepts its exit instead of failing.
+      keycloak-secondary-auth-profile:
         condition: service_completed_successfully
     restart: on-failure
     profiles:
@@ -2609,6 +2975,8 @@ services:
       - caipe-ui
 
 volumes:
+  harness_workspace:
+  harness_token:
   mongodb_data:
     driver: local
   mongodb_config:
@@ -2624,6 +2992,8 @@ volumes:
   langfuse_minio_data:
     driver: local
   langfuse_redis_data:
+    driver: local
+  caipe_cache_data:
     driver: local
   rag_redis_data:
     driver: local

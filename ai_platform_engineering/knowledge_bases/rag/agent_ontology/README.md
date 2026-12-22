@@ -12,7 +12,8 @@ uv sync
 
 # Set environment variables (see Configuration)
 export NEO4J_URI="bolt://localhost:7687"
-export REDIS_URL="redis://localhost:6379"
+export MONGODB_URI="mongodb://localhost:27017"
+export MONGODB_DATABASE="caipe"
 
 # Run the service
 source ./.venv/bin/activate 
@@ -28,7 +29,7 @@ LOG_LEVEL=DEBUG python src/agent_ontology/restapi.py
 | `NEO4J_URI` | - | Neo4j connection URI (bolt://host:port) |
 | `NEO4J_USER` | - | Neo4j username |
 | `NEO4J_PASSWORD` | - | Neo4j password |
-| `REDIS_URL` | `redis://localhost:6379` | Redis connection URL |
+| `MONGODB_URI` | `mongodb://localhost:27017` | MongoDB connection URL |
 
 ### Optional Configuration
 
@@ -45,10 +46,23 @@ LOG_LEVEL=DEBUG python src/agent_ontology/restapi.py
 
 ### LLM Configuration
 
-Requires LLM configuration via `cnoe-agent-utils`. Set one of:
+Set `LLM_PROVIDER` (for example, `openai` or `anthropic-claude`), the provider's model variable, and the matching provider credentials:
 - `OPENAI_API_KEY` - For OpenAI models
 - `ANTHROPIC_API_KEY` - For Anthropic Claude
 - Custom LLM provider environment variables
+
+| `LLM_PROVIDER` | Model variable |
+|---|---|
+| `openai` | `OPENAI_MODEL_NAME` |
+| `azure-openai` | `AZURE_OPENAI_DEPLOYMENT` |
+| `anthropic-claude` | `ANTHROPIC_MODEL_NAME` |
+| `aws-bedrock` | `AWS_BEDROCK_MODEL_ID` |
+| `google-gemini` | `GOOGLE_GEMINI_MODEL_NAME` (optional, defaults to `gemini-2.0-flash`) |
+| `gcp-vertexai` | `VERTEXAI_MODEL_NAME` |
+| `groq` | `GROQ_MODEL_NAME` |
+| `openai-compatible` | `OPENAI_COMPATIBLE_MODEL` |
+
+If processing or evaluation fails, the run raises an error without publishing the new version or cleaning up older ontology versions. A later run can retry regeneration after the underlying error is corrected.
 
 ## Connections
 
@@ -59,12 +73,12 @@ Requires LLM configuration via `cnoe-agent-utils`. Set one of:
 
 Default ports: 7687 (bolt), 7474 (http)
 
-### Redis
+### MongoDB
 
 - **Heuristics metrics**: Match counts, quality scores, examples
 - **Ontology version**: Current version tracking
 
-Default port: 6379
+Default port: 27017
 
 ## Background Processing
 
@@ -94,7 +108,7 @@ curl http://localhost:8098/v1/graph/ontology/agent/status
 |-----------|---------|
 | **HeuristicsProcessor** | Discovers candidate relations using BM25 fuzzy search |
 | **BM25SearchEngine** | In-memory search index with Bloom filter optimization |
-| **RelationCandidateManager** | Manages candidates across Redis (metrics) and Neo4j (structure) |
+| **RelationCandidateManager** | Manages candidates across MongoDB (metrics) and Neo4j (structure) |
 | **OntologyAgent** | Orchestrates processing and evaluation |
 | **AgentWorker** | Isolated LLM worker that evaluates relation candidates |
 
@@ -105,7 +119,7 @@ curl http://localhost:8098/v1/graph/ontology/agent/status
    └─> Build BM25 index + Bloom filter
    └─> Fuzzy search for candidate matches
    └─> Deep property matching for validation
-   └─> Store metrics in Redis
+   └─> Store metrics in MongoDB
 
 2. Evaluation
    └─> Group candidates by entity type pairs
@@ -263,19 +277,19 @@ After evaluation, accepted relations are applied to the data graph:
 ### Dual Storage Strategy
 
 **Why two databases?**
-- **Redis**: Fast KV store for frequently updated metrics
+- **MongoDB**: Durable atomic counters and bounded example documents
 - **Neo4j**: Graph structure for relationships and evaluations
 
 ```
 ┌─────────────────────────────────────────┐
 │         Relation Candidate               │
 ├──────────────────┬──────────────────────┤
-│  Redis           │  Neo4j               │
+│  MongoDB         │  Neo4j               │
 │  (Heuristics)    │  (Structure)         │
 └──────────────────┴──────────────────────┘
 ```
 
-### Redis Storage
+### MongoDB Storage
 
 **What's Stored:**
 - Match counts and quality sums
@@ -300,7 +314,7 @@ Each processing run creates a **new version** (UUID):
 - New heuristics computed for new version
 - Evaluations compared against previous version
 - If better, promote new version
-- Clean up old versions (Redis + Neo4j)
+- Clean up old versions (MongoDB + Neo4j)
 
 **Version Lifecycle:**
 ```

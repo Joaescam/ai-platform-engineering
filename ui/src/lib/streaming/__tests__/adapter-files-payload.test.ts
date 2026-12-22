@@ -9,22 +9,16 @@
  * `test_sse_client.py::TestStreamChatPayload`.
  */
 
+import { ASSISTANT_MESSAGE_ID_HEADER, ASSISTANT_TURN_ID_HEADER } from "@/lib/agentic-apps/request-headers";
 import type { StreamCallbacks, StreamParams } from "../callbacks";
 import { AGUIStreamAdapter } from "../clients/browser-agui-consumer";
 import { CustomStreamAdapter } from "../clients/browser-custom-consumer";
 
 const mockFetch = jest.fn();
 
-/** A 200 response with an immediately-closed body so _stream resolves fast. */
-function emptySSEResponse(): Response {
-  return new Response(
-    new ReadableStream<Uint8Array>({
-      pull(controller) {
-        controller.close();
-      },
-    }),
-    { status: 200 },
-  );
+/** A valid terminal frame for the selected protocol. */
+function terminalSSEResponse(protocol: string): Response {
+  return new Response(protocol === "agui" ? 'event: RUN_FINISHED\ndata: {"outcome":"success"}\n\n' : 'event: done\ndata: {}\n\n', { status: 200 });
 }
 
 function noopCallbacks(): StreamCallbacks {
@@ -40,7 +34,6 @@ beforeAll(() => {
 
 beforeEach(() => {
   jest.clearAllMocks();
-  mockFetch.mockResolvedValue(emptySSEResponse());
 });
 
 afterAll(() => {
@@ -56,6 +49,7 @@ describe.each([
   ["AG-UI", () => new AGUIStreamAdapter(), "agui"],
   ["custom", () => new CustomStreamAdapter(), "custom"],
 ])("%s adapter streamMessage files payload", (_label, makeAdapter, protocol) => {
+  beforeEach(() => mockFetch.mockResolvedValue(terminalSSEResponse(protocol)));
   const base: StreamParams = {
     message: "hi",
     conversationId: "conv-1",
@@ -90,4 +84,16 @@ describe.each([
     );
     expect(sentBody().turn_id).toBe("turn-1");
   });
+});
+
+it.each(["streamMessage", "resumeStream"] as const)("sends the host reply IDs in AG-UI %s headers", async (operation) => {
+  mockFetch.mockResolvedValue(terminalSSEResponse("agui"));
+  await new AGUIStreamAdapter()[operation]({
+    conversationId: "example-conversation", agentId: "example-agent",
+    message: "Example question", resumeData: "{}", turnId: "example-turn", assistantMessageId: "example-reply",
+  }, noopCallbacks());
+  const headers = new Headers(mockFetch.mock.calls[0][1].headers);
+  expect(headers.get(ASSISTANT_MESSAGE_ID_HEADER)).toBe("example-reply");
+  expect(headers.get(ASSISTANT_TURN_ID_HEADER)).toBe("example-turn");
+  expect(sentBody()).not.toHaveProperty("assistant_message_id");
 });

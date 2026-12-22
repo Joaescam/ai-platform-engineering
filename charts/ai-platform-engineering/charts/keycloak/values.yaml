@@ -2,8 +2,26 @@ replicaCount: 1
 
 image:
   repository: quay.io/keycloak/keycloak
-  tag: "26.3"
+  tag: "26.8.2"
   pullPolicy: IfNotPresent
+
+# Anonymous MCP OAuth client registration is an operator decision. Enabling it
+# requires Keycloak 26.8+ resource indicators and the public MCP resource URL.
+mcpDcr:
+  enabled: false
+  resourceUrl: ""
+  resourceClientId: "caipe-mcp-dcr"
+  # Include every additional first-party client that needs the platform API
+  # audience before enabling DCR. Missing optional built-in clients are skipped.
+  platformClientIds:
+    - caipe-ui
+    - caipe-cli
+    - caipe-platform
+    - caipe-slack-bot
+    - caipe-webex-bot
+    - caipe-scheduler-runner
+    - caipe-webex-bot-admin
+    - caipe-rag-ingestor
 
 # Init container image used by post-install Jobs (init-idp + init-token-exchange).
 #
@@ -285,6 +303,8 @@ idp:
 # init-idp post-install hook still performs the first full configuration pass.
 authReconcile:
   enabled: true
+  # -- Admin API service clients that need the built-in kc-admin-api default scope.
+  adminApiClients: [caipe-platform]
   hook:
     # Argo CD hook semantics. Downstream GitOps installs can set these to match
     # their sync strategy while keeping the job chart-owned.
@@ -363,8 +383,9 @@ webexTokenExchange:
       property: ""
 
 # ---------- Token exchange for the scheduler runner (RFC 8693 / impersonation) ----------
-# Mirrors tokenExchange above. Used by the BFF to mint a schedule owner's bearer
-# for cron fires. The generated Secret key is KC_SCHEDULER_CLIENT_SECRET.
+# Mirrors tokenExchange above. Used by scheduled and autonomous runners to mint
+# an owner's bearer for unattended execution. The generated Secret key is
+# KC_SCHEDULER_CLIENT_SECRET.
 # When `enabled` is omitted, inherits tokenExchange.enabled.
 schedulerTokenExchange:
   enabled: true
@@ -425,6 +446,10 @@ service:
 ingress:
   enabled: false
   className: ""
+  # -- With F5 NGINX Ingress Controller, set `nginx.org/use-cluster-ip: "true"`
+  # if OIDC discovery or signing-key requests return HTTP 502 while the Keycloak
+  # Service is healthy. This routes requests through the Service's ClusterIP.
+  # For the parent chart, set this under `keycloak.ingress.annotations`.
   annotations: {}
   hosts:
     - host: idp.local
@@ -571,3 +596,11 @@ affinity: {}
 
 volumes: []
 volumeMounts: []
+
+# PodDisruptionBudget: prevents simultaneous eviction of all replicas during voluntary disruptions.
+# Enable in production; leave disabled for local/single-node environments.
+podDisruptionBudget:
+  enabled: false
+  maxUnavailable: 1
+  # minAvailable: 1  # alternative: require at least N pods available (multi-replica only)
+  annotations: {}

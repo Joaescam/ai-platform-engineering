@@ -1,8 +1,11 @@
 "use client";
 
+import { FEEDBACK_SEVERITIES, SERVICE_DESK_DETAILS, boundedContextUrl, describeFeedbackBrowser, missingServiceDeskDetails, type FeedbackSeverity } from "@/lib/feedback-features";
 import { getErrorMessage } from "@/lib/error-utils";
 
 import { Button } from "@/components/ui/button";
+import { MultiSelect } from "@/components/ui/multi-select";
+import { Select } from "@/components/ui/select";
 import {
 Dialog,
 DialogContent,
@@ -10,11 +13,15 @@ DialogDescription,
 DialogHeader,
 DialogTitle,
 } from "@/components/ui/dialog";
-import { getConfig } from "@/lib/config";
 import {
 createTicketViaAgent,
+fetchFeedbackOptions,
+fetchFeedbackComponents,
+type FeedbackComponent,
+type FeedbackOptions,
 type FeedbackContext,
 type TicketResult,
+type TicketRequest,
 } from "@/lib/ticket-client";
 import { AnimatePresence,motion } from "framer-motion";
 import Image from "next/image";
@@ -25,6 +32,7 @@ ChevronDown,
 ChevronUp,
 Copy,
 ExternalLink,
+GitBranch,
 Loader2,
 Monitor,
 RefreshCw,
@@ -34,9 +42,27 @@ Upload,
 X
 } from "lucide-react";
 import { useSession } from "next-auth/react";
-import { usePathname } from "next/navigation";
 import React,{ useCallback,useEffect,useId,useRef,useState } from "react";
 import { createPortal } from "react-dom";
+
+const REPORT_FIELDS = {
+  Bug: [
+    { key: "steps", label: "Steps to reproduce", required: true, placeholder: "1. Open the page\n2. Click ...\n3. ..." },
+    { key: "expected", label: "What I expected", required: false, placeholder: "What should have happened" },
+    { key: "actual", label: "What happened instead", required: false, placeholder: "What happened instead" },
+  ],
+  Enhancement: [
+    { key: "goal", label: "What I am trying to do", required: true, placeholder: "What you want to get done" },
+    { key: "today", label: "How I do it today", required: false, placeholder: "Your current workaround, if any" },
+    { key: "who", label: "Who else needs this", required: false, placeholder: "Who would benefit" },
+  ],
+} as const;
+const FIELD_CLASS = "w-full px-3 py-2 text-sm bg-muted/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50";
+const REQUIRED_FIELD_CLASS = "w-full px-3 py-2 text-sm bg-muted/50 border border-foreground/40 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50";
+const OPTIONAL_FIELD_CLASS = "w-full px-3 py-2 text-sm bg-background/40 border border-dashed border-muted-foreground/40 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50";
+const REQUIRED_SELECT_CLASS = "border-foreground/40";
+const OPTIONAL_SELECT_CLASS = "border-dashed border-muted-foreground/40 bg-background/40";
+const Required = () => <> <span className="text-destructive">*</span></>;
 
 type DialogStatus = "idle" | "submitting" | "success" | "error";
 
@@ -45,6 +71,15 @@ interface ReportProblemDialogProps {
   onOpenChange: (open: boolean) => void;
   /** Pre-populated feedback context for the combo flow */
   feedbackContext?: FeedbackContext;
+  /** Record response feedback on an explicit submission, before creating its report. */
+  onBeforeSubmit?: (request: TicketRequest) => Promise<FeedbackContext>;
+  /** Optional visible chat excerpt; sent only after the reporter opts in. */
+  chatContext?: string;
+  conversationId?: string;
+  /** Select the calling app through the authorized component registry. */
+  initialComponentId?: string | null;
+  initialFeature?: string;
+  appContext?: Record<string, string>;
 }
 
 interface ImageCaptureConstructor {
@@ -53,36 +88,138 @@ interface ImageCaptureConstructor {
   };
 }
 
+/** Recovery always describes the submitted payload, including its original classification. */
+function requestRecoveryDescription(request: TicketRequest): string {
+  if (request.requestType !== "service-desk" || !request.serviceDesk) return request.description;
+  const details = request.serviceDesk;
+  return [
+    request.title, request.description,
+    `Areas of impact: ${details.areas.join(", ")}`,
+    `Severity: ${details.severity}`,
+    `Type: ${details.type}`,
+    ...(details.details ?? []).map(detail => `${detail.area} — ${detail.label}: ${detail.value}`),
+  ].filter(Boolean).join("\n\n");
+}
+
 export function ReportProblemDialog({
   open,
   onOpenChange,
   feedbackContext,
+  onBeforeSubmit,
+  chatContext,
+  conversationId,
+  initialComponentId,
+  initialFeature,
+  appContext,
 }: ReportProblemDialogProps) {
   const { data: session } = useSession();
-  const pathname = usePathname();
 
-  const [description, setDescription] = useState("");
+  const [issueType, setIssueType] = useState<"Bug" | "Enhancement">("Bug");
+  const [requestMode, setRequestMode] = useState<"feedback" | "service-desk">("feedback");
+  const [sdAreas, setSdAreas] = useState<string[]>([]);
+  const [sdDetails, setSdDetails] = useState<Record<string, string>>({});
+  const [sdSeverity, setSdSeverity] = useState("");
+  const [sdType, setSdType] = useState("");
+  const [sdDescription, setSdDescription] = useState("");
+  const [title, setTitle] = useState("");
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [options, setOptions] = useState<FeedbackOptions | null>(null);
+  const [components, setComponents] = useState<FeedbackComponent[]>([]);
+  const [componentId, setComponentId] = useState<string | null | undefined>(undefined);
+  const [registryAttempt, setRegistryAttempt] = useState(0);
+  const [optionsError, setOptionsError] = useState("");
+  const [optionsAttempt, setOptionsAttempt] = useState(0);
+  const [feature, setFeature] = useState<string>("Other");
+  const [relatedUrl, setRelatedUrl] = useState("");
+  const fieldId = useId();
+  const fields = REPORT_FIELDS[issueType];
+  const validRelatedUrl = !relatedUrl.trim() || (() => {
+    try { return ["http:", "https:"].includes(new URL(relatedUrl.trim()).protocol); }
+    catch { return false; }
+  })();
+  const sections = fields.flatMap(field => values[field.key]?.trim() ? [{ label: field.label, value: values[field.key].trim() }] : []);
+
+  const [severity, setSeverity] = useState<FeedbackSeverity>();
+  const [includeChatContext, setIncludeChatContext] = useState(false);
+  const [chatContextDraft, setChatContextDraft] = useState("");
   const [status, setStatus] = useState<DialogStatus>("idle");
   const [ticketResult, setTicketResult] = useState<TicketResult | null>(null);
   const [errorMessage, setErrorMessage] = useState("");
   const [debugLog, setDebugLog] = useState<string[]>([]);
   const [showDebug, setShowDebug] = useState(false);
   const [screenshotDataUrl, setScreenshotDataUrl] = useState<string | null>(null);
+  const canOfferServiceDesk = Boolean(options?.serviceDesk) && !feedbackContext && !onBeforeSubmit;
+  const isServiceDesk = requestMode === "service-desk" && canOfferServiceDesk;
+  const unavailable = options?.feedbackEnabled === false && !canOfferServiceDesk;
+  const sdOptions = options?.serviceDesk;
+  const sdSeverityValue = sdSeverity || (sdOptions?.severities.includes("Medium") ? "Medium" : sdOptions?.severities[0] ?? "");
+  const sdTypeValue = sdType || (sdOptions?.types.includes("Ticket") ? "Ticket" : sdOptions?.types[0] ?? "");
+  const missingDetails = missingServiceDeskDetails(sdAreas, (area, label) => sdDetails[`${area}|${label}`]);
+  const canSubmit = isServiceDesk ? Boolean(title.trim() && sdDescription.trim()) && sdAreas.length > 0 && missingDetails.length === 0 : Boolean(options) && options?.feedbackEnabled !== false && (!screenshotDataUrl || options?.screenshotsEnabled !== false) && Boolean(title.trim()) && fields.every(field => !field.required || values[field.key]?.trim()) && validRelatedUrl;
   const [isCapturing, setIsCapturing] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const submittedAttemptRef = useRef<{
+    request: TicketRequest;
+    prepare?: ReportProblemDialogProps["onBeforeSubmit"];
+  } | null>(null);
   const debugEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const fileInputId = useId();
 
-  const provider = getConfig("ticketProvider");
-  const providerLabel = provider === "jira" ? "Jira" : provider === "github" ? "GitHub" : "";
+  const reportDescription = [
+    title.trim(),
+    ...sections.map(section => `${section.label}:\n${section.value}`),
+    feedbackContext && `Feedback: ${feedbackContext.reason}`,
+    feedbackContext?.additionalFeedback,
+    severity && `Impact: ${severity}`,
+    options && `Component: ${options.label}`,
+    `Feature: ${feature}`,
+    relatedUrl.trim() && `Link: ${relatedUrl.trim()}`,
+  ].filter(Boolean).join("\n\n");
 
   const contextUrl =
     typeof window !== "undefined"
-      ? `${window.location.origin}${pathname}`
+      ? window.location.href
       : "";
+
+  useEffect(() => {
+    if (options && !isServiceDesk) setTitle(current => current.slice(0, 60));
+  }, [options, isServiceDesk]);
+
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setComponents([]);
+    setComponentId(undefined);
+    setOptions(null);
+    setOptionsError("");
+    void fetchFeedbackComponents(contextUrl, conversationId, controller.signal, initialComponentId).then(data => {
+      if (controller.signal.aborted) return;
+      setComponents(data.components);
+      setComponentId(data.appId);
+    }).catch(error => {
+      if (!controller.signal.aborted) setOptionsError(error instanceof Error ? error.message : "Could not load feedback components");
+    });
+    return () => controller.abort();
+  }, [open, contextUrl, conversationId, registryAttempt, initialComponentId]);
+
+  useEffect(() => {
+    if (!open || !components.length || componentId === undefined) return;
+    const controller = new AbortController();
+    setOptions(null);
+    setOptionsError("");
+    void fetchFeedbackOptions(contextUrl, conversationId, controller.signal, componentId).then(data => {
+      if (controller.signal.aborted) return;
+      setOptions(data);
+      setFeature(componentId === initialComponentId && initialFeature && data.features.includes(initialFeature)
+        ? initialFeature : data.features.includes("Other") ? "Other" : data.features[0]);
+    }).catch(error => {
+      if (!controller.signal.aborted) setOptionsError(error instanceof Error ? error.message : "Could not load feedback categories");
+    });
+    return () => controller.abort();
+  }, [open, components.length, componentId, contextUrl, conversationId, optionsAttempt, initialComponentId, initialFeature]);
 
   useEffect(() => {
     if (showDebug && debugEndRef.current) {
@@ -91,7 +228,23 @@ export function ReportProblemDialog({
   }, [debugLog, showDebug]);
 
   const resetState = useCallback(() => {
-    setDescription("");
+    setIssueType("Bug");
+    setRequestMode("feedback");
+    setSdAreas([]);
+    setSdDetails({});
+    setSdSeverity("");
+    setSdType("");
+    setSdDescription("");
+    setComponents([]);
+    setComponentId(undefined);
+    setOptions(null);
+    setFeature("Other");
+    setTitle("");
+    setValues({});
+    setRelatedUrl("");
+    setSeverity(undefined);
+    setIncludeChatContext(false);
+    setChatContextDraft("");
     setStatus("idle");
     setTicketResult(null);
     setErrorMessage("");
@@ -101,6 +254,7 @@ export function ReportProblemDialog({
     setIsCapturing(false);
     setLightboxOpen(false);
     abortControllerRef.current = null;
+    submittedAttemptRef.current = null;
   }, []);
 
   // Capture the tab using getDisplayMedia (browser screen share picker),
@@ -186,8 +340,9 @@ export function ReportProblemDialog({
     ]);
   }, []);
 
-  const handleSubmit = useCallback(async () => {
-    if (!description.trim() && !feedbackContext) return;
+  const handleSubmit = useCallback(async (retry = false) => {
+    const previousAttempt = retry ? submittedAttemptRef.current : null;
+    if ((!previousAttempt && !canSubmit) || abortControllerRef.current) return;
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -198,23 +353,58 @@ export function ReportProblemDialog({
     setTicketResult(null);
 
     const userEmail = session?.user?.email || "unknown";
+    const requestContextUrl = boundedContextUrl(contextUrl);
 
-    appendLog(`Creating ${providerLabel} ticket...`);
+    appendLog("Submitting feedback...");
     appendLog(`Reporter: ${userEmail}`);
-    appendLog(`Context: ${contextUrl}`);
 
     try {
-      const result = await createTicketViaAgent({
-        request: {
-          description: feedbackContext
-            ? `${feedbackContext.reason}: ${feedbackContext.additionalFeedback || description || "(no additional details)"}`
-            : description,
-          userEmail,
-          contextUrl,
-          feedbackContext,
-          screenshotDataUrl: screenshotDataUrl ?? undefined,
+      const request: TicketRequest = previousAttempt?.request ?? (isServiceDesk ? {
+        requestType: "service-desk",
+        description: sdDescription.trim(),
+        title: title.trim(),
+        serviceDesk: {
+          areas: sdAreas,
+          severity: sdSeverityValue,
+          type: sdTypeValue,
+          details: sdAreas.flatMap(area => (SERVICE_DESK_DETAILS[area] ?? []).flatMap(field => {
+            const value = sdDetails[`${area}|${field.label}`]?.trim();
+            return value ? [{ area, label: field.label, value }] : [];
+          })),
         },
-        accessToken: session?.accessToken,
+        source: "header",
+        userEmail,
+        contextUrl: requestContextUrl,
+        componentId: null,
+      } : {
+        description: reportDescription,
+        title: title.trim(),
+        issueType,
+        feature,
+        severity,
+        sections,
+        relatedUrl: relatedUrl.trim() || undefined,
+        browser: describeFeedbackBrowser(navigator.userAgent),
+        source: onBeforeSubmit || conversationId || feedbackContext ? "chat-feedback" : initialComponentId ? "app" : "header",
+        appContext: options?.appId === initialComponentId ? appContext : undefined,
+        userEmail,
+        contextUrl: requestContextUrl,
+        conversationId,
+        componentId: options?.appId,
+        feedbackContext,
+        screenshotDataUrl: screenshotDataUrl ?? undefined,
+        ...(includeChatContext && chatContext && chatContextDraft.trim()
+          ? { chatContext: chatContextDraft.trim() } : {}),
+      });
+      const attempt = previousAttempt ?? { request, prepare: onBeforeSubmit };
+      submittedAttemptRef.current = attempt;
+      appendLog(`Context: ${attempt.request.contextUrl}`);
+      const submittedContext = await attempt.prepare?.(attempt.request);
+      if (controller.signal.aborted) return;
+      attempt.request = { ...attempt.request, feedbackContext: submittedContext ?? attempt.request.feedbackContext };
+      attempt.prepare = undefined;
+      const result = await createTicketViaAgent({
+        request: attempt.request,
         signal: controller.signal,
         onEvent: (_event, logLine) => {
           appendLog(logLine);
@@ -235,21 +425,45 @@ export function ReportProblemDialog({
       }
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || controller.signal.aborted) {
-        appendLog("Cancelled by user.");
-        resetState();
+        if (abortControllerRef.current === controller) {
+          appendLog("Cancelled by user.");
+          resetState();
+        }
         return;
       }
       appendLog(`Error: ${getErrorMessage(err, "") || "Unknown error"}`);
       setErrorMessage(getErrorMessage(err, "") || "Failed to create ticket");
       setStatus("error");
+    } finally {
+      if (abortControllerRef.current === controller) abortControllerRef.current = null;
     }
   }, [
-    description,
+    canSubmit,
+    isServiceDesk,
+    sdAreas,
+    sdDetails,
+    sdSeverityValue,
+    sdTypeValue,
+    sdDescription,
+    options,
+    reportDescription,
+    title,
+    issueType,
+    feature,
+    severity,
+    sections,
+    relatedUrl,
+    appContext,
+    initialComponentId,
     feedbackContext,
+    onBeforeSubmit,
     session,
     contextUrl,
-    providerLabel,
+    conversationId,
     screenshotDataUrl,
+    includeChatContext,
+    chatContext,
+    chatContextDraft,
     appendLog,
     resetState,
   ]);
@@ -260,27 +474,25 @@ export function ReportProblemDialog({
   }, [resetState]);
 
   const handleCopyDescription = useCallback(() => {
-    const text = feedbackContext
-      ? `${feedbackContext.reason}: ${feedbackContext.additionalFeedback || description}`
-      : description;
-    navigator.clipboard.writeText(text);
-  }, [description, feedbackContext]);
+    const attempt = submittedAttemptRef.current;
+    if (attempt) navigator.clipboard.writeText(requestRecoveryDescription(attempt.request));
+  }, []);
 
   return (
     <>
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-w-md overflow-hidden">
+      <DialogContent className="w-[calc(100vw-2rem)] max-w-3xl max-h-[90dvh] gap-3 overflow-y-auto p-5 sm:p-6">
         <DialogHeader>
           <DialogTitle>
             {status === "success"
               ? "Ticket Created"
               : status === "error"
                 ? "Something Went Wrong"
-                : `Report a Problem${providerLabel ? ` via ${providerLabel}` : ""}`}
+                : "Provide Feedback"}
           </DialogTitle>
           <DialogDescription>
             {status === "idle" &&
-              "Describe the issue briefly. A ticket will be created and assigned to the team."}
+              (isServiceDesk ? "Tell us what you need. Fields marked * are required." : "Tell us what happened. Fields marked * are required.")}
             {status === "submitting" && "Creating your ticket..."}
             {status === "success" && "Your ticket has been created successfully."}
             {status === "error" && "We couldn't create the ticket. You can retry or copy your description."}
@@ -289,9 +501,55 @@ export function ReportProblemDialog({
 
         {/* Idle: input form */}
         {status === "idle" && (
-          <div className="space-y-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-x-4">
+            <div className="flex min-w-0 flex-col gap-3 sm:col-span-2 sm:flex-row sm:items-center sm:gap-4">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <label htmlFor={`${fieldId}-component`} className="shrink-0 text-xs font-medium text-muted-foreground">Component *</label>
+                <Select id={`${fieldId}-component`} required disabled={!components.length} className={`min-w-0 flex-1${isServiceDesk ? ` ${REQUIRED_SELECT_CLASS}` : ""}`}
+                  value={componentId === undefined ? "" : componentId === null ? "platform" : `app:${componentId}`}
+                  onChange={event => {
+                    const next = event.target.value === "platform" ? null : event.target.value.slice(4);
+                    if (next !== componentId) {
+                      setOptions(null);
+                      setRequestMode("feedback");
+                      setFeature("Other");
+                      setComponentId(next);
+                    }
+                  }}>
+                  {!components.length && <option value="">{optionsError ? "Components unavailable" : "Loading components…"}</option>}
+                  {components.map(item => <option key={item.appId === null ? "platform" : `app:${item.appId}`}
+                    value={item.appId === null ? "platform" : `app:${item.appId}`}>{item.label}</option>)}
+                </Select>
+              </div>
+              {!isServiceDesk && !unavailable && <div className="flex min-w-0 flex-1 items-center gap-2">
+                <label htmlFor={`${fieldId}-feature`} className="shrink-0 text-xs font-medium text-muted-foreground">Feature</label>
+                <Select id={`${fieldId}-feature`} value={feature} disabled={!options} className="min-w-0 flex-1" onChange={event => setFeature(event.target.value)}>
+                  {!options && <option value="Other">{optionsError ? "Categories unavailable" : "Loading categories…"}</option>}
+                  {options?.features.map(item => <option key={item} value={item}>{item}</option>)}
+                </Select>
+              </div>}
+            </div>
+
+            {unavailable && (
+              <>
+                <div role="alert" className="rounded-md border border-border bg-muted/50 px-3 py-2 text-sm sm:col-span-2">
+                  Request help is unavailable for this component.
+                </div>
+                <Button className="w-full sm:col-span-2" onClick={() => handleOpenChange(false)}>Close</Button>
+              </>
+            )}
+            {!unavailable && (<>
+            {(isServiceDesk ? options?.serviceDesk : options?.destination) && (
+              <p className="flex items-center gap-2 text-xs text-muted-foreground sm:col-span-2">
+                <GitBranch aria-hidden="true" className="h-4 w-4 shrink-0" />
+                <span className="break-all">{isServiceDesk ? `→ GitHub issue in ${options?.serviceDesk?.repository}` : options?.destination?.provider === "github"
+                  ? `→ GitHub issue in ${options.destination.repository}`
+                  : `→ Jira issue in ${options?.destination?.provider === "jira" ? options.destination.project : ""}`}</span>
+              </p>
+            )}
+
             {feedbackContext && (
-              <div className="rounded-md bg-muted/50 border border-border/50 px-3 py-2 text-xs text-muted-foreground">
+              <div className="rounded-md bg-muted/50 border border-border/50 px-3 py-2 text-xs text-muted-foreground sm:col-span-2">
                 <span className="font-medium">Feedback:</span>{" "}
                 {feedbackContext.feedbackType === "dislike" ? "👎" : "👍"}{" "}
                 {feedbackContext.reason}
@@ -301,17 +559,151 @@ export function ReportProblemDialog({
               </div>
             )}
 
-            <textarea
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder={
-                feedbackContext
-                  ? "Add more details for the ticket (optional)"
-                  : "What went wrong? Be as specific as you can."
-              }
-              className="w-full h-24 px-3 py-2 text-sm bg-muted/50 border border-border rounded-lg resize-none focus:outline-none focus:ring-2 focus:ring-primary/50"
-              autoFocus
-            />
+            <fieldset className="space-y-1 sm:col-span-2">
+              <legend className="text-xs font-medium text-muted-foreground">Type *</legend>
+              <div className="flex flex-wrap gap-1.5">
+                {(["Bug", "Enhancement"] as const).map(type => (
+                  <button key={type} type="button" disabled={options?.feedbackEnabled === false} aria-pressed={!isServiceDesk && issueType === type}
+                    onClick={() => { setIssueType(type); setRequestMode("feedback"); }}
+                    className={`rounded-full px-3 py-1 text-xs font-medium transition-all ${!isServiceDesk && issueType === type ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground hover:bg-muted/80"}`}>
+                    {type}
+                  </button>
+                ))}
+                {canOfferServiceDesk && (
+                  <button type="button" aria-pressed={isServiceDesk} onClick={() => setRequestMode("service-desk")}
+                    className={`rounded-full px-3 py-1 text-xs font-medium transition-all ${isServiceDesk ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground hover:bg-muted/80"}`}>
+                    Request help
+                  </button>
+                )}
+              </div>
+            </fieldset>
+            {optionsError && <div role="alert" className="text-xs text-destructive sm:col-span-2">{optionsError} <button type="button" className="underline" onClick={() => components.length ? setOptionsAttempt(value => value + 1) : setRegistryAttempt(value => value + 1)}>Retry categories</button></div>}
+
+            <div className="space-y-1 sm:col-span-2">
+              <div className="flex items-baseline justify-between text-xs text-muted-foreground">
+                <label htmlFor={`${fieldId}-title`} className="font-medium">{isServiceDesk ? <>Ticket title<Required /></> : "Short title *"}</label>
+                <span>{title.length}/{isServiceDesk ? 120 : 60}</span>
+              </div>
+              <input id={`${fieldId}-title`} value={title} onChange={event => setTitle(event.target.value)}
+                maxLength={isServiceDesk ? 120 : 60} required autoFocus placeholder={isServiceDesk ? "What do you need?" : "One line that names the problem"} className={isServiceDesk ? REQUIRED_FIELD_CLASS : FIELD_CLASS} />
+            </div>
+            {isServiceDesk && (<>
+              <div className="space-y-1 sm:col-span-2">
+                <label htmlFor={`${fieldId}-sd-description`} className="text-xs font-medium text-muted-foreground">Description<Required /></label>
+                <textarea id={`${fieldId}-sd-description`} required value={sdDescription} maxLength={4000}
+                  onChange={event => setSdDescription(event.target.value)}
+                  placeholder="What you need and why" className={`${REQUIRED_FIELD_CLASS} h-24 resize-y`} />
+              </div>
+              <div className="space-y-1 sm:col-span-2">
+                <span className="block text-xs font-medium text-muted-foreground">Area of impact<Required /></span>
+                <MultiSelect options={sdOptions?.areas ?? []} selected={sdAreas} onChange={setSdAreas}
+                  ariaLabel="Area of impact" placeholder="Select one or more…" badgeLabel="areas" portalled={false}
+                  className={`${REQUIRED_SELECT_CLASS} h-9 w-full max-w-none`} wrapperClassName="w-full" contentClassName="w-full" />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor={`${fieldId}-sd-severity`} className="text-xs font-medium text-muted-foreground">Severity<Required /></label>
+                <Select id={`${fieldId}-sd-severity`} className={REQUIRED_SELECT_CLASS} value={sdSeverityValue} onChange={event => setSdSeverity(event.target.value)}>
+                  {sdOptions?.severities.map(item => <option key={item} value={item}>{item}</option>)}
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <label htmlFor={`${fieldId}-sd-type`} className="text-xs font-medium text-muted-foreground">Type<Required /></label>
+                <Select id={`${fieldId}-sd-type`} className={REQUIRED_SELECT_CLASS} value={sdTypeValue} onChange={event => setSdType(event.target.value)}>
+                  {sdOptions?.types.map(item => <option key={item} value={item}>{item}</option>)}
+                </Select>
+              </div>
+              {sdAreas.some(area => SERVICE_DESK_DETAILS[area]) && (<>
+                <hr className="border-muted-foreground/30 sm:col-span-2" />
+                <div className="space-y-3 rounded-lg border border-dashed border-muted-foreground/40 bg-muted/40 p-3 sm:col-span-2">
+                  <div className="flex items-baseline justify-between gap-2 text-xs">
+                    <h3 className="font-semibold uppercase tracking-wide text-muted-foreground">Details for your selected areas</h3>
+                    <span className="text-muted-foreground">* required for each selected area</span>
+                  </div>
+                  {sdAreas.filter(area => SERVICE_DESK_DETAILS[area]).map(area => {
+                    const headingId = `${fieldId}-sd-${area.replace(/[^A-Za-z0-9]+/g, "-")}-heading`;
+                    return (
+                      <div key={area} role="group" aria-labelledby={headingId} className="space-y-2">
+                        <h4 id={headingId} className="flex items-center gap-2 text-xs font-semibold">{area}<span aria-hidden="true" className="h-px flex-1 bg-muted-foreground/30" /></h4>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          {SERVICE_DESK_DETAILS[area].map(field => {
+                            const id = `${fieldId}-sd-${area}-${field.label}`.replace(/[^A-Za-z0-9-]+/g, "-");
+                            const key = `${area}|${field.label}`;
+                            return (
+                              <div key={key} className="space-y-1">
+                                <div className="flex items-baseline justify-between gap-2 text-xs text-muted-foreground">
+                                  <label htmlFor={id} className="font-medium">{field.label}{field.required && <Required />}</label>
+                                  {!field.required && <span className="italic">optional</span>}
+                                </div>
+                                {field.options ? (
+                                  <Select id={id} required={field.required} aria-required={field.required || undefined} className={field.required ? REQUIRED_SELECT_CLASS : OPTIONAL_SELECT_CLASS} value={sdDetails[key] ?? ""} onChange={event => setSdDetails(current => ({ ...current, [key]: event.target.value }))}>
+                                    <option value="">Select an option…</option>
+                                    {field.options.map(item => <option key={item} value={item}>{item}</option>)}
+                                  </Select>
+                                ) : (
+                                  <input id={id} value={sdDetails[key] ?? ""} maxLength={500} required={field.required} aria-required={field.required || undefined} className={field.required ? REQUIRED_FIELD_CLASS : OPTIONAL_FIELD_CLASS}
+                                    onChange={event => setSdDetails(current => ({ ...current, [key]: event.target.value }))} />
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>)}
+            </>)}
+            {!isServiceDesk && (<>
+            {fields.map(field => (
+              <div key={field.key} className={`space-y-1 ${field.required ? "sm:col-span-2" : ""}`}>
+                <label htmlFor={`${fieldId}-${field.key}`} className="text-xs font-medium text-muted-foreground">
+                  {field.label}{field.required ? " *" : ""}
+                </label>
+                <textarea id={`${fieldId}-${field.key}`} required={field.required} value={values[field.key] ?? ""}
+                  maxLength={4000} onChange={event => setValues(current => ({ ...current, [field.key]: event.target.value }))}
+                  placeholder={field.placeholder} className={`${FIELD_CLASS} ${field.required ? "h-20" : "h-16"} resize-y`} />
+              </div>
+            ))}
+            <div className="space-y-1 sm:col-span-2">
+              <label htmlFor={`${fieldId}-link`} className="text-xs font-medium text-muted-foreground">Link (optional)</label>
+              <input id={`${fieldId}-link`} type="url" value={relatedUrl} maxLength={2000}
+                onChange={event => setRelatedUrl(event.target.value)} aria-invalid={!validRelatedUrl}
+                placeholder="Paste the page or item this is about" className={FIELD_CLASS} />
+              {!validRelatedUrl && <p role="alert" className="text-xs text-destructive">Use a link starting with http:// or https://.</p>}
+            </div>
+
+            <details open className="rounded-lg border border-border px-3 py-2 sm:col-span-2">
+              <summary className="cursor-pointer text-xs font-medium text-muted-foreground">More details (optional)</summary>
+              <div className="mt-3 space-y-3">
+                <fieldset className="space-y-2">
+                  <legend className="text-xs font-medium text-muted-foreground">How much does it affect you?</legend>
+                  <div className="flex flex-wrap gap-1.5">
+                    {FEEDBACK_SEVERITIES.map(value => <button key={value} type="button" aria-pressed={severity === value}
+                      onClick={() => setSeverity(current => current === value ? undefined : value)}
+                      className={`rounded-full px-3 py-1 text-xs font-medium transition-all ${severity === value ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground hover:bg-muted/80"}`}>
+                      {value}
+                    </button>)}
+                  </div>
+                </fieldset>
+
+            {chatContext && (
+              <div className="space-y-2 rounded-lg border border-border p-3">
+                <label className="flex cursor-pointer items-start gap-2 text-sm">
+                  <input type="checkbox" checked={includeChatContext}
+                    onChange={event => {
+                      setIncludeChatContext(event.target.checked);
+                      if (event.target.checked && !chatContextDraft) setChatContextDraft(chatContext);
+                    }}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-border accent-primary focus:ring-2 focus:ring-primary/50" />
+                  <span>Include your chat</span>
+                </label>
+                {includeChatContext && (
+                  <textarea aria-label="Chat context to include" value={chatContextDraft} maxLength={14000}
+                    onChange={event => setChatContextDraft(event.target.value)}
+                    className="h-40 w-full resize-y rounded-md border border-border bg-muted/50 p-2 text-xs focus:outline-none focus:ring-2 focus:ring-primary/50" />
+                )}
+              </div>
+            )}
 
             {/* Screenshot attachment */}
             {screenshotDataUrl ? (
@@ -343,7 +735,7 @@ export function ReportProblemDialog({
                   Screenshot attached
                 </div>
               </div>
-            ) : (
+            ) : options?.screenshotsEnabled !== false ? (
               <div className="flex gap-2">
                 <button
                   type="button"
@@ -374,19 +766,32 @@ export function ReportProblemDialog({
                   onChange={handleFileUpload}
                 />
               </div>
-            )}
+            ) : null}
+            {screenshotDataUrl && options?.screenshotsEnabled === false && <p role="alert" className="text-xs text-destructive">This component does not support screenshots. Remove the image to submit.</p>}
 
-            <p className="text-[10px] text-muted-foreground/60 text-center break-words">
+              </div>
+            </details>
+            </>)}
+
+            <div className={`space-y-3 sm:col-span-2${isServiceDesk ? " sticky -bottom-5 z-10 -mb-5 bg-background pb-5 pt-2 sm:-bottom-6 sm:-mb-6 sm:pb-6" : ""}`}>
+            <p className="text-center text-xs text-muted-foreground break-words">
               The current page URL and your email will be included in the ticket.
             </p>
+            {isServiceDesk && !canSubmit && (
+              <p role="status" className="text-center text-xs text-muted-foreground">
+                Still needed: {[!title.trim() && "ticket title", !sdDescription.trim() && "description", !sdAreas.length && "area of impact", missingDetails.length > 0 && `${missingDetails.length} required area ${missingDetails.length === 1 ? "detail" : "details"}`].filter(Boolean).join(", ")}.
+              </p>
+            )}
 
             <Button
-              onClick={handleSubmit}
-              disabled={!description.trim() && !feedbackContext}
+              onClick={() => void handleSubmit()}
+              disabled={!canSubmit}
               className="w-full gap-2"
             >
-              Submit Report
+              {isServiceDesk ? "Submit Request" : "Submit Report"}
             </Button>
+            </div>
+            </>)}
           </div>
         )}
 
@@ -492,7 +897,7 @@ export function ReportProblemDialog({
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-xs text-primary hover:underline mt-1"
                 >
-                  Open in {providerLabel}
+                  Open in {{ jira: "Jira", github: "GitHub", gitlab: "GitLab", webex: "Webex" }[ticketResult.provider]}
                   <ExternalLink className="h-3 w-3" />
                 </a>
               )}
@@ -559,7 +964,7 @@ export function ReportProblemDialog({
                 <Copy className="h-3 w-3" />
                 Copy Description
               </Button>
-              <Button className="flex-1 gap-1" onClick={handleSubmit}>
+              <Button className="flex-1 gap-1" onClick={() => void handleSubmit(true)}>
                 <RefreshCw className="h-3 w-3" />
                 Retry
               </Button>

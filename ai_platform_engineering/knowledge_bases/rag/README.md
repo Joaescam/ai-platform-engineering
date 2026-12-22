@@ -1,3 +1,5 @@
+For database settings, the staged Redis cutover, and rollback, see [MongoDB persistence migration](MONGODB_MIGRATION.md).
+
 # 🚀 CAIPE RAG
 
 [![Python](https://img.shields.io/badge/python-3.14-blue?logo=python)](https://www.python.org/)
@@ -16,6 +18,58 @@
 
 
 ![CAIPE RAG Demo](docs/rag_gif.gif)
+
+## Pause a running MongoDB deployment
+
+Once **all** RAG replicas run a version with maintenance support, open
+**Knowledge Bases → Ingest → Ingestors**. Choose **Pause and drain RAG**
+and confirm the effect on all ingestors. Only super administrators see or can
+use these controls. The UI requires a signed-in admin session. RAG also checks
+organization management access and the `team:super-admins#admin` relation.
+Other users retain their existing access to the page and ingestors.
+The UI calls `/api/admin/rag/maintenance`, which forwards the signed-in
+user's token to `/v1/admin/maintenance`. These controls are independent
+of the optional storage migration.
+
+### Configure the admin connection
+
+Maintenance and migration use the deployment's RAG server URL. Set
+`RAG_SERVER_URL` in the UI service environment for Compose or in
+`caipe-ui.config` for Helm. Both routes accept HTTP or HTTPS, reject
+embedded credentials, queries and fragments, and refuse redirects.
+
+**These requests carry the administrator's bearer token.** Use HTTPS with
+a trusted certificate or enforce mTLS between the UI and RAG workloads.
+For a service mesh, verify both workloads participate, the RAG port is
+intercepted and plaintext traffic is denied. An HTTP URL can work with
+transparent mTLS. Without transport protection, HTTP exposes the token
+to anyone able to observe the traffic. Restrict unencrypted local testing
+to an isolated network with disposable credentials.
+
+### Drain and resume
+
+The shared MongoDB gate stops new mutations, command claims, scheduled reloads,
+cleanup and ontology runs. Admitted work keeps its leases and can finish.
+Heartbeats remain available without changing ingestor metadata. New requests
+that would mutate state return HTTP 503. Direct searches and read-only graph
+neighborhood queries remain available. MCP transport and tool invocation can
+mix reads and writes, so they return HTTP 503 during maintenance.
+
+Watch the writer, claimed command, datasource lease and active job counts.
+They can overlap. **Drained** means all four counts are zero. Queued commands
+wait for **Resume RAG writes**. Refresh after a status error. Pending jobs
+with a claim deadline count until recovery completes. Confirm resume to let
+all upgraded services accept new work. A stale tab cannot resume a newer pause.
+Investigate stuck jobs before intervening. If manual termination is necessary,
+isolate traffic, resume, terminate only confirmed abandoned jobs through the
+job API and drain again. The pause survives restarts and applies to all
+upgraded consumers sharing this database. It cannot stop external processes,
+older binaries or an already dispatched external database operation.
+
+A deployment pause (`RAG_WRITES_PAUSED=true`) takes precedence. Ingestors
+wait for a rollout with writes enabled before registering their first
+heartbeat. The admin control cannot override that pause or activate an
+unverified import.
 
 ## Quick Start
 
@@ -68,14 +122,14 @@ DEFAULT port configurations between components:
 
 **Server (Port 9446):**
 - Connects to Neo4j over `7687` (bolt protocol)
-- Connects to Redis over `6379`
+- Connects to MongoDB over `27017`
 - Connects to Milvus over `19530`
 - Proxies to agent_ontology over `8098`
 - Exposes REST API
 
 **Ontology Agent (Port 8098):**
 - Connects to Neo4j over `7687`
-- Connects to Redis over `6379`
+- Connects to MongoDB over `27017`
 - Proxies queries from Server
 
 **CAIPE Agent (MCP):**
@@ -83,13 +137,13 @@ DEFAULT port configurations between components:
 
 **Ingestors:**
 - Connect to Server over `9446` (REST)
-- Connect to Redis over `6379` (webloader ingestor)
+- Connect to MongoDB over `27017`
 
 **Databases:**
 - Neo4j Data: `7687` (bolt), `7474` (browser)
 - Neo4j Ontology: `7687` (bolt) - separate database
 - Milvus: `19530` (gRPC)
-- Redis: `6379`
+- MongoDB: `27017`
 
 ---
 

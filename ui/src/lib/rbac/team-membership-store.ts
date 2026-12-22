@@ -1,20 +1,6 @@
 /**
- * Canonical team-membership reader helpers.
- *
- * Single source of truth for "who is in this team and what is their role"
- * is the `team_membership_sources` Mongo collection (see
- * `team-membership-source-store.ts` for writers). This module is the
- * read-side companion that the rest of the codebase consumes — auth gates,
- * API routes, and Admin UI loaders.
- *
- * Why this exists: pre-2026-05-26, three independent membership stores
- * coexisted (`teams.members[]` embedded array, `team_membership_sources`,
- * and OpenFGA tuples). The OIDC reconciler updated only two of the three,
- * leading to a drift bug where auto-provisioned teams showed "0 members"
- * in the Admin UI even though authorization worked. Spec
- * `docs/docs/specs/2026-05-26-canonical-team-membership/` consolidates
- * onto this module + OpenFGA.
- *
+ * Read membership from `team_membership_sources` so the admin UI and access
+ * checks agree across providers. Writers use `team-membership-source-store.ts`.
  * Identity dedupe rule: a user is identified by
  * `COALESCE(user_subject, user_email)`. Two source rows for the same
  * effective identity (e.g. one from `okta` and one from `manual`) count
@@ -91,6 +77,10 @@ function escalate(current: TeamRelationshipRole | null, incoming: TeamRelationsh
 
 function buildStatusFilter(opts: QueryOptions | undefined): Record<string, unknown> {
   return opts?.includeRemoved ? {} : { status: "active" };
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**
@@ -261,6 +251,14 @@ export interface LoadTeamMembersPageOptions extends QueryOptions {
   /** Case-insensitive substring match against `user_email`. */
   search?: string;
   /**
+   * Emails resolved by the caller from a name-or-email directory lookup for
+   * the same `search` term (this store has no access to the identity
+   * directory, so it can't resolve a name to an email itself). Matched
+   * members are OR'd in alongside the `search` substring match on
+   * `user_email`.
+   */
+  searchMatchedEmails?: string[];
+  /**
    * Team owner's email. When provided, the matching member is reported with
    * role `"owner"` and sorted to the very top so it leads page 1.
    */
@@ -285,6 +283,7 @@ export async function loadActiveTeamMembersPage(
   const page = Math.max(1, opts?.page ?? 1);
   const pageSize = Math.min(100, Math.max(1, opts?.pageSize ?? 25));
   const search = (opts?.search ?? "").trim();
+  const searchMatchedEmails = (opts?.searchMatchedEmails ?? []).filter(Boolean);
   const ownerEmail = opts?.ownerEmail?.trim().toLowerCase() || null;
 
   const collection = await getRbacCollection<TeamMembershipSource>("teamMembershipSources");
@@ -293,11 +292,23 @@ export async function loadActiveTeamMembersPage(
     team_slug: teamSlug,
     ...buildStatusFilter(opts),
   };
-  if (search) {
+  if (search || searchMatchedEmails.length > 0) {
     // Escape regex metacharacters so a user typing e.g. "a.b" doesn't match
-    // unexpectedly. Email matching only — that's what the UI displays.
-    const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    match.user_email = { $regex: escaped, $options: "i" };
+    // unexpectedly. Members are stored with only an email (no name), so a
+    // search by name is resolved by the caller against the identity
+    // directory into `searchMatchedEmails` and OR'd in here.
+    const clauses: Record<string, unknown>[] = [];
+    if (search) {
+      clauses.push({ user_email: { $regex: escapeRegex(search), $options: "i" } });
+    }
+    for (const email of searchMatchedEmails) {
+      clauses.push({ user_email: { $regex: `^${escapeRegex(email)}$`, $options: "i" } });
+    }
+    if (clauses.length === 1) {
+      Object.assign(match, clauses[0]);
+    } else {
+      match.$or = clauses;
+    }
   }
 
   const groupStage = {

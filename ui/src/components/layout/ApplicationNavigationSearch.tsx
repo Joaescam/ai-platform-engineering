@@ -15,6 +15,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { OPEN_APPLICATION_SEARCH_EVENT } from "@/lib/navigation-events";
 import {
   ArrowRight,
   Bot,
@@ -65,7 +66,6 @@ type FetchImplementation = (
   init?: RequestInit,
 ) => Promise<Response>;
 
-const OPEN_APPLICATION_SEARCH_EVENT = "caipe:open-application-search";
 
 function useCommandPaletteShortcut(): string {
   const [shortcut,setShortcut] = React.useState("⌘/Ctrl K");
@@ -407,7 +407,11 @@ export function ApplicationNavigationSearch({
     const timeout = window.setTimeout(() => {
       setResourcesLoading(true);
       void searchApplicationResources(query,controller.signal)
-        .then(setResourceEntries)
+        .then((entries) => {
+          if (!controller.signal.aborted) {
+            setResourceEntries(entries);
+          }
+        })
         .finally(() => {
           if (!controller.signal.aborted) setResourcesLoading(false);
         });
@@ -463,7 +467,10 @@ export function ApplicationNavigationSearch({
               aria-label="Search pages and resources"
               autoFocus
               className="h-14 min-w-0 flex-1 bg-transparent text-base text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-0 focus-visible:ring-offset-0"
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setResourceEntries([]);
+              }}
               onKeyDown={(event) => {
                 if (event.key === "ArrowDown") {
                   event.preventDefault();

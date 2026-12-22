@@ -33,7 +33,17 @@ export interface AgentAvatarAgent {
   custom_theme_config?: CustomThemeConfig | null;
 }
 
+/** One theme resolver for avatars and their matching catalog header wash. */
+export function resolveAgentTheme(agent?: AgentAvatarAgent | null, agentId?: string | null) {
+  const identity = agentId ?? agent?._id ?? agent?.id;
+  return {
+    theme: (agent?.ui?.gradient_theme ?? agent?.gradient_theme) || (identity ? getDeterministicAgentThemeId(identity) : null),
+    custom: agent?.ui?.custom_theme_config ?? agent?.custom_theme_config,
+  };
+}
+
 export interface AgentAvatarProps {
+  as?: "div" | "span";
   /** Agent object — component extracts theme from agent.ui (or legacy agent.gradient_theme) */
   agent?: AgentAvatarAgent | null;
   /** Stable identity used for an agent-specific fallback when no theme is configured. */
@@ -61,6 +71,7 @@ export interface AgentAvatarProps {
 }
 
 export function AgentAvatar({
+  as: Element = "div",
   agent,
   agentId,
   gradientTheme: gradientThemeOverride,
@@ -76,7 +87,7 @@ export function AgentAvatar({
 }: AgentAvatarProps) {
   if (isLoading) {
     return (
-      <div
+      <Element
         className={cn(
           "flex items-center justify-center shrink-0 bg-muted animate-pulse",
           rounded,
@@ -89,11 +100,9 @@ export function AgentAvatar({
 
   // Resolve theme: explicit overrides > agent.ui > legacy top-level fields > null
   const explicitGradientTheme = gradientThemeOverride ?? agent?.ui?.gradient_theme ?? agent?.gradient_theme ?? null;
-  const resolvedCustomThemeConfig = customThemeConfigOverride ?? agent?.ui?.custom_theme_config ?? agent?.custom_theme_config ?? null;
-  const identity = agentId ?? agent?._id ?? agent?.id ?? null;
-  const resolvedGradientTheme = explicitGradientTheme || (
-    !useGlobalTheme && identity ? getDeterministicAgentThemeId(identity) : null
-  );
+  const theme = resolveAgentTheme(agent, agentId);
+  const resolvedCustomThemeConfig = customThemeConfigOverride ?? theme.custom;
+  const resolvedGradientTheme = explicitGradientTheme || (!useGlobalTheme ? theme.theme : null);
 
   const gradientStyle = !useGlobalTheme && resolvedGradientTheme
     ? getGradientStyle(resolvedGradientTheme, resolvedCustomThemeConfig)
@@ -119,7 +128,7 @@ export function AgentAvatar({
   );
 
   return (
-    <div
+    <Element
       className={cn(
         "flex items-center justify-center shrink-0",
         rounded,
@@ -136,6 +145,6 @@ export function AgentAvatar({
       data-agent-theme={resolvedGradientTheme || "neutral"}
     >
       {renderedIcon}
-    </div>
+    </Element>
   );
 }

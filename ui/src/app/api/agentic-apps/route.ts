@@ -9,10 +9,13 @@ import {
   loadConfiguredAgenticApps,
 } from "@/lib/agentic-apps/config";
 import { deriveAgenticAppSubjectId } from "@/lib/agentic-apps/identity";
+import { agenticAppHostPaths } from "@/lib/agentic-apps/host-routes";
+import { resolveVisibleNavigationSections } from "@/lib/agentic-apps/navigation-visibility";
 import { buildPublicAgenticApp } from "@/lib/agentic-apps/public-app";
 import { ApiError, getAuthenticatedUser } from "@/lib/api-middleware";
 
 export async function GET(request: NextRequest): Promise<Response> {
+  const navigationOnly = request.nextUrl.searchParams.get("surface") === "navigation";
   if (!isAgenticAppsEnabled()) {
     return Response.json({ items: [] });
   }
@@ -40,15 +43,27 @@ export async function GET(request: NextRequest): Promise<Response> {
     auth.session as Record<string, unknown>,
     auth.user.role,
   );
-  const items = loadConfiguredAgenticApps()
+  const configuredApps = loadConfiguredAgenticApps();
+  const items = (await Promise.all(configuredApps
     .filter(
       (app) =>
         app.installation.installed
         && app.installation.enabled
         && app.installation.visible
-        && app.manifest.surfaces.showInHub,
+        && app.manifest.ui.profiles.length > 0
+        && (navigationOnly ? Boolean(app.manifest.ui.navigation) : app.manifest.surfaces.showInHub),
     )
-    .map((app) => buildPublicAgenticApp(app, canLaunchAgenticApp(app, userContext)));
+    .map(async app => {
+      const canLaunch = canLaunchAgenticApp(app, userContext);
+      const sections = navigationOnly && canLaunch && app.installation.navigationOverrides?.visible !== false
+        ? await resolveVisibleNavigationSections(request, app, auth)
+        : undefined;
+      return buildPublicAgenticApp(app, canLaunch, sections);
+    })))
+    .filter(app => !navigationOnly || (app.canLaunch && Boolean(app.navigation)))
+    .sort((a, b) => (a.navigation?.order ?? Number.MAX_SAFE_INTEGER) - (b.navigation?.order ?? Number.MAX_SAFE_INTEGER));
 
-  return Response.json({ items }, { headers: { "cache-control": "no-store" } });
+  const hostPaths = navigationOnly ? configuredApps.filter(app => canLaunchAgenticApp(app, userContext))
+    .flatMap(agenticAppHostPaths) : undefined;
+  return Response.json({ items, ...(hostPaths ? { hostPaths } : {}) }, { headers: { "cache-control": "no-store" } });
 }

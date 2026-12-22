@@ -1,6 +1,9 @@
 // MongoDB collection type definitions
 
+import type { NotificationPreferences } from "@/lib/notifications/preferences";
 import type { StreamEvent } from "@/lib/streaming/types";
+import type { ProductTourId } from "@/lib/product-tour-catalog";
+import type { ProductTourState } from "@/lib/product-tour";
 import type { TimelineSegment } from "@/types/dynamic-agent-timeline";
 import { ObjectId } from "mongodb";
 
@@ -74,6 +77,7 @@ export interface Participant {
 export interface Conversation {
   _id: string; // UUID for shareable links (server-generated)
   title: string;
+  title_manually_set?: boolean;
   client_type: ClientType; // Top-level: 'webui' | 'slack' (promoted from metadata)
   owner_id: string; // User email
   owner_subject?: string; // Keycloak subject for schema-versioned ownership checks
@@ -111,10 +115,8 @@ export interface Conversation {
     share_link_enabled: boolean;
     share_link_expires?: Date;
   };
-  // assisted-by Codex Codex-sonnet-4-6
   // Response-only: current viewer reached this conversation through sharing, not ownership.
   viewer_has_shared_access?: boolean;
-  // assisted-by Codex Codex-sonnet-4-6
   // Response-only: current viewer's effective access level for UI affordances.
   access_level?: "owner" | "shared" | "shared_readonly" | "admin_audit";
   tags: string[];
@@ -131,6 +133,10 @@ export interface Conversation {
   // run-history UI deep-link from a run row into the chat thread.
   task_id?: string;
   run_id?: string;
+  // Dynamic Agents checkpointer context for the latest autonomous run.
+  // Server-owned: the chat gateway uses it for interactive continuations while
+  // keeping messages under this conversation's stable visible `_id`.
+  execution_context_id?: string;
   /**
    * Set ONLY when the conversation was created by a service account (session.isServiceAccount).
    * Stores the SA's Keycloak sub (session.sub). Used by the audit/reconcile step to
@@ -145,6 +151,7 @@ export interface Conversation {
 // ============================================================================
 
 export interface Message {
+  client_save?: boolean; // Only new client-keyed inserts participate in the unique index.
   _id?: ObjectId;
   message_id?: string; // Client-generated ID for cross-reference
   conversation_id: string;
@@ -169,6 +176,11 @@ export interface Message {
     is_final?: boolean;
     timeline_segments?: TimelineSegment[]; // Persisted for plan/thinking/answer reconstruction
     task_id?: string;
+    run_id?: string;
+    kind?: string;
+    execution_context_id?: string;
+    parent_run_id?: string;
+    execution_error_code?: "HARNESS_AGENT_NOT_READY" | "ATTACHMENT_REJECTED";
     turn_status?: string;
     is_interrupted?: boolean;
     // Integration linking metadata supports scoped stats and source deep links.
@@ -242,6 +254,9 @@ export interface UserSettings {
     gradient_theme: 'default' | 'minimal' | 'professional' | 'ocean' | 'sunset' | 'cyberpunk' | 'tron' | 'matrix';
     font_family: 'inter' | 'source-sans' | 'ibm-plex' | 'system';
     font_size: 'small' | 'medium' | 'large' | 'x-large';
+    shadows_enabled?: boolean;
+    assistant_glass_enabled?: boolean;
+    assistant_font_scale?: "auto" | "compact" | "default" | "large";
     sidebar_collapsed: boolean;
     context_panel_visible: boolean;
     debug_mode: boolean;
@@ -261,10 +276,20 @@ export interface UserSettings {
     releaseNotesDismissedAnnouncementIds?: string[];
     /** Ids of Home page widgets the user has enabled, in display order. */
     home_widgets?: string[];
+    /** Private chat folders and grouping; does not change sharing or ownership. */
+    chat_history?: import("@/lib/chat-history-organization").ChatHistoryOrganization;
     /** Schema version used to migrate widget defaults without undoing explicit removals. */
     home_widgets_version?: number;
     /** Which Home page layout the user sees — the new default, or the previous fixed layout. */
     home_experience?: "new" | "classic";
+    /** Favorite app IDs shown in the Apps catalog. */
+    favorite_agentic_apps?: string[];
+    /** Server-backed progress for the post-install end-user product tour. */
+    product_tour?: ProductTourState;
+    /** Personal opt-out; operator availability is enforced separately. */
+    caipe_tour_enabled?: boolean;
+    llm_provider_secrets?: import("@/lib/llm-provider-credentials").ProviderSecretBindings;
+    task_tours?: Partial<Record<Exclude<ProductTourId, "workspace">, ProductTourState>>;
   };
   notifications: {
     email_enabled: boolean;
@@ -279,6 +304,10 @@ export interface UserSettings {
     // this off never changes or resolves the underlying platform incident.
     platform_health: boolean;
   };
+  /** Per-category and per-event overrides for event notifications. Missing keys use catalog defaults. */
+  notification_preferences?: NotificationPreferences;
+  /** Increments on every write. Guards concurrent preference edits. */
+  notification_preferences_rev?: number;
   defaults: {
     default_model: string;
     default_agent_mode: string;
@@ -297,6 +326,9 @@ export const DEFAULT_USER_SETTINGS: Omit<
     gradient_theme: "default",
     font_family: "inter",
     font_size: "medium",
+    shadows_enabled: false,
+    assistant_glass_enabled: true,
+    assistant_font_scale: "auto",
     sidebar_collapsed: false,
     context_panel_visible: true,
     debug_mode: false,
@@ -351,6 +383,7 @@ export interface SharingAccess {
   granted_at: Date;
   accessed_at?: Date;
   revoked_at?: Date;
+  revoked_by?: string;
 }
 
 // ============================================================================
@@ -364,6 +397,7 @@ export interface CreateConversationRequest {
   agent_id: string; // Required: every conversation targets a dynamic agent
   owner_id?: string; // Optional: trusted callers (e.g. Slack bot) can set on behalf of user
   idempotency_key?: string; // Maps integration-specific identity (e.g. Slack thread_ts) to conversation_id used by UI/checkpoints
+  existing_only?: boolean; // Resolve a bot thread without creating a conversation.
   metadata?: Record<string, unknown>; // Optional: arbitrary key/values from client
   tags?: string[];
   // Optional: caller-declared origin. Only 'api' is honored here — it marks a
@@ -382,6 +416,8 @@ export interface CreateConversationResponse {
 
 export interface UpdateConversationRequest {
   title?: string;
+  /** Apply an automatic title only while the current title is still provisional. */
+  expected_title?: string;
   tags?: string[];
   is_archived?: boolean;
   is_pinned?: boolean;
@@ -429,7 +465,8 @@ export interface AddMessageRequest {
     // same label. Ignored when agent_name is provided directly.
     agent_id?: string;
     is_final?: boolean;
-    turn_status?: string; // "done" | "interrupted" | "waiting_for_input"
+    execution_error_code?: "HARNESS_AGENT_NOT_READY" | "ATTACHMENT_REJECTED";
+    turn_status?: string; // "done" | "interrupted" | "waiting_for_input" | "cancelled"
     is_interrupted?: boolean;
     task_id?: string;
     timeline_segments?: TimelineSegment[]; // Plan/thinking/answer reconstruction
@@ -553,8 +590,6 @@ export interface WebexUserMetrics {
 // ============================================================================
 // Service Accounts Collection
 // ============================================================================
-//
-// Spec: docs/docs/specs/2026-06-05-service-accounts/data-model.md
 //
 // Three stores of record:
 //   - Keycloak  → owns the confidential client + secret (the credential / identity)

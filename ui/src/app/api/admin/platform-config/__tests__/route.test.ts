@@ -22,6 +22,7 @@ jest.mock("@/lib/api-middleware", () => {
   }
   return {
     ApiError,
+    successResponse: (data: unknown) => Response.json({ success: true, data }),
     withAuth: (...args: unknown[]) => mockWithAuth(...args),
     // Plain passthrough — pre-existing tests assert via `.rejects.toThrow`,
     // and the new ack-rejection test catches the error explicitly below.
@@ -50,9 +51,16 @@ function request(path: string, init?: RequestInit): NextRequest {
   return new NextRequest(new URL(path, "http://localhost:3000"), init);
 }
 
+const originalAllowedRepositories = process.env.RELEASE_NOTES_ALLOWED_REPOSITORIES;
+afterEach(() => {
+  if (originalAllowedRepositories === undefined) delete process.env.RELEASE_NOTES_ALLOWED_REPOSITORIES;
+  else process.env.RELEASE_NOTES_ALLOWED_REPOSITORIES = originalAllowedRepositories;
+});
+
 describe("admin platform-config route", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    process.env.RELEASE_NOTES_ALLOWED_REPOSITORIES = "https://github.com/example/repository";
     delete process.env.DEFAULT_AGENT_ID;
     mockWithAuth.mockImplementation((_request, handler) =>
       handler(_request, { email: "admin@example.com" }, { sub: "admin-sub", role: "admin" }),
@@ -70,6 +78,189 @@ describe("admin platform-config route", () => {
     mockRequireAdmin.mockResolvedValue(undefined);
     mockRequireResourcePermission.mockResolvedValue(undefined);
     mockWriteOpenFgaTuples.mockResolvedValue({ enabled: true, writes: 1, deletes: 0 });
+  });
+
+  it("defaults to off and saves the selected event and display default", async () => {
+    const { GET, PATCH } = await import("../route");
+    const col = { findOne: jest.fn().mockResolvedValue({}), updateOne: jest.fn().mockResolvedValue({ acknowledged: true }) };
+    mockGetCollection.mockResolvedValue(col);
+    expect((await (await GET(request("/api/admin/platform-config"))).json()).data).toMatchObject({ seasonal_theme: "off", seasonal_theme_default_on: false, seasonal_snow_style: "snowflakes" });
+    const response = await PATCH(request("/api/admin/platform-config", { method: "PATCH", body: JSON.stringify({ seasonal_theme: "holidays", seasonal_theme_default_on: true }) }));
+    expect((await response.json()).data).toMatchObject({ seasonal_theme: "holidays", seasonal_theme_default_on: true });
+    expect(col.updateOne.mock.calls[0][1].$set).toEqual({ seasonal_theme: "holidays", seasonal_theme_default_on: true, updated_by: "admin@example.com", updated_at: expect.any(Date) });
+  });
+
+  it("saves a supported snow style without modifying the event or user default", async () => {
+    const { GET, PATCH } = await import("../route");
+    const col = {
+      findOne: jest.fn().mockResolvedValue({ seasonal_snow_style: "light" }),
+      updateOne: jest.fn().mockResolvedValue({ acknowledged: true }),
+    };
+    mockGetCollection.mockResolvedValue(col);
+    const response = await PATCH(request("/api/admin/platform-config", {
+      method: "PATCH",
+      body: JSON.stringify({ seasonal_snow_style: "light" }),
+    }));
+    expect((await response.json()).data).toEqual({ seasonal_snow_style: "light" });
+    expect(col.updateOne.mock.calls[0][1].$set).toEqual({
+      seasonal_snow_style: "light", updated_by: "admin@example.com", updated_at: expect.any(Date),
+    });
+    expect((await (await GET(request("/api/admin/platform-config"))).json()).data.seasonal_snow_style).toBe("light");
+  });
+
+  it("rejects an unsupported snow style before writing", async () => {
+    const { PATCH } = await import("../route");
+    await expect(PATCH(request("/api/admin/platform-config", {
+      method: "PATCH",
+      body: JSON.stringify({ seasonal_snow_style: { $ne: "light" } }),
+    }))).rejects.toMatchObject({ statusCode: 400 });
+    expect(mockGetCollection).not.toHaveBeenCalled();
+  });
+
+  it("serves the configured snow style to the shell and hides a retired theme", async () => {
+    const { GET } = await import("@/app/api/platform/features/route");
+    const col = { findOne: jest.fn()
+      .mockResolvedValueOnce({ seasonal_theme: "holidays", seasonal_theme_default_on: true, seasonal_snow_style: "light" })
+      .mockResolvedValueOnce({ seasonal_theme: "halloween", seasonal_theme_default_on: true }) };
+    mockGetCollection.mockResolvedValue(col);
+    const read = async () => (await (await GET(request("/api/platform/features"))).json()).data;
+    expect(await read()).toMatchObject({ seasonal_theme: "holidays", seasonal_theme_default_on: true, seasonal_snow_style: "light" });
+    expect(await read()).toMatchObject({ seasonal_theme: "off", seasonal_theme_default_on: false, seasonal_snow_style: "snowflakes" });
+    expect(col.findOne).toHaveBeenCalledWith({ _id: "platform_settings" });
+  });
+
+  it.each(["automatic", "christmas", "celebration", "halloween", "tropical"])("rejects unsupported seasonal event %s", async (seasonal_theme) => {
+    const { PATCH } = await import("../route");
+    await expect(PATCH(request("/api/admin/platform-config", { method: "PATCH", body: JSON.stringify({ seasonal_theme }) }))).rejects.toMatchObject({ statusCode: 400 });
+    expect(mockGetCollection).not.toHaveBeenCalled();
+  });
+
+  it("changes the runtime switch without overwriting selected tours", async () => {
+    const { GET, PATCH } = await import("../route");
+    const col = { updateOne: jest.fn().mockResolvedValue({ acknowledged: true }), findOne: jest.fn().mockResolvedValue({ caipe_tour: { enabled: false, enabled_tours: ["chat"] } }) };
+    mockGetCollection.mockResolvedValue(col);
+    const response = await PATCH(request("/api/admin/platform-config", { method: "PATCH", body: JSON.stringify({ caipe_tour: { enabled: false } }) }));
+    expect((await response.json()).data.caipe_tour).toEqual({ enabled: false });
+    expect(col.updateOne.mock.calls[0][1].$set).toEqual({ "caipe_tour.enabled": false, updated_at: expect.any(Date), updated_by: "admin@example.com" });
+    expect((await (await GET(request("/api/admin/platform-config"))).json()).data.caipe_tour).toEqual({ enabled: false, enabled_tours: ["chat"] });
+  });
+
+  describe("CAIPE helper", () => {
+    const savedEnv = process.env;
+    beforeEach(() => {
+      process.env = {
+        ...savedEnv,
+        CAIPE_PLATFORM_MCP_ENABLED: "true",
+        CAIPE_PLATFORM_MCP_OAUTH_ENABLED: "true",
+        CAIPE_UNSAFE_RBAC_BYPASS: "false",
+        NEXTAUTH_URL: "https://example.test",
+        OIDC_ISSUER: "https://id.example.test/realms/example",
+      };
+    });
+    afterEach(() => { process.env = savedEnv; });
+
+    function patch(enabled: unknown) {
+      return request("/api/admin/platform-config", {
+        method: "PATCH",
+        body: JSON.stringify({ platform_helper_enabled: enabled }),
+      });
+    }
+
+    it("saves the helper switch independently of the deployment's external OAuth", async () => {
+      const { GET, PATCH } = await import("../route");
+      const doc: Record<string, unknown> = {};
+      const col = {
+        findOne: jest.fn(async () => doc),
+        updateOne: jest.fn(async (_filter, { $set }) => Object.assign(doc, $set)),
+      };
+      mockGetCollection.mockResolvedValue(col);
+      const read = async () => (await (await GET(request("/api/admin/platform-config?refresh=true"))).json()).data;
+      expect(await read()).toMatchObject({
+        platform_helper_available: true, platform_helper_enabled: true, platform_mcp_external_available: true,
+      });
+      expect((await (await PATCH(patch(false))).json()).data).toEqual({ platform_helper_enabled: false });
+      expect(col.updateOne.mock.calls[0][1].$set).toEqual({
+        platform_helper_enabled: false, updated_at: expect.any(Date), updated_by: "admin@example.com",
+      });
+      expect(await read()).toMatchObject({ platform_helper_enabled: false, platform_mcp_external_available: true });
+      expect((await (await PATCH(patch(true))).json()).data).toEqual({ platform_helper_enabled: true });
+      expect(await read()).toMatchObject({ platform_helper_enabled: true });
+    });
+
+    it("denies non-admin writes without touching configuration", async () => {
+      const { PATCH } = await import("../route");
+      mockRequireAdmin.mockRejectedValueOnce(new Error("admin required"));
+      await expect(PATCH(patch(false))).rejects.toThrow("admin required");
+      expect(mockRequireAdmin).toHaveBeenCalledWith(expect.anything(), "admin_ui", "admin");
+      expect(mockGetCollection).not.toHaveBeenCalled();
+    });
+
+    it("rejects invalid values and cannot enable the helper on an unconfigured deployment", async () => {
+      const { GET, PATCH } = await import("../route");
+      await expect(PATCH(patch("true"))).rejects.toMatchObject({ statusCode: 400 });
+      process.env.CAIPE_PLATFORM_MCP_ENABLED = "false";
+      await expect(PATCH(patch(true))).rejects.toMatchObject({ statusCode: 409 });
+      expect(mockGetCollection).not.toHaveBeenCalled();
+      expect((await (await GET(request("/api/admin/platform-config?refresh=true"))).json()).data).toMatchObject({
+        platform_helper_available: false, platform_helper_enabled: false, platform_mcp_external_available: false,
+      });
+    });
+
+    it("defaults to 90 days and persists retention without exposing or changing a legacy collection setting", async () => {
+      const { GET, PATCH } = await import("../route");
+      const { getPlatformHelperRetentionDays } = await import("@/lib/platform-mcp/helper-settings.server");
+      const legacy = { id: "example-collection", created_at: "2026-01-01T00:00:00.000Z" };
+      const doc: Record<string, unknown> = { platform_helper_knowledge: legacy };
+      const updateOne = jest.fn(async (_filter, { $set }) => Object.assign(doc, $set));
+      mockGetCollection.mockResolvedValue({ findOne: async () => doc, updateOne });
+      const read = async () => (await (await GET(request("/api/admin/platform-config?refresh=true"))).json()).data;
+      const defaults = await read();
+      expect(defaults.platform_helper_retention_days).toBe(90);
+      expect(defaults).not.toHaveProperty("platform_helper_collection_id");
+      expect(defaults).not.toHaveProperty("platform_helper_knowledge");
+      await expect(getPlatformHelperRetentionDays()).resolves.toBe(90);
+      const response = await PATCH(request("/api/admin/platform-config", {
+        method: "PATCH", body: JSON.stringify({ platform_helper_retention_days: 120 }),
+      }));
+      expect((await response.json()).data).toEqual({ platform_helper_retention_days: 120 });
+      expect(updateOne.mock.calls[0][1].$set).toEqual({
+        platform_helper_retention_days: 120, updated_at: expect.any(Date), updated_by: "admin@example.com",
+      });
+      expect(doc.platform_helper_knowledge).toEqual(legacy);
+      expect((await read()).platform_helper_retention_days).toBe(120);
+      await expect(getPlatformHelperRetentionDays()).resolves.toBe(120);
+    });
+
+    it.each([0, -1, 1.5, "90", null, Number.MAX_SAFE_INTEGER + 1])("rejects an invalid retention period: %p", async days => {
+      const { PATCH } = await import("../route");
+      await expect(PATCH(request("/api/admin/platform-config", {
+        method: "PATCH", body: JSON.stringify({ platform_helper_retention_days: days }),
+      }))).rejects.toMatchObject({ statusCode: 400 });
+      expect(mockGetCollection).not.toHaveBeenCalled();
+    });
+
+  });
+
+  it("saves an explicit empty tour selection without touching other config", async () => {
+    const { PATCH } = await import("../route");
+    const col = { updateOne: jest.fn().mockResolvedValue({ acknowledged: true }) };
+    mockGetCollection.mockResolvedValue(col);
+    const response = await PATCH(request("/api/admin/platform-config", { method: "PATCH", body: JSON.stringify({ caipe_tour: { enabled_tours: [] } }) }));
+    expect((await response.json()).data.caipe_tour.enabled_tours).toEqual([]);
+    expect(col.updateOne).toHaveBeenCalledWith({ _id: "platform_settings" }, { $set: { "caipe_tour.enabled_tours": [], updated_at: expect.any(Date), updated_by: "admin@example.com" } }, { upsert: true });
+  });
+
+  it.each([null, {}, { enabled: "false" }, { enabled_tours: ["unknown"] }, { enabled_tours: ["__proto__"] }])("rejects an invalid tour policy: %p", async (policy) => {
+    const { PATCH } = await import("../route");
+    await expect(PATCH(request("/api/admin/platform-config", { method: "PATCH", body: JSON.stringify({ caipe_tour: policy }) }))).rejects.toMatchObject({ statusCode: 400 });
+    expect(mockGetCollection).not.toHaveBeenCalled();
+  });
+
+  it("requires admin permission before changing tour availability", async () => {
+    mockRequireAdmin.mockRejectedValueOnce(new Error("admin required"));
+    const { PATCH } = await import("../route");
+    await expect(PATCH(request("/api/admin/platform-config", { method: "PATCH", body: JSON.stringify({ caipe_tour: { enabled_tours: [] } }) }))).rejects.toThrow("admin required");
+    expect(mockGetCollection).not.toHaveBeenCalled();
   });
 
   it("requires system_config read access before returning platform config", async () => {
@@ -118,8 +309,11 @@ describe("admin platform-config route", () => {
     const response = await GET(request("/api/admin/platform-config"));
     const body = await response.json();
 
-    expect(body.data.release_notes).toEqual({
+    expect(body.data.release_notes).toMatchObject({
       enabled: true,
+      repository_url: null,
+      previous_commit: null,
+      latest_commit: null,
     });
   });
 
@@ -316,13 +510,112 @@ describe("admin platform-config route", () => {
       { _id: "platform_settings" },
       expect.objectContaining({
         $set: expect.objectContaining({
-          release_notes: { enabled: false },
+          'release_notes.enabled': false,
         }),
       }),
       { upsert: true },
     );
     expect(collection.updateOne.mock.calls[0][1].$set).not.toHaveProperty("default_agent_id");
-    expect(body.data.release_notes).toEqual({ enabled: false });
+    expect(body.data.release_notes).toMatchObject({ enabled: false });
+    expect(collection.updateOne.mock.calls[0][1].$set).not.toHaveProperty('release_notes');
+    expect(collection.updateOne.mock.calls[0][1].$set).not.toHaveProperty('release_notes.repository_url');
+  });
+
+  it("persists a GitHub commit range for release notes", async () => {
+    const collection = {
+      findOne: jest.fn().mockResolvedValue(null),
+      updateOne: jest.fn().mockResolvedValue({ acknowledged: true }),
+    };
+    mockGetCollection.mockResolvedValue(collection);
+    const { PATCH } = await import("../route");
+
+    const response = await PATCH(
+      request("/api/admin/platform-config", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          release_notes: {
+            enabled: true,
+            repository_url: "https://github.com/example/repository",
+            previous_commit: "1111111",
+            latest_commit: "2222222",
+          },
+        }),
+      }),
+    );
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(body.data.release_notes).toMatchObject({
+      enabled: true,
+      repository_url: "https://github.com/example/repository",
+      previous_commit: "1111111",
+      latest_commit: "2222222",
+    });
+  });
+
+  it("rejects an incomplete release notes commit range", async () => {
+    const { PATCH } = await import("../route");
+
+    await expect(
+      PATCH(
+        request("/api/admin/platform-config", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            release_notes: { previous_commit: "1111111" },
+          }),
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "INCOMPLETE_RELEASE_NOTES_COMPARE" });
+  });
+
+  it("rejects unapproved repositories before DB access even if the caller supplies an allowlist", async () => {
+    const { PATCH } = await import("../route");
+    await expect(PATCH(request("/api/admin/platform-config", {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        release_notes_allowed_repositories: ["https://github.com/example/unapproved"],
+        release_notes: { repository_url: "https://github.com/example/unapproved", previous_commit: "1111111", latest_commit: "2222222" },
+      }),
+    }))).rejects.toMatchObject({ code: "RELEASE_NOTES_REPOSITORY_NOT_ALLOWED" });
+    expect(mockGetCollection).not.toHaveBeenCalled();
+  });
+
+  it("returns deployment-approved choices for the repository selector", async () => {
+    const { GET } = await import("../route");
+    const response = await GET(request("/api/admin/platform-config?repositories=test"));
+    expect((await response.json()).data.release_notes_allowed_repositories).toEqual([
+      "https://github.com/example/repository",
+    ]);
+  });
+
+  it("canonicalizes an approved fork URL and permits clearing a stale range", async () => {
+    const collection = { updateOne: jest.fn().mockResolvedValue({ acknowledged: true }) };
+    mockGetCollection.mockResolvedValue(collection);
+    const { PATCH } = await import("../route");
+    const save = (repository: string | null, ref: string | null) => PATCH(request("/api/admin/platform-config", {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ release_notes: { repository_url: repository, previous_commit: ref, latest_commit: ref } }),
+    }));
+    await save("https://github.com/EXAMPLE/repository.git", "primary");
+    expect(collection.updateOne.mock.calls[0][1].$set['release_notes.repository_url']).toBe("https://github.com/example/repository");
+    process.env.RELEASE_NOTES_ALLOWED_REPOSITORIES = "";
+    await save(null, null);
+    expect(collection.updateOne.mock.calls[1][1].$set['release_notes.repository_url']).toBeNull();
+  });
+
+  it("updates only the range without resetting a disabled announcement toggle", async () => {
+    const collection = { findOne: jest.fn(), updateOne: jest.fn().mockResolvedValue({ acknowledged: true }) };
+    mockGetCollection.mockResolvedValue(collection);
+    const { PATCH } = await import("../route");
+    await PATCH(request("/api/admin/platform-config", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ release_notes: {
+      repository_url: "https://github.com/example/repository", previous_commit: "release/primary", latest_commit: "v2.0.0",
+    } }) }));
+    const update = collection.updateOne.mock.calls[0][1].$set;
+    expect(update).toMatchObject({ 'release_notes.previous_commit': 'release/primary', 'release_notes.latest_commit': 'v2.0.0' });
+    expect(update).not.toHaveProperty('release_notes.enabled');
+    expect(update).not.toHaveProperty('release_notes');
   });
 
   it("checks coarse admin before system_config manage on updates", async () => {
@@ -611,13 +904,12 @@ describe("admin platform-config route", () => {
   //
   // Controls which built-in provider tiles the Add Server catalog dialog
   // shows. Default (no config document, or a document that has never
-  // touched this field) must be "disable all" — operators opt in per
-  // provider rather than every built-in appearing unconfigured. An
-  // explicit `enabled_providers: null` is a distinct, deliberate "Enable
-  // all" admin action and must keep meaning "show every provider".
+  // touched this field) is "enable all" so the catalog is ready to use.
+  // An explicit `enabled_providers: null` continues to mean "show every
+  // provider"; an array remains an explicit allowlist.
   // ---------------------------------------------------------------------
 
-  it("defaults remote_mcp_catalog.enabled_providers to [] (disable all) when no config document exists", async () => {
+  it("defaults remote_mcp_catalog.enabled_providers to null (enable all) when no config document exists", async () => {
     mockGetCollection.mockResolvedValue({
       findOne: jest.fn().mockResolvedValue(null),
       updateOne: jest.fn(),
@@ -626,10 +918,10 @@ describe("admin platform-config route", () => {
 
     const body = await (await GET(request("/api/admin/platform-config"))).json();
 
-    expect(body.data.remote_mcp_catalog).toEqual({ enabled_providers: [], custom_entries: [] });
+    expect(body.data.remote_mcp_catalog).toEqual({ enabled_providers: null, custom_entries: [] });
   });
 
-  it("defaults remote_mcp_catalog.enabled_providers to [] when the document exists but never set this field", async () => {
+  it("defaults remote_mcp_catalog.enabled_providers to null when the document exists but never set this field", async () => {
     mockGetCollection.mockResolvedValue({
       findOne: jest.fn().mockResolvedValue({ _id: "platform_settings", default_agent_id: "agent-default" }),
       updateOne: jest.fn(),
@@ -638,7 +930,7 @@ describe("admin platform-config route", () => {
 
     const body = await (await GET(request("/api/admin/platform-config"))).json();
 
-    expect(body.data.remote_mcp_catalog).toEqual({ enabled_providers: [], custom_entries: [] });
+    expect(body.data.remote_mcp_catalog).toEqual({ enabled_providers: null, custom_entries: [] });
   });
 
   it("persists an explicit 'Enable all' (enabled_providers: null) and echoes it back on PATCH", async () => {
@@ -871,5 +1163,31 @@ describe("admin platform-config route", () => {
 
     expect(clearBody.data.platform_llm).toBeNull();
     expect(updateOne.mock.calls[1][1].$set.platform_llm).toBeNull();
+  });
+});
+
+describe("curated override persistence and dismissal revisions", () => {
+  it("round-trips normalized overrides and hashes only active source fields", async () => {
+    process.env.RELEASE_NOTES_ALLOWED_REPOSITORIES = "https://github.com/example/repository";
+    mockWithAuth.mockImplementation((req, handler) => handler(req, { email: "admin@example.test" }, { sub: "admin", role: "admin" }));
+    mockRequireAdmin.mockResolvedValue(undefined);
+    mockRequireResourcePermission.mockResolvedValue(undefined);
+    let override: unknown;
+    const updateOne = jest.fn(async (_filter, update) => { override = update.$set['release_notes.override']; return { acknowledged: true }; });
+    mockGetCollection.mockResolvedValue({ updateOne, findOne: jest.fn(async () => ({ release_notes: { override } })) });
+    const { GET, PATCH } = await import("../route");
+    const save = async (value: unknown) => (await (await PATCH(request("/api/admin/platform-config", { method: "PATCH", body: JSON.stringify({ release_notes: { override: value } }) }))).json()).data.release_notes.override_revision;
+    const manual = { source: "manual", release_version: "V1.3.2", markdown: "    example command", markdown_repository: "", markdown_path: "", markdown_ref: "", changelog_url: "" };
+    const initial = await save(manual);
+    expect(updateOne.mock.calls.at(-1)![1].$set['release_notes.override']).toMatchObject({ release_version: "1.3.2", markdown: "    example command" });
+    const stored = (await (await GET(request("/api/admin/platform-config"))).json()).data.release_notes;
+    expect(stored.override).toMatchObject({ source: "manual", release_version: "1.3.2", markdown: "    example command" });
+    expect(stored.override_revision).toBe(initial);
+    expect(await save({ ...manual, markdown_path: "docs/inactive.md" })).toBe(initial);
+    expect(await save({ ...manual, markdown: "Changed notes" })).not.toBe(initial);
+    const repository = { ...manual, source: "repository", markdown_repository: "https://github.com/example/repository", markdown_ref: "primary", markdown_path: "docs/notes.md" };
+    const repositoryRevision = await save(repository);
+    expect(await save({ ...repository, markdown: "Inactive notes" })).toBe(repositoryRevision);
+    expect(await save({ ...repository, markdown_ref: "secondary" })).not.toBe(repositoryRevision);
   });
 });

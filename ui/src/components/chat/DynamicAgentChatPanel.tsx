@@ -1,42 +1,64 @@
 "use client";
 
+import { fetchChatRunStatus } from "@/lib/harness-engine-session-client";
+import { useComposerDraft } from "@/hooks/use-composer-draft";
+import type { AssistantDraft } from "@/lib/agentic-apps/assistant-draft";
 import { AgentAvatar } from "@/components/dynamic-agents/AgentAvatar";
 import { ContextUsageIndicator } from "@/components/chat/ContextUsageIndicator";
+import { ClaudeSessionPanel } from "@/components/chat/ClaudeSessionPanel";
+import { ApiConversationIndicator } from "@/components/chat/ApiConversationIndicator";
+import { AgentHarnessBadge } from "@/components/chat/AgentHarnessBadge";
+import { ConversationRuntimeMigration } from "@/components/chat/ConversationRuntimeMigration";
+import { ConversationViewers } from "@/components/chat/ConversationViewers";
+import { PlatformChangeReview } from "@/components/platform/PlatformChangeReview";
 import type { TaskItem } from "@/components/shared/timeline";
 import { MarkdownRenderer } from "@/components/shared/timeline";
+import { ReportProblemDialog } from "@/components/ticket/ReportProblemDialog";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/components/ui/toast";
 import { Tooltip,TooltipContent,TooltipProvider,TooltipTrigger } from "@/components/ui/tooltip";
 import { useAgentTimeline } from "@/hooks/useDynamicAgentTimeline";
 import { apiClient,APIClientError } from "@/lib/api-client";
 import { authErrorToastTitle,type AuthError } from "@/lib/auth-error";
 import { getDeterministicAgentThemeId } from "@/lib/agent-theme";
+import { interruptedAuthReason,interruptedTurnFallbackText,isAgentReadinessError } from "@/lib/chat-interrupt";
+import { chatTurnStreamEvents } from "@/lib/chat-turn-stream-events";
 import { getConfig } from "@/lib/config";
+import { captureChatFeedbackContext } from "@/lib/chat-feedback";
 import { fetchEphemeralFileContent } from "@/lib/ephemeral-files";
-import { ACCEPT_ATTRIBUTE,fileToInputFile,type InputFile,validateFiles } from "@/lib/file-attachments";
+import { useAssistantAttachments } from "@/hooks/useAssistantAttachments";
+import { acceptedExtensions, normalizeAssistantFile, validateAssistantFiles } from "@/lib/assistant-attachments";
+import { ACCEPT_ATTRIBUTE,HELPER_IMAGE_LIMITS,fileToInputFile,type InputFile,validateFiles } from "@/lib/file-attachments";
 import { getGradientColors } from "@/lib/gradient-themes";
 import { takePendingFirstMessage } from "@/lib/pending-first-message";
+import { pendingPlatformReviewId, PLATFORM_CHANGE_REVIEW_TOOL, platformChangeReviewEvent, platformReviewTimeline } from "@/lib/platform-mcp/proposal-events";
 import { getStorageMode } from "@/lib/storage-config";
 import { createSubagentResumeSeedEvents } from "@/lib/resume-subagent-context";
 import { createStreamAdapter,StreamError,type StreamCallbacks } from "@/lib/streaming";
-import { createStreamEvent,FILE_TOOL_NAMES,TODO_TOOL_NAME,type StreamEvent } from "@/lib/streaming/types";
+import { createStreamEvent,FILE_TOOL_NAMES,isFileToolName,isTodoToolName,isToolStartData,TODO_TOOL_NAME,type StreamEvent } from "@/lib/streaming/types";
 import { cn,deduplicateByKey,generateId } from "@/lib/utils";
-import { useChatStore } from "@/store/chat-store";
+import { useChatStore, type ChatStore } from "@/store/chat-store";
 import { useFeatureFlagStore } from "@/store/feature-flag-store";
-import { buildParticipants,ChatMessage as ChatMessageType,Conversation,type MessageAttachment,TurnStatus } from "@/types/a2a";
+import { ChatMessage as ChatMessageType,Conversation,type MessageAttachment,TurnStatus } from "@/types/a2a";
 import type { DynamicAgentConfig,ReasoningEffort } from "@/types/dynamic-agent";
+import type { StatusType } from "@/types/dynamic-agent-timeline";
 import { AnimatePresence,motion,useReducedMotion } from "framer-motion";
-import { Activity,AlertTriangle,ArrowDown,ArrowLeft,Check,Copy,Loader2,Paperclip,Pencil,Send,ShieldCheck,Sparkles,Square,User,X } from "lucide-react";
+import { Activity,ArrowDown,ArrowLeft,Check,Copy,Loader2,Paperclip,Pencil,RotateCcw,Send,ShieldCheck,Sparkles,Square,User,X } from "lucide-react";
 import { resolveUsableChatAgentId } from "@/lib/chat-agent-selection";
 import { AgentPicker } from "@/components/ui/agent-picker";
 import { signIn,useSession } from "next-auth/react";
 import { NavigationProgressLink } from "@/components/layout/NavigationProgressLink";
 import Image from "next/image";
-import React,{ useCallback,useEffect,useMemo,useRef,useState } from "react";
+import { useRouter } from "next/navigation";
+import { pushWithNavigationProgress } from "@/lib/navigation-progress";
+import React,{ useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState } from "react";
 import TextareaAutosize from "react-textarea-autosize";
 import { AgentTimeline,type SubagentLookupInfo } from "./DynamicAgentTimeline";
 import { Feedback,FeedbackButton } from "./FeedbackButton";
+import { MessageActionButtons } from "./MessageActionButtons";
+import type { MessageActionDeclaration } from "../../../app-sdk/assistant-options.mjs";
 import { MetadataInputForm,type InputField,type UserInputMetadata } from "./MetadataInputForm";
 import { AttachmentChips,type PendingAttachment } from "./AttachmentChips";
 import { MessageAttachments } from "./MessageAttachments";
@@ -44,8 +66,19 @@ import { RewindConfirmationDialog } from "./RewindConfirmationDialog";
 import { getFilteredCommands,SlashCommandMenu,type SlashCommand } from "./SlashCommandMenu";
 import { ToolApprovalCard } from "./ToolApprovalCard";
 import { useSlashCommands } from "./useSlashCommands";
+import { RunFollowUpButton } from "@/components/autonomous/RunFollowUpButton";
+import { useAutonomousFollowUps } from "@/hooks/use-autonomous-follow-ups";
 
-type ReadOnlyReason = 'admin_audit' | 'shared_readonly' | 'agent_deleted' | 'agent_disabled';
+const ATTACHMENT_ERROR_PREFIX = "Attachment rejected. ";
+function isAttachmentRejection(message?: ChatMessageType): boolean {
+  return message?.error === "ATTACHMENT_REJECTED";
+}
+
+const NO_AGENT_SKILLS: string[] = [];
+const PLATFORM_HELPER_MAX_MESSAGE_LENGTH = 4000;
+const BOTTOM_THRESHOLD = 24;
+
+type ReadOnlyReason = 'admin_audit' | 'shared_readonly' | 'agent_deleted' | 'agent_disabled' | 'agent_unavailable';
 
 /**
  * A message waiting in the composer queue while a turn streams. Carries any
@@ -102,10 +135,30 @@ interface ChatPanelProps {
   agentId: string; // Mandatory for Dynamic Agents
   agent?: DynamicAgentConfig | null; // Full agent config object
   isLoadingMessages?: boolean; // Whether messages are still loading (show skeleton)
-  /** Called after a deprecated conversation is linked to a usable agent. */
-  onAgentRelinked?: (agentId: string) => void;
   /** Bounded, host-validated metadata attached to each app-assistant turn. */
-  clientContext?: Record<string, unknown>;
+  clientContext?: Record<string, unknown> | (() => Record<string, unknown>);
+  composerDraft?: AssistantDraft | null;
+  onComposerDraftApplied?: (id: string) => void;
+  requestOptions?: Record<string, unknown>;
+  composerHeader?: React.ReactNode;
+  composerLabel?: string;
+  emptyStateDescription?: string;
+  agentDisplayName?: string;
+  chatStore?: ChatStore;
+  runtime?: "platform-helper";
+  onHelperConversationSaved?: (id: string) => void;
+  renderAssistantFooter?: (events: StreamEvent[]) => React.ReactNode;
+  /** App suggestions only fill the composer; sending remains an explicit user action. */
+  suggestedPrompts?: string[];
+  placeholder?: string;
+  emptyStateTitle?: string;
+  showAgentHeader?: boolean;
+  /** Show the audit logging notice when configured. Defaults to true. */
+  showAuditNotice?: boolean;
+  /** App-owned copy for the host correction form; omitted for the standard disclaimer. */
+  feedbackPrompt?: { message: string; actionLabel: string; trailingText?: string };
+  /** Actions the host app declared and enabled for this user; shown on finished assistant answers. */
+  messageActions?: MessageActionDeclaration[];
 }
 
 export function ChatPanel({
@@ -116,16 +169,28 @@ export function ChatPanel({
   agentId,
   agent,
   isLoadingMessages,
-  onAgentRelinked,
   clientContext: suppliedClientContext,
+  composerDraft,
+  onComposerDraftApplied,
+  requestOptions, composerHeader, composerLabel = "Message", suggestedPrompts, placeholder, emptyStateTitle, emptyStateDescription,
+  showAgentHeader = true, showAuditNotice = true, feedbackPrompt, messageActions, agentDisplayName,
+  chatStore: usePanelStore = useChatStore, runtime, onHelperConversationSaved, renderAssistantFooter,
 }: ChatPanelProps) {
   // Derive display values from agent object
   const agentGradient = agent?.ui?.gradient_theme ?? null;
   const agentCustomTheme = agent?.ui?.custom_theme_config ?? null;
-  const agentName = agent?.name;
-  const agentSkills = agent?.skills;
+  const isPlatformHelper = runtime === "platform-helper";
   const { data: session } = useSession();
+  const { policy, replayPolicy, pending: policyPending, error: policyError, checkFiles, retry: retryPolicy } = useAssistantAttachments(
+    isPlatformHelper ? undefined : agent?.presentation?.attachmentPolicyPath,
+    conversationId ? JSON.stringify([session?.user?.email, agentId, conversationId]) : undefined,
+  );
+  const attachmentHint = policy ? "Attach " + acceptedExtensions(policy).split(",").join(", ")
+    : isPlatformHelper ? "Attach images" : "Attach files";
+  const agentName = agentDisplayName ?? agent?.name;
+  const agentSkills = isPlatformHelper ? NO_AGENT_SKILLS : agent?.skills;
   const { toast } = useToast();
+  const router = useRouter();
   const initializeFeatureFlags = useFeatureFlagStore((s) => s.initialize);
   const autoScrollEnabled = useFeatureFlagStore((s) => s.flags.autoScroll ?? true);
   const showTimestamps = useFeatureFlagStore((s) => s.flags.showTimestamps ?? false);
@@ -142,11 +207,7 @@ export function ChatPanel({
    * `sign_in`. Returns true so callers can short-circuit the inline error
    * rendering.
    *
-   * Why a toast over inline error text: auth failures are recoverable
-   * (sign in / contact admin), not part of the conversation. Burying them
-   * inside an `**Error:** ...` blob in the assistant turn taught users to
-   * blame the agent and made the recovery path invisible. See
-   * docs/docs/specs/098-enterprise-rbac-slack-ui/how-rbac-works.md.
+   * Keep sign-in and access recovery actions visible outside the assistant response.
    */
   const showAuthErrorToast = useCallback(
     (err: AuthError) => {
@@ -185,12 +246,14 @@ export function ChatPanel({
   );
 
   const [input, setInput] = useState("");
-  const [hasRelinkedAgent, setHasRelinkedAgent] = useState(false);
-  const relinkRestoresWriteAccess = hasRelinkedAgent && (
-    readOnlyReason === 'agent_deleted' || readOnlyReason === 'agent_disabled'
-  );
-  const panelReadOnly = readOnly && !relinkRestoresWriteAccess;
-  const panelReadOnlyReason = hasRelinkedAgent ? undefined : readOnlyReason;
+  const [observedRuntime, setObservedRuntime] = useState<{ conversationId: string; harnessId: string } | null>(null);
+
+  const [feedbackFormOpen, setFeedbackFormOpen] = useState(false);
+  const [feedbackChatContext, setFeedbackChatContext] = useState<string>();
+  const showFeedbackPrompt = Boolean(feedbackPrompt && getConfig("reportProblemEnabled"));
+  const panelReadOnly = readOnly;
+  const panelReadOnlyReason = readOnlyReason;
+  const [startingNewChat, setStartingNewChat] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
@@ -218,7 +281,7 @@ export function ChatPanel({
   const commandPanelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollViewportRef = useRef<HTMLDivElement>(null);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const timelineContentRef = useRef<HTMLDivElement>(null);
 
   // User input form state (HITL - Human-in-the-Loop)
   const [pendingUserInput, setPendingUserInput] = useState<{
@@ -227,6 +290,7 @@ export function ChatPanel({
     contextId?: string;
     // SSE/Dynamic Agent specific fields
     isSSE?: boolean;
+    interruptId?: string;
     agentId?: string;
   } | null>(null);
 
@@ -255,15 +319,18 @@ export function ChatPanel({
   const [checkingInterrupt, setCheckingInterrupt] = useState(false);
 
   // Auto-scroll state
-  const [isUserScrolledUp, setIsUserScrolledUp] = useState(false);
   const [showScrollButton, setShowScrollButton] = useState(false);
-  const isAutoScrollingRef = useRef(false);
-  const loadingOlderRef = useRef(false);
+  const followLatestRef = useRef(true);
+  const initialScrollRef = useRef(true);
+  const revealLatestRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
+  const lastViewportHeightRef = useRef(0);
+  const loadingOlderRef = useRef<string | null>(null);
   const queueFlushInProgressRef = useRef(false);
 
   const {
-    activeConversationId,
-    getActiveConversation,
+    activeConversationId: storeActiveConversationId,
+    getActiveConversation: getStoreActiveConversation,
     createConversation,
     addMessage,
     updateMessage,
@@ -283,41 +350,40 @@ export function ChatPanel({
     messageHistory,
     updateConversationTitle,
     clearConversationInputRequired,
-  } = useChatStore();
+  } = usePanelStore();
+  const activeConversationId = conversationId ?? storeActiveConversationId;
+  const getActiveConversation = useCallback(() => conversationId
+    ? usePanelStore.getState().conversations.find((candidate) => candidate.id === conversationId)
+    : getStoreActiveConversation(), [conversationId, getStoreActiveConversation, usePanelStore]);
 
-  // Re-link this deprecated/deleted-agent conversation to the platform default agent,
-  // then reload the page so ChatContainer picks up the new participants.
-  const handleStartNewConversation = useCallback(async () => {
-    if (!conversationId) return;
-    setHasRelinkedAgent(true);
+  useEffect(() => {
+    setFeedbackFormOpen(false);
+    setFeedbackChatContext(undefined);
+  }, [conversationId, activeConversationId]);
+
+  // A different agent starts a separate chat. The original history, sharing,
+  // and runtime binding remain attached to the original conversation.
+  const startNewChat = useCallback(async (chosenId?: string) => {
+    if (startingNewChat) return;
+    setStartingNewChat(true);
     try {
-      const agentId = await resolveUsableChatAgentId();
-      const newParticipants = buildParticipants(agentId);
-      await apiClient.updateConversation(conversationId, {
-        participants: newParticipants,
-      });
-      setHasRelinkedAgent(true);
-      // Patch the Zustand store in-place so ChatContainer sees the new participants
-      // immediately — it skips the API fetch when the conversation is already cached.
-      useChatStore.setState((state) => ({
-        conversations: state.conversations.map((c) =>
-          c.id === conversationId ? { ...c, participants: newParticipants } : c,
-        ),
-      }));
-      onAgentRelinked?.(agentId);
+      const nextAgentId = chosenId ?? await resolveUsableChatAgentId();
+      const id = await createConversation(nextAgentId, { activate: false });
+      pushWithNavigationProgress(router, `/chat/${encodeURIComponent(id)}`);
     } catch (err) {
-      setHasRelinkedAgent(false);
-      toast(`Could not resume conversation: ${(err as Error).message}`, "error", 8000);
+      toast(`Could not start a new chat: ${(err as Error).message}`, "error", 8000);
+    } finally {
+      setStartingNewChat(false);
     }
-  }, [conversationId, onAgentRelinked, toast]);
+  }, [createConversation, router, startingNewChat, toast]);
 
-  // "Choose agent" picker state — loaded lazily when the deprecated-agent banner is shown.
+  // New-chat agent picker, loaded only while agent recovery actions are visible.
   const [showAgentPicker, setShowAgentPicker] = useState(false);
   const [availableAgents, setAvailableAgents] = useState<{ value: string; label: string }[]>([]);
   const [chosenAgentId, setChosenAgentId] = useState("");
 
   useEffect(() => {
-    const isDeprecatedBanner = readOnlyReason === 'agent_deleted' || readOnlyReason === 'agent_disabled';
+    const isDeprecatedBanner = ['agent_deleted', 'agent_disabled', 'agent_unavailable'].includes(readOnlyReason ?? '');
     if (!isDeprecatedBanner || availableAgents.length > 0) return;
     fetch("/api/dynamic-agents/available", { cache: "no-store" })
       .then((r) => r.json())
@@ -330,33 +396,46 @@ export function ChatPanel({
       .catch(() => {/* non-critical — picker just stays empty */});
   }, [readOnlyReason, availableAgents.length]);
 
-  const handleResumeWithChosenAgent = useCallback(async () => {
-    if (!conversationId || !chosenAgentId) return;
-    setHasRelinkedAgent(true);
-    try {
-      const newParticipants = buildParticipants(chosenAgentId);
-      await apiClient.updateConversation(conversationId, { participants: newParticipants });
-      setHasRelinkedAgent(true);
-      useChatStore.setState((state) => ({
-        conversations: state.conversations.map((c) =>
-          c.id === conversationId ? { ...c, participants: newParticipants } : c,
-        ),
-      }));
-      onAgentRelinked?.(chosenAgentId);
-    } catch (err) {
-      setHasRelinkedAgent(false);
-      toast(`Could not resume conversation: ${(err as Error).message}`, "error", 8000);
-    }
-  }, [conversationId, chosenAgentId, onAgentRelinked, toast]);
-
   // Slash command registry
-  const slashCommands = useSlashCommands(agentSkills, agent?.allowed_tools, agent?.subagents);
-
-  // Get access token from session (if SSO is enabled and user is authenticated)
-  const ssoEnabled = getConfig('ssoEnabled');
-  const accessToken = ssoEnabled ? session?.accessToken : undefined;
+  const availableSlashCommands = useSlashCommands(agentSkills, agent?.allowed_tools, agent?.subagents);
+  const slashCommands = useMemo(() => isPlatformHelper
+    ? availableSlashCommands.filter((command) => command.id === "clear")
+    : availableSlashCommands, [availableSlashCommands, isPlatformHelper]);
 
   const conversation = getActiveConversation();
+  const conversationTitle = usePanelStore((state) => state.conversations
+    .find((item) => item.id === (conversationId ?? state.activeConversationId))
+    ?.title?.trim()) || "New chat";
+  const isAutonomousHistory = conversation?.source === "autonomous";
+  const promptSuggestions = suggestedPrompts?.filter(prompt => prompt.trim()).slice(0, 8) ?? [];
+  const autonomousFollowUps = useAutonomousFollowUps(
+    isAutonomousHistory && !panelReadOnly ? conversation?.task_id : undefined,
+  );
+
+  const [connectedModelDisplay, setConnectedModelDisplay] = useState<{ id: string; name: string } | null>(null);
+  const configuredModelId = agent?.model?.id ?? "";
+  const hasNamedConnection = /^[0-9a-fA-F-]{36}-[0-9a-f]{16}$/.test(configuredModelId);
+  const composerModelLabel = hasNamedConnection
+    ? connectedModelDisplay?.id === configuredModelId ? connectedModelDisplay.name : "Connected model"
+    : configuredModelId || "Model";
+
+  useEffect(() => {
+    if (!hasNamedConnection) return;
+    const controller = new AbortController();
+    void fetch(`/api/llm-models?id=${encodeURIComponent(configuredModelId)}`, { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`Model metadata returned ${response.status}`);
+        const payload = await response.json();
+        if (!controller.signal.aborted && typeof payload.data?.name === "string") {
+          setConnectedModelDisplay({ id: configuredModelId, name: payload.data.name });
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) console.warn("Connected model display metadata is unavailable");
+      });
+    return () => controller.abort();
+  }, [configuredModelId, hasNamedConnection]);
+
   const configuredReasoningEffort = agent?.model?.reasoning_effort ?? "medium";
   const requestReasoningEffort = supportedReasoningEfforts?.includes(reasoningEffort)
     ? reasoningEffort
@@ -416,7 +495,7 @@ export function ChatPanel({
       if (getStorageMode() === "mongodb") {
         await apiClient.patchConversationMetadata(convId, { reasoning_effort: effort });
       }
-      useChatStore.setState((state) => ({
+      usePanelStore.setState((state) => ({
         conversations: state.conversations.map((item) =>
           item.id === convId
             ? { ...item, metadata: { ...item.metadata, reasoning_effort: effort } }
@@ -434,7 +513,7 @@ export function ChatPanel({
       }
       return "error";
     }
-  }, [activeConversationId, agentId, createConversation, supportedReasoningEfforts, toast]);
+  }, [activeConversationId, agentId, createConversation, supportedReasoningEfforts, toast, usePanelStore]);
 
   const showEffortStatus = useCallback((
     text: string,
@@ -514,7 +593,7 @@ export function ChatPanel({
 
   // Fetch all available agents once for subagent lookup
   useEffect(() => {
-    if (subagentCacheFetchedRef.current) return;
+    if (isPlatformHelper || subagentCacheFetchedRef.current) return;
     subagentCacheFetchedRef.current = true;
 
     const fetchAgents = async () => {
@@ -542,7 +621,7 @@ export function ChatPanel({
     };
 
     fetchAgents();
-  }, []);
+  }, [isPlatformHelper]);
 
   // Callback to look up subagent info by name
   const getSubagentInfo = useCallback((subagentName: string): SubagentLookupInfo | undefined => {
@@ -554,32 +633,45 @@ export function ChatPanel({
   const isThisConversationStreaming = activeConversationId
     ? isConversationStreaming(activeConversationId)
     : false;
+  const streamingMessageId = usePanelStore(state => activeConversationId ? state.streamingConversations.get(activeConversationId)?.messageId : undefined);
+  const readOnlySubscription = usePanelStore(state => activeConversationId ? state.streamingConversations.get(activeConversationId)?.readOnly : false);
+  const isStopping = usePanelStore(state => activeConversationId ? state.streamingConversations.get(activeConversationId)?.stopping === true : false);
+  const stopError = usePanelStore(state => activeConversationId ? state.streamingConversations.get(activeConversationId)?.stopError : undefined);
+  const externalActivity = usePanelStore(state => activeConversationId ? state.externalActivity[activeConversationId] : undefined);
+  const migrationActivity = usePanelStore(state => conversationId ? state.externalActivity[conversationId] : undefined);
+  const isRemoteResponse = !!externalActivity && !isThisConversationStreaming;
+  const stageDraftAttachment = useCallback((id: string, file: File) => {
+    setAttachments((current) => current.some((item) => item.id === id) ? current : [...current, { id, file }]);
+  }, []);
+  useComposerDraft({
+    draft: composerDraft,
+    enabled: !readOnly && !isLoadingMessages && !isRemoteResponse,
+    setInput,
+    inputRef,
+    onAttachment: stageDraftAttachment,
+    onApplied: onComposerDraftApplied,
+  });
+  useEffect(() => {
+    if (isRemoteResponse) setIsRewindConfirmationOpen(false);
+  }, [isRemoteResponse]);
   const hasAssistantMessageForInterruptCheck = conversation?.messages?.some((message) => message.role === "assistant") ?? false;
+  const latestMessage = conversation?.messages.at(-1);
+  const platformReviewPending = latestMessage?.role === "assistant" && latestMessage.turnStatus === "waiting_for_input"
+    ? pendingPlatformReviewId(latestMessage.streamEvents)
+    : undefined;
 
-  // Check if user is near the bottom of the scroll area
-  const isNearBottom = useCallback(() => {
+  const scrollToBottom = useCallback(() => {
+    followLatestRef.current = true;
     const viewport = scrollViewportRef.current;
-    if (!viewport) return true;
-
-    // During streaming, use a much larger threshold to prevent false positives
-    // when content updates faster than scroll can complete
-    const threshold = isThisConversationStreaming ? 300 : 100; // pixels from bottom
-    const { scrollTop, scrollHeight, clientHeight } = viewport;
-    return scrollHeight - scrollTop - clientHeight < threshold;
-  }, [isThisConversationStreaming]);
-
-  // Scroll to bottom with smooth animation
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
-    if (messagesEndRef.current) {
-      isAutoScrollingRef.current = true;
-      messagesEndRef.current.scrollIntoView({ behavior, block: "end" });
-      // Reset auto-scrolling flag after animation
-      setTimeout(() => {
-        isAutoScrollingRef.current = false;
-        setIsUserScrolledUp(false);
-        setShowScrollButton(false);
-      }, behavior === "smooth" ? 300 : 0);
+    if (!viewport?.clientHeight) {
+      revealLatestRef.current = true;
+      return;
     }
+    viewport.scrollTop = viewport.scrollHeight;
+    lastScrollTopRef.current = viewport.scrollTop;
+    lastViewportHeightRef.current = viewport.clientHeight;
+    revealLatestRef.current = false;
+    setShowScrollButton(false);
   }, []);
 
   const loadOlderMessages = useCallback(() => {
@@ -590,104 +682,91 @@ export function ChatPanel({
     const viewport = scrollViewportRef.current;
     if (!viewport) return;
     const previousScrollHeight = viewport.scrollHeight;
-    const previousScrollTop = viewport.scrollTop;
-    loadingOlderRef.current = true;
+    loadingOlderRef.current = activeConversationId;
     void loadOlderMessagesFromServer(activeConversationId).finally(() => {
       requestAnimationFrame(() => {
-        const currentViewport = scrollViewportRef.current;
-        if (currentViewport) {
-          currentViewport.scrollTop =
-            currentViewport.scrollHeight - previousScrollHeight + previousScrollTop;
+        if (loadingOlderRef.current !== activeConversationId) return;
+        loadingOlderRef.current = null;
+        if (viewport === scrollViewportRef.current && viewport.clientHeight && !followLatestRef.current) {
+          // Keep the previously visible messages in place when history is prepended.
+          viewport.scrollTop += viewport.scrollHeight - previousScrollHeight;
+          lastScrollTopRef.current = viewport.scrollTop;
         }
-        loadingOlderRef.current = false;
       });
     });
   }, [activeConversationId, loadOlderMessagesFromServer, messageHistory]);
 
-  // Handle scroll events to detect user scrolling
-  const handleScroll = useCallback(() => {
-    // Ignore scroll events caused by auto-scrolling
-    if (isAutoScrollingRef.current) return;
-
-    const nearBottom = isNearBottom();
-    setIsUserScrolledUp(!nearBottom);
-    setShowScrollButton(!nearBottom);
-    if ((scrollViewportRef.current?.scrollTop ?? Number.POSITIVE_INFINITY) < 80) {
-      loadOlderMessages();
-    }
-  }, [isNearBottom, loadOlderMessages]);
-
-  const handleWheel = useCallback((event: WheelEvent) => {
-    if (event.deltaY < 0 && (scrollViewportRef.current?.scrollTop ?? 0) < 80) {
-      loadOlderMessages();
-    }
-  }, [loadOlderMessages]);
-
-  // Set up scroll listener
   useEffect(() => {
     const viewport = scrollViewportRef.current;
     if (!viewport) return;
-
+    const handleScroll = () => {
+      const { scrollTop, scrollHeight, clientHeight } = viewport;
+      if (!clientHeight || lastScrollTopRef.current === scrollTop) return;
+      if (autoScrollEnabled && followLatestRef.current && lastViewportHeightRef.current !== clientHeight) {
+        // A viewport resize can move the scrollbar before its observer runs.
+        scrollToBottom();
+        return;
+      }
+      lastScrollTopRef.current = scrollTop;
+      lastViewportHeightRef.current = clientHeight;
+      const nearBottom = scrollHeight - scrollTop - clientHeight <= BOTTOM_THRESHOLD;
+      followLatestRef.current = nearBottom;
+      setShowScrollButton(!nearBottom);
+      if (scrollTop < 80) loadOlderMessages();
+    };
+    const handleWheel = (event: WheelEvent) => {
+      if (event.deltaY < 0 && viewport.scrollTop < 80) loadOlderMessages();
+    };
     viewport.addEventListener("scroll", handleScroll, { passive: true });
     viewport.addEventListener("wheel", handleWheel, { passive: true });
     return () => {
       viewport.removeEventListener("scroll", handleScroll);
       viewport.removeEventListener("wheel", handleWheel);
     };
-  }, [handleScroll, handleWheel]);
+  }, [autoScrollEnabled, loadOlderMessages, scrollToBottom]);
 
-  // Auto-scroll when new messages arrive (only if user hasn't scrolled up)
-  useEffect(() => {
-    if (autoScrollEnabled && !isUserScrolledUp) {
-      scrollToBottom("smooth");
+  useLayoutEffect(() => {
+    followLatestRef.current = true;
+    initialScrollRef.current = true;
+    revealLatestRef.current = false;
+    lastScrollTopRef.current = 0;
+    loadingOlderRef.current = null;
+  }, [activeConversationId]);
+
+  const hasMessages = Boolean(conversation?.messages.length);
+  const updateTimelineScroll = useCallback(() => {
+    const viewport = scrollViewportRef.current;
+    if (!viewport?.clientHeight) return;
+
+    const initialScroll = initialScrollRef.current && hasMessages && !isLoadingMessages;
+    if (initialScroll) initialScrollRef.current = false;
+    if (initialScroll || revealLatestRef.current || (autoScrollEnabled && followLatestRef.current)) {
+      scrollToBottom();
+    } else {
+      const distance = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+      setShowScrollButton(distance > BOTTOM_THRESHOLD);
     }
-  }, [conversation?.messages?.length, isUserScrolledUp, scrollToBottom, autoScrollEnabled]);
+  }, [autoScrollEnabled, hasMessages, isLoadingMessages, scrollToBottom]);
 
-  // Auto-scroll during streaming only if user is near the bottom
-  // Depend on both message content AND streamEvents length since timeline renders from SSE events
-  const latestMessageContent = conversation?.messages?.at(-1)?.content;
-  const streamEventCount = conversation?.streamEvents?.length;
-  useEffect(() => {
-    if (autoScrollEnabled && isThisConversationStreaming && !isUserScrolledUp) {
-      scrollToBottom("instant");
-    }
-  }, [latestMessageContent, streamEventCount, isThisConversationStreaming, isUserScrolledUp, scrollToBottom, autoScrollEnabled]);
+  const messageCount = conversation?.messages.length ?? 0;
+  useLayoutEffect(() => {
+    updateTimelineScroll();
+    // The browser can clamp the viewport while the final Markdown replaces the preview.
+    const frame = requestAnimationFrame(updateTimelineScroll);
+    return () => cancelAnimationFrame(frame);
+  }, [activeConversationId, isThisConversationStreaming, messageCount, updateTimelineScroll]);
 
-  // ResizeObserver-based auto-scroll: catches DOM changes from morphdom patches
-  // that happen asynchronously after React renders (marked parses async, then
-  // morphdom patches the DOM directly). Without this, scrollToBottom fires before
-  // the DOM height has actually grown.
+  // Observe both late Markdown rendering and changes to the visible area (such
+  // as reopening the Helper or resizing its composer).
   useEffect(() => {
     const viewport = scrollViewportRef.current;
-    if (!viewport || !autoScrollEnabled) return;
-
-    const observer = new ResizeObserver(() => {
-      if (isThisConversationStreaming && !isUserScrolledUp && messagesEndRef.current) {
-        messagesEndRef.current.scrollIntoView({ behavior: "instant", block: "end" });
-      }
-    });
-
-    // Observe the first child of the viewport (the content wrapper)
-    const content = viewport.firstElementChild;
-    if (content) {
-      observer.observe(content);
-    }
-
+    const content = timelineContentRef.current;
+    if (!viewport || !content || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateTimelineScroll);
+    observer.observe(viewport);
+    observer.observe(content);
     return () => observer.disconnect();
-  }, [isThisConversationStreaming, isUserScrolledUp, autoScrollEnabled]);
-
-  // Reset scroll state when conversation changes.
-  useEffect(() => {
-    setIsUserScrolledUp(false);
-    setShowScrollButton(false);
-    loadingOlderRef.current = false;
-    // Scroll to bottom when switching conversations. Use rAF to wait for
-    // the browser to lay out the newly rendered messages, then scroll.
-    const raf = requestAnimationFrame(() => {
-      scrollToBottom("instant");
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [activeConversationId, scrollToBottom]);
+  }, [updateTimelineScroll]);
 
   const recoveringMessageId = null;
 
@@ -696,14 +775,13 @@ export function ChatPanel({
   // ═══════════════════════════════════════════════════════════════
   useEffect(() => {
     // Skip if no conversationId (new conversation) or agentId
-    if (!conversationId || !agentId) return;
+    if (isPlatformHelper || !conversationId || !agentId || isAutonomousHistory || panelReadOnly) return;
     
     // Wait for messages to be loaded (race condition on page refresh:
     // this effect can fire before ChatContainer finishes loading messages
     // from MongoDB, causing lastMsg to be undefined and recovery to fail)
     if (isLoadingMessages) return;
-    if (isThisConversationStreaming) return;
-    // assisted-by Codex Codex-sonnet-4-6
+    if (isThisConversationStreaming || isRemoteResponse) return;
     // Empty chats have no assistant turn to attach restored HITL state to.
     if (!hasAssistantMessageForInterruptCheck) return;
 
@@ -715,6 +793,7 @@ export function ChatPanel({
 
     const checkInterruptState = async () => {
       setCheckingInterrupt(true);
+      const checkedMessageId = usePanelStore.getState().conversations.find(c => c.id === conversationId)?.messages.at(-1)?.id;
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), 5000);
       try {
@@ -733,11 +812,23 @@ export function ChatPanel({
             const idata = interruptData.interrupt_data;
             
             // Get the last message from the store (already loaded by ChatContainer)
-            const currentConv = useChatStore.getState().conversations.find(c => c.id === conversationId);
+            const currentConv = usePanelStore.getState().conversations.find(c => c.id === conversationId);
             const lastMsg = currentConv?.messages?.[currentConv.messages.length - 1];
             
             if (lastMsg && lastMsg.role === "assistant") {
               if (idata.type === "tool_approval") {
+                if (idata.tool_name === PLATFORM_CHANGE_REVIEW_TOOL) {
+                  const pause = platformChangeReviewEvent(idata.interrupt_id, idata.tool_args);
+                  if (pause && lastMsg.id === checkedMessageId && !usePanelStore.getState().streamingConversations.has(conversationId) &&
+                      (lastMsg.turnStatus !== "waiting_for_input" || pendingPlatformReviewId(lastMsg.streamEvents) !== pause.metadata?.change_id)) {
+                    updateMessage(conversationId, lastMsg.id, {
+                      isFinal: false,
+                      turnStatus: "waiting_for_input",
+                      streamEvents: [...(lastMsg.streamEvents ?? []), pause],
+                    });
+                  }
+                  return;
+                }
                 // Build tools list from tool_approvals if available, else single tool
                 const tools = idata.tool_approvals && idata.tool_approvals.length > 1
                   ? idata.tool_approvals.map((t: { tool_name: string; tool_args: Record<string, unknown>; allowed_decisions?: string[] }) => ({
@@ -780,6 +871,7 @@ export function ChatPanel({
                     input_fields: inputFields,
                   },
                   contextId: conversationId,
+                  interruptId: idata.interrupt_id,
                   isSSE: true,
                   agentId: agentId,
                 });
@@ -797,7 +889,7 @@ export function ChatPanel({
     };
 
     checkInterruptState();
-  }, [conversationId, agentId, isLoadingMessages, isThisConversationStreaming, hasAssistantMessageForInterruptCheck]);
+  }, [conversationId, agentId, isLoadingMessages, isThisConversationStreaming, hasAssistantMessageForInterruptCheck, isAutonomousHistory, isRemoteResponse, panelReadOnly, isPlatformHelper, updateMessage, usePanelStore]);
 
   // ═══════════════════════════════════════════════════════════════
   // FILES & TASKS FETCH (for timeline display in latest message)
@@ -805,7 +897,7 @@ export function ChatPanel({
 
   // Fetch files from API
   useEffect(() => {
-    if (!conversationId || !agentId) {
+    if (isPlatformHelper || !conversationId || !agentId) {
       setTimelineFiles([]);
       filesFetchedForRef.current = null;
       return;
@@ -840,7 +932,7 @@ export function ChatPanel({
     };
 
     fetchFiles();
-  }, [conversationId, agentId, filesFetchKey]);
+  }, [conversationId, agentId, filesFetchKey, isPlatformHelper]);
 
   // Handle file download
   const handleTimelineFileDownload = useCallback(
@@ -934,7 +1026,7 @@ export function ChatPanel({
   const lastMsgEventsLen = conversation?.messages?.[conversation.messages.length - 1]?.streamEvents?.length ?? 0;
 
   useEffect(() => {
-    if (pendingUserInput || isThisConversationStreaming) return;
+    if (isPlatformHelper || pendingUserInput || isThisConversationStreaming || isAutonomousHistory) return;
     if (!conversation || conversation.messages.length === 0) return;
 
     const messages = conversation.messages;
@@ -959,7 +1051,7 @@ export function ChatPanel({
     const inputEvent = [...streamEventsFromConv].reverse().find((e) => e.type === "input_required");
 
     if (inputEvent && inputEvent.inputRequiredData) {
-       const { prompt, fields } = inputEvent.inputRequiredData;
+       const { prompt, fields, interrupt_id: savedInterruptId } = inputEvent.inputRequiredData;
 
        // Check if already answered
        const assistantIdx = messages.findIndex(m => m.id === lastMsg.id);
@@ -991,13 +1083,14 @@ export function ChatPanel({
             input_fields: inputFields,
           },
           contextId: activeConversationId,
+          interruptId: savedInterruptId,
           isSSE: true,
           agentId: agentId,
        });
     }
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeConversationId, conversation?.messages?.length, conversation?.streamEvents?.length, lastMsgEventsLen, isThisConversationStreaming, agentId]);
+  }, [activeConversationId, conversation?.messages?.length, conversation?.streamEvents?.length, lastMsgEventsLen, isThisConversationStreaming, agentId, isAutonomousHistory, isPlatformHelper]);
 
   const handleCopy = async (content: string, id: string) => {
     await navigator.clipboard.writeText(content);
@@ -1014,12 +1107,15 @@ export function ChatPanel({
     hitlFormRequested: boolean;
     hasError: boolean;
     errorMessage?: string;
+    serverCompleted?: boolean;
+    serverCancelled?: boolean;
+    appendParagraph?: boolean;
     /** Epoch ms when the turn was submitted — used to derive latency_ms. */
     startedAt?: number;
   }
 
   // Get the protocol-agnostic adapter config
-  const agentProtocol = getConfig('agentProtocol');
+  const agentProtocol = isPlatformHelper ? "agui" : getConfig("agentProtocol");
 
   /**
    * Build StreamCallbacks that wire adapter events into the Zustand store,
@@ -1051,7 +1147,12 @@ export function ChatPanel({
     };
 
     return {
+    onRuntime(harnessId) { setObservedRuntime({ conversationId: convId, harnessId }); },
     onContent(text, namespace) {
+      if (text && loopState.appendParagraph) {
+        text = "\n\n" + text;
+        loopState.appendParagraph = false;
+      }
       loopState.accumulatedText += text;
       loopState.rawStreamContent += text;
 
@@ -1082,6 +1183,10 @@ export function ChatPanel({
       }
     },
 
+    onToolOutput(toolCallId, result, namespace) {
+      const event = createStreamEvent("tool_output", { tool_call_id: toolCallId, result, namespace });
+      addStreamEvent(event, convId);
+    },
     onToolEnd(toolCallId, toolName, error, namespace, args, result) {
       const resolvedName = toolName ?? toolCallIdToName.get(toolCallId);
       // Parse accumulated args string (from AG-UI TOOL_CALL_ARGS deltas) into object.
@@ -1117,6 +1222,11 @@ export function ChatPanel({
     },
 
     onInputRequired(interruptId, prompt, fields, agent) {
+      if (isPlatformHelper) {
+        loopState.hasError = true;
+        loopState.errorMessage = "The helper cannot resume an interrupted turn. Send a new message to continue.";
+        return;
+      }
       loopState.hitlFormRequested = true;
 
       const streamEvent = createStreamEvent("input_required", {
@@ -1149,6 +1259,7 @@ export function ChatPanel({
         },
         contextId: convId,
         isSSE: true,
+        interruptId,
         agentId,
       });
 
@@ -1159,6 +1270,22 @@ export function ChatPanel({
     },
 
     onToolApprovalRequired(interruptId, toolName, toolArgs, allowedDecisions, agent, toolApprovals) {
+      if (toolName === PLATFORM_CHANGE_REVIEW_TOOL) {
+        const pause = platformChangeReviewEvent(interruptId, toolArgs);
+        if (!pause) {
+          loopState.hasError = true;
+          loopState.errorMessage = "The platform review could not be opened.";
+          return;
+        }
+        loopState.hitlFormRequested = true;
+        addStreamEvent(pause, convId);
+        return;
+      }
+      if (isPlatformHelper) {
+        loopState.hasError = true;
+        loopState.errorMessage = "Use the proposal controls in this conversation to approve platform changes.";
+        return;
+      }
       loopState.hitlFormRequested = true;
 
       const streamEvent = createStreamEvent("input_required", {
@@ -1211,7 +1338,12 @@ export function ChatPanel({
     },
 
     onDone() {
-      // Finalization handled after adapter.streamMessage resolves
+      loopState.serverCompleted = true;
+    },
+
+    onCancelled() {
+      loopState.serverCompleted = true;
+      loopState.serverCancelled = true;
     },
 
     onError(message) {
@@ -1219,7 +1351,7 @@ export function ChatPanel({
       loopState.hasError = true;
       loopState.errorMessage = message;
     },
-  }; }, [agentId, addStreamEvent, updateMessage, setPendingUserInput, setFilesFetchKey, setTimelineTasks, setContextUsage]);
+  }; }, [agentId, addStreamEvent, updateMessage, setPendingUserInput, setFilesFetchKey, setTimelineTasks, setContextUsage, isPlatformHelper]);
 
   /**
    * Finalize a stream loop — copies conversation-level streamEvents to the
@@ -1231,7 +1363,7 @@ export function ChatPanel({
     state: StreamLoopState,
   ) => {
     // Check if the message was already finalized (e.g., by cancelConversationRequest)
-    const currentConv = useChatStore.getState().conversations.find((c: Conversation) => c.id === conversationId);
+    const currentConv = usePanelStore.getState().conversations.find((c: Conversation) => c.id === conversationId);
     const currentMsg = currentConv?.messages.find((m: ChatMessageType) => m.id === assistantMsgId);
     const wasAlreadyCancelled = currentMsg?.isFinal && currentMsg?.turnStatus === "interrupted";
 
@@ -1243,8 +1375,12 @@ export function ChatPanel({
       return;
     }
 
+    if (!state.hitlFormRequested && !state.serverCompleted && !state.hasError) {
+      state.hasError = true;
+      state.errorMessage = "The connection ended before the server confirmed completion.";
+    }
     const isFinal = !state.hitlFormRequested;
-    const turnStatus: TurnStatus = state.hitlFormRequested
+    const turnStatus: TurnStatus = state.serverCancelled ? "cancelled" : state.hitlFormRequested
       ? "waiting_for_input"
       : state.hasError
         ? "interrupted"
@@ -1253,14 +1389,21 @@ export function ChatPanel({
     // Client-measured end-to-end latency for the turn. Only recorded on a
     // clean completion (a HITL pause or error would skew response-time stats).
     const latencyMs =
-      isFinal && !state.hasError && state.startedAt != null
+      isFinal && !state.hasError && !state.serverCancelled && state.startedAt != null
         ? Date.now() - state.startedAt
         : undefined;
 
+    const finalContent = state.accumulatedText || (
+      state.hasError && state.errorMessage
+        ? `**Error:** ${state.errorMessage}`
+        : ""
+    );
+
     updateMessage(conversationId, assistantMsgId, {
-      content: state.accumulatedText,
+      content: finalContent,
       rawStreamContent: state.rawStreamContent,
       isFinal,
+      isInterrupted: false,
       turnStatus,
       ...(state.errorMessage ? { error: state.errorMessage } : {}),
       streamEvents: turnStreamEvents.length > 0 ? turnStreamEvents : undefined,
@@ -1269,18 +1412,133 @@ export function ChatPanel({
       ...(latencyMs != null && { latencyMs }),
     });
     setConversationStreaming(conversationId, null);
-    // Store's setConversationStreaming(null) hook auto-saves after 500ms.
-  }, [updateMessage, setConversationStreaming, agentName]);
+  }, [updateMessage, setConversationStreaming, agentName, usePanelStore]);
+
+  const recoveredRuns = useRef(new Map<string, string>());
+  const discoveredRuns = useRef(new Map<string, string>());
+  const recoveryRetries = useRef(new Map<string, { runId: string; attempts: number; after: number }>());
+  const recoveryMessageId = conversation?.messages?.at(-1)?.id;
+  const recoveryMessageRole = conversation?.messages?.at(-1)?.role;
+  const recoveryMessageFinal = conversation?.messages?.at(-1)?.isFinal;
+  const recoveryTurnId = conversation?.messages?.at(-1)?.turnId;
+  useEffect(() => {
+    if (isPlatformHelper || !activeConversationId || isLoadingMessages || isThisConversationStreaming || isAutonomousHistory) return;
+    let disposed = false;
+    let polling = false;
+    let watchEngine = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const recoveryController = new AbortController();
+    const reconcile = async () => {
+      if (disposed || polling) return;
+      clearTimeout(timer);
+      polling = true;
+      try {
+        const response = await fetchChatRunStatus(agentId, activeConversationId, recoveryController.signal);
+        if (disposed) return;
+        if (!response.ok) { watchEngine = false; return; }
+        const { data } = await response.json();
+        if (disposed) return;
+        watchEngine = data?.runtime === "harness_engine" || data?.runtime === "unbound";
+        if (data?.runtime === "harness_engine" && typeof data.harness_id === "string") {
+          setObservedRuntime(current => current?.conversationId === activeConversationId && current.harnessId === data.harness_id
+            ? current : { conversationId: activeConversationId, harnessId: data.harness_id });
+        }
+        if (!watchEngine || typeof data.run_id !== "string" || !data.run_id || typeof data.turn_id !== "string" || !data.turn_id) return;
+        if (usePanelStore.getState().streamingConversations.has(activeConversationId)) return;
+        // Maintenance runs (handoff/rewind) have no chat turn identity. They must
+        // never replace an unfinished answer or confirm that earlier turn.
+        let messages = usePanelStore.getState().conversations.find(c => c.id === activeConversationId)?.messages;
+        if (!messages?.some(message => message.turnId === data.turn_id)) {
+          discoveredRuns.current.set(activeConversationId, data.run_id);
+          await usePanelStore.getState().loadMessagesFromServer(activeConversationId, { force: true });
+          if (disposed) return;
+          messages = usePanelStore.getState().conversations.find(c => c.id === activeConversationId)?.messages;
+        }
+        const last = messages?.findLast(message => message.turnId === data.turn_id);
+        if (!last || data.status === "waiting_for_input") return;
+        const retry = recoveryRetries.current.get(activeConversationId);
+        const retrying = retry?.runId === data.run_id;
+        if (retrying && Date.now() < retry.after) return;
+        if (!retrying && data.status !== "running" && last.role === "assistant" && last.isFinal) return;
+        if (recoveredRuns.current.get(activeConversationId) === data.run_id) return;
+        // A popup and the full chat share this store. Only one subscriber rebuilds
+        // the current turn; its command and checkpoints remain server-owned.
+        if (usePanelStore.getState().streamingConversations.has(activeConversationId)) return;
+        recoveredRuns.current.set(activeConversationId, data.run_id);
+        const observeOnly = panelReadOnly || data.is_run_owner === false || discoveredRuns.current.get(activeConversationId) === data.run_id || last.id !== messages?.at(-1)?.id;
+        // Periodic persistence omits an unfinished assistant placeholder. Rebuild
+        // it from the admitted run rather than submitting the saved prompt again.
+        const assistantId = last.role === "assistant" ? last.id : addMessage(
+          activeConversationId, { role: "assistant", content: "", isFinal: false }, data.turn_id,
+        );
+        const adapter = createStreamAdapter({ protocol: agentProtocol as "custom" | "agui" });
+        const state: StreamLoopState = { accumulatedText: "", rawStreamContent: "", hitlFormRequested: false, hasError: false };
+        clearStreamEvents(activeConversationId);
+        updateMessage(activeConversationId, assistantId, { isFinal: false, error: undefined, ...(observeOnly && { isReadOnlyReplay: true }),
+          ...(last.role === "user" && { timestamp: last.timestamp }) });
+        setConversationStreaming(activeConversationId, { conversationId: activeConversationId, messageId: assistantId,
+          client: { abort: () => adapter.abort() }, streamAdapter: adapter, readOnly: observeOnly,
+          stopping: data.cancellation_requested === true });
+        try {
+          await adapter.recoverRun(data.run_id, buildStreamCallbacks(activeConversationId, assistantId, state, new Map()), activeConversationId);
+        } catch (error) {
+          state.hasError = true;
+          state.errorMessage = error instanceof Error ? error.message : "Run recovery failed";
+        }
+        if (!state.serverCompleted && !state.hitlFormRequested) {
+          recoveredRuns.current.delete(activeConversationId);
+          const attempts = retrying ? retry.attempts + 1 : 1;
+          recoveryRetries.current.set(activeConversationId, { runId: data.run_id, attempts,
+            after: Date.now() + Math.min(30_000, 3000 * 2 ** Math.min(attempts - 1, 4)) });
+        } else {
+          recoveryRetries.current.delete(activeConversationId);
+        }
+        finalizeStreamLoop(activeConversationId, assistantId, state);
+      } catch (error) {
+        if (!disposed) console.error("[DynamicAgent] Run status recovery failed", error);
+      } finally {
+        polling = false;
+        if (!disposed && watchEngine) timer = setTimeout(() => { void reconcile(); }, 3000);
+      }
+    };
+    const onFocus = () => { if (watchEngine) void reconcile(); };
+    const onVisible = () => { if (document.visibilityState === "visible") onFocus(); };
+    void reconcile();
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
+      recoveryController.abort();
+    };
+  }, [activeConversationId, agentId, agentProtocol, isLoadingMessages, isThisConversationStreaming, isRemoteResponse,
+    isAutonomousHistory, panelReadOnly, recoveryMessageId, recoveryMessageRole, recoveryMessageFinal, recoveryTurnId, addMessage, clearStreamEvents, updateMessage, setConversationStreaming,
+    buildStreamCallbacks, finalizeStreamLoop, isPlatformHelper, usePanelStore]);
 
   // A queued batch renders as separate user bubbles but is sent as one prompt,
   // producing one coherent assistant response for the whole batch.
-  const submitMessageBatch = useCallback(async (messagesToSend: QueuedMessage[]) => {
-    const validMessages = messagesToSend.filter(
+  const submitMessageBatch = useCallback(async (messagesToSend: QueuedMessage[], revealLatest = true, replay = false, onRegistered?: () => void) => {
+    if (isAutonomousHistory || platformReviewPending) return;
+    const candidates = messagesToSend.filter(
       (message) => message.text.trim() || message.files.length > 0,
     );
-    if (validMessages.length === 0 || isThisConversationStreaming) return;
-    const messageToSend = buildQueuedBatchPrompt(validMessages);
+    if (candidates.length === 0 || isThisConversationStreaming || isRemoteResponse) return;
+    const limits = policy ?? (replay ? replayPolicy : undefined);
+    const validMessages = limits ? candidates.map(message => ({
+      ...message, files: message.files.map(file => normalizeAssistantFile(limits, file)),
+    })) : candidates;
+    const prompt = buildQueuedBatchPrompt(validMessages);
+    // App streams require a non-empty prompt even for file-only turns.
+    const messageToSend = limits && !prompt.trim() ? "Summarize the attached file." : prompt;
     const filesToSend = validMessages.flatMap((message) => message.files);
+
+    const reason = checkFiles(filesToSend, replay);
+    if (reason) {
+      toast(reason, "error");
+      return;
+    }
 
     // Create conversation if needed. This hits POST /api/chat/conversations
     // which is gated by the Web UI backend auth middleware, so we have to handle the
@@ -1317,16 +1575,22 @@ export function ChatPanel({
     const conv = getActiveConversation();
     const clientContext: Record<string, unknown> = {
       source: "webui",
-      ...suppliedClientContext,
+      ...(typeof suppliedClientContext === "function" ? suppliedClientContext() : suppliedClientContext),
       ...(conv?.sharing && { chat_sharing: conv.sharing }),
     };
     clearStreamEvents(convId);
+    if (revealLatest) revealLatestRef.current = true;
 
     // Add user message - generate turnId for this request/response pair.
     // Retain the attachments on the rendered turn so the upload shows in the
     // transcript (base64 size ≈ 3/4 of the string length, close enough for the
     // size label). Persistence caps large images in saveMessagesToServer.
     const turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+    // Hand off only admitted entries. Preserve edits and additions made while waiting.
+    if (!revealLatest) {
+      const sent = new Set(validMessages.map(message => message.id));
+      setQueuedMessages(current => current.filter(message => !sent.has(message.id)));
+    }
     validMessages.forEach((queuedMessage) => {
       const attachments: MessageAttachment[] = queuedMessage.files.map((file) => ({
         mime_type: file.mime_type,
@@ -1350,7 +1614,7 @@ export function ChatPanel({
     // Create protocol-agnostic adapter
     const adapter = createStreamAdapter({
       protocol: agentProtocol as "custom" | "agui",
-      accessToken,
+      destination: runtime,
     });
 
     const loopState: StreamLoopState = {
@@ -1362,25 +1626,67 @@ export function ChatPanel({
     };
     const toolCallIdToName = new Map<string, string>();
 
-    // Mark this conversation as streaming
-    setConversationStreaming(convId, {
+    const registration = {
       conversationId: convId,
       messageId: assistantMsgId,
       client: { abort: () => adapter.abort() },
       streamAdapter: adapter,
-    });
+    };
+    setConversationStreaming(convId, { ...registration, awaitingAdmission: true });
+    onRegistered?.();
+
+    const admissionIsCurrent = () => {
+      const current = usePanelStore.getState().streamingConversations.get(convId);
+      return current?.messageId === assistantMsgId && current.streamAdapter === adapter && !current.stopping;
+    };
+    const cancelPendingAdmission = () => {
+      const state = usePanelStore.getState();
+      const assistant = state.conversations.find(conversation => conversation.id === convId)
+        ?.messages.find(message => message.id === assistantMsgId);
+      if (!assistant || assistant.turnStatus === "cancelled") return;
+      updateMessage(convId, assistantMsgId, { isFinal: true, turnStatus: "cancelled", isInterrupted: false });
+      const current = state.streamingConversations.get(convId);
+      if (current?.messageId === assistantMsgId && current.streamAdapter === adapter) {
+        setConversationStreaming(convId, null);
+      } else {
+        void state.saveMessagesToServer(convId, { assistantMessageId: assistantMsgId });
+      }
+    };
+    let dispatched = false;
 
     try {
       const callbacks = buildStreamCallbacks(convId, assistantMsgId, loopState, toolCallIdToName);
+      if (isPlatformHelper && onHelperConversationSaved) {
+        // The Helper saves the user turn before admitting the stream.
+        const admittedConversationId = convId;
+        callbacks.onAdmitted = () => onHelperConversationSaved(admittedConversationId);
+      }
 
+      // A detached run can outlive this tab. Persist every user bubble before
+      // dispatch so reopening can match its turn ID and replay the durable run.
+      await usePanelStore.getState().saveMessagesToServer(convId, {
+        skipNonFinal: true,
+        requireSuccess: true,
+      });
+
+      // Stop or another subscriber may replace this turn while its save waits.
+      // Never dispatch it afterward or clear a newer turn's registration.
+      if (!admissionIsCurrent()) {
+        cancelPendingAdmission();
+        return;
+      }
+      setConversationStreaming(convId, registration);
+      dispatched = true;
       await adapter.streamMessage(
         {
           message: messageToSend,
           conversationId: convId,
           agentId,
           turnId,
+          assistantMessageId: assistantMsgId,
           reasoningEffort: requestReasoningEffort,
           clientContext,
+          forwardedProps: requestOptions,
           ...(filesToSend.length > 0 && { files: filesToSend }),
         },
         callbacks,
@@ -1390,33 +1696,52 @@ export function ChatPanel({
       finalizeStreamLoop(convId, assistantMsgId, loopState);
 
     } catch (error) {
+      if (dispatched && filesToSend.length && error instanceof StreamError && [400, 413, 415, 422].includes(error.status) &&
+          ["FILES_NOT_SUPPORTED", "ATTACHMENT_TOO_LARGE", "INVALID_ATTACHMENT"].includes(error.code ?? "")) {
+        if (usePanelStore.getState().streamingConversations.get(convId)?.messageId !== assistantMsgId) return;
+        updateMessage(convId, assistantMsgId, {
+          content: ATTACHMENT_ERROR_PREFIX + error.message.slice(0, 500), error: "ATTACHMENT_REJECTED", isFinal: true, turnStatus: "interrupted",
+        });
+        setConversationStreaming(convId, null);
+        return;
+      }
+      if (!dispatched && !admissionIsCurrent()) {
+        cancelPendingAdmission();
+        return;
+      }
       console.error("[DynamicAgent] Stream error:", error);
+      if (isPlatformHelper && error instanceof StreamError) {
+        setInput((current) => current || messageToSend);
+      }
 
-      // Auth failures (401/403/503-pdp_unavailable) come through as
-      // StreamError with structured fields populated by the Web UI backend. Surface
+      // Both message saves and streams carry structured auth failures. Surface
       // them as a toast (with sign-in CTA when applicable) instead of
       // burying them inside the assistant turn — see showAuthErrorToast
       // for the rationale.
-      const isAuthError = error instanceof StreamError && error.isAuthError();
+      const authInterruptedReason = interruptedAuthReason(error);
+      const isAuthError = (error instanceof StreamError && error.isAuthError()) ||
+        (error instanceof APIClientError && (error.reason || error.status === 401 || error.status === 403));
       if (isAuthError) {
-        const se = error as StreamError;
         showAuthErrorToast({
-          status: se.status,
-          message: se.message,
-          code: se.code,
-          reason: se.reason,
-          action: se.action,
+          status: error.status,
+          message: error.message,
+          code: error.code,
+          reason: error.reason,
+          action: error.action,
         });
       } else if (!(error as Error).message?.startsWith("Session expired:")) {
         appendToMessage(convId, assistantMsgId, `\n\n**Error:** ${(error as Error).message || "Failed to connect to agent endpoint"}`);
       }
-      // Set interrupted status on error
+      // Set interrupted status on error; tag sign-in auth failures so the UI can
+      // show a session-expired hint instead of the generic "no content" copy.
       updateMessage(convId!, assistantMsgId, {
         turnStatus: "interrupted" as TurnStatus,
+        ...(authInterruptedReason ? { error: authInterruptedReason } : {}),
+        ...(isAgentReadinessError(error) ? { error: "HARNESS_AGENT_NOT_READY", isFinal: true } : {}),
       });
       setConversationStreaming(convId, null);
     }
-  }, [isThisConversationStreaming, activeConversationId, accessToken, agentId, agentProtocol, getActiveConversation, createConversation, clearStreamEvents, addMessage, appendToMessage, updateMessage, setConversationStreaming, buildStreamCallbacks, finalizeStreamLoop, requestReasoningEffort, session?.user, showAuthErrorToast, suppliedClientContext, toast]);
+  }, [policy, replayPolicy, checkFiles, isAutonomousHistory, isThisConversationStreaming, activeConversationId, agentId, agentProtocol, getActiveConversation, createConversation, clearStreamEvents, addMessage, appendToMessage, updateMessage, setConversationStreaming, buildStreamCallbacks, finalizeStreamLoop, requestReasoningEffort, session?.user, showAuthErrorToast, suppliedClientContext, toast, requestOptions, isRemoteResponse, isPlatformHelper, platformReviewPending, runtime, onHelperConversationSaved, usePanelStore]);
 
   const submitMessage = useCallback(
     (messageToSend: string, filesToSend: InputFile[] = []) => submitMessageBatch([{
@@ -1426,6 +1751,29 @@ export function ChatPanel({
     }]),
     [submitMessageBatch],
   );
+
+  // Retry re-sends a prompt as a new turn and keeps the existing history; edit
+  // (below) rewinds the conversation instead.
+  const handleRetry = useCallback((messages: ChatMessageType[]) => {
+    if (isThisConversationStreaming) return;
+    if (messages.some((message) => message.attachments?.some((attachment) => !attachment.data))) {
+      toast(
+        "This prompt has an attachment that is no longer available. Re-upload it in a new message instead.",
+        "error",
+        8000,
+      );
+      return;
+    }
+    void submitMessageBatch(messages.map((message) => ({
+      id: generateId(),
+      text: message.content,
+      files: (message.attachments ?? []).map((attachment) => ({
+        mime_type: attachment.mime_type,
+        name: attachment.name,
+        data: attachment.data!,
+      })),
+    })), true, true);
+  }, [isThisConversationStreaming, submitMessageBatch, toast]);
 
   const startEditingMessage = useCallback((message: ChatMessageType) => {
     setIsRewindConfirmationOpen(false);
@@ -1441,7 +1789,7 @@ export function ChatPanel({
   }, [isSavingEdit]);
 
   const requestEditedMessageSave = useCallback(() => {
-    if (!editingMessageId || !activeConversationId || isSavingEdit) return;
+    if (!editingMessageId || !activeConversationId || isSavingEdit || isRemoteResponse) return;
     const targetMessage = getActiveConversation()?.messages.find(
       (message) => message.id === editingMessageId,
     );
@@ -1466,12 +1814,24 @@ export function ChatPanel({
     editDraft,
     editingMessageId,
     getActiveConversation,
+    isRemoteResponse,
     isSavingEdit,
     toast,
   ]);
 
+  // Keep an explicit replacement until the local transcript owns the bytes.
+  // A second validation can fail after a successful, irreversible rewind.
+  const restoreDraft = useCallback((text: string, files: InputFile[]) => {
+    const restored = files.map(file => ({
+      id: generateId(),
+      file: new File([Uint8Array.from(atob(file.data), c => c.charCodeAt(0))], file.name, { type: file.mime_type }),
+    }));
+    setInput(current => [current, text].filter(Boolean).join("\n"));
+    setAttachments(current => [...current, ...restored]);
+  }, []);
+
   const saveEditedMessage = useCallback(async () => {
-    if (!editingMessageId || !activeConversationId || isSavingEdit) return;
+    if (!editingMessageId || !activeConversationId || isSavingEdit || isRemoteResponse) return;
     const targetMessage = getActiveConversation()?.messages.find(
       (message) => message.id === editingMessageId,
     );
@@ -1499,13 +1859,33 @@ export function ChatPanel({
       data: attachment.data!,
     }));
 
+    const fileError = checkFiles(files, true);
+    if (fileError) {
+      toast(fileError, "error");
+      setIsRewindConfirmationOpen(false);
+      return;
+    }
     setIsSavingEdit(true);
+    let needsRestore = false;
     try {
       await saveMessagesToServer(activeConversationId);
+      // Activity may have started while the pending message save completed.
+      const current = usePanelStore.getState();
+      if (current.externalActivity[activeConversationId] || current.streamingConversations.has(activeConversationId)) {
+        setIsRewindConfirmationOpen(false);
+        return;
+      }
+      const changed = checkFiles(files, true);
+      if (changed) {
+        setIsRewindConfirmationOpen(false);
+        toast(changed, "error");
+        return;
+      }
       await apiClient.rewindConversation(activeConversationId, {
         agent_id: agentId,
         message_id: editingMessageId,
       });
+      needsRestore = true;
       truncateConversationFromMessage(activeConversationId, editingMessageId);
       setQueuedMessages([]);
       setPendingUserInput(null);
@@ -1515,7 +1895,11 @@ export function ChatPanel({
       setIsRewindConfirmationOpen(false);
       setEditingMessageId(null);
       setEditDraft("");
-      await submitMessage(editDraft, files);
+      if (usePanelStore.getState().streamingConversations.has(activeConversationId) ||
+          usePanelStore.getState().externalActivity[activeConversationId]) return;
+      await submitMessageBatch([{ id: generateId(), text: editDraft, files }], true, true, () => {
+        needsRestore = false;
+      });
     } catch (error) {
       toast(
         `Could not edit message: ${error instanceof Error ? error.message : String(error)}`,
@@ -1524,58 +1908,88 @@ export function ChatPanel({
       );
     } finally {
       setIsSavingEdit(false);
+      if (needsRestore) restoreDraft(editDraft, files);
     }
   }, [
     activeConversationId,
     agentId,
     cancelEditingMessage,
+    checkFiles,
     clearConversationInputRequired,
     editDraft,
     editingMessageId,
     getActiveConversation,
+    isRemoteResponse,
     isSavingEdit,
     saveMessagesToServer,
-    submitMessage,
+    submitMessageBatch,
+    restoreDraft,
     toast,
     truncateConversationFromMessage,
+    usePanelStore,
   ]);
 
   // The Home page hero composer creates a conversation and navigates here
   // before a message can be sent (this panel only mounts once a conversation
   // id is in the URL) — pick up its stashed first message and send it once
   // through the normal pipeline rather than duplicating it there.
-  const pendingFirstMessageSentRef = useRef(false);
   useEffect(() => {
-    if (pendingFirstMessageSentRef.current || panelReadOnly) return;
-    const pending = takePendingFirstMessage(conversationId);
+    // Home can navigate here before the receiving agent's catalog entry arrives.
+    if (isPlatformHelper || panelReadOnly ||
+        isThisConversationStreaming || isRemoteResponse || platformReviewPending || isAutonomousHistory ||
+        pendingUserInput || pendingToolApproval || agent === null || agent?._id && agent._id !== agentId) return;
+    if (usePanelStore.getState().streamingConversations.has(conversationId)) return;
+    const pending = takePendingFirstMessage(conversationId, policyPending);
     if (pending) {
-      pendingFirstMessageSentRef.current = true;
+      const reason = checkFiles(pending.files);
+      if (reason) {
+        restoreDraft(pending.text, pending.files);
+        toast(reason, "error");
+        return;
+      }
       void submitMessage(pending.text, pending.files);
     }
-  }, [conversationId, panelReadOnly, submitMessage]);
+  }, [conversationId, panelReadOnly, submitMessage, isPlatformHelper, policyPending, agent, agentId, checkFiles, toast, restoreDraft, usePanelStore,
+    isThisConversationStreaming, isRemoteResponse, platformReviewPending, isAutonomousHistory, pendingUserInput, pendingToolApproval]);
 
-  // Flush the entire queue atomically so it creates one assistant turn.
+  // Keep file-bearing prompts separate when an app sets per-turn limits.
   useEffect(() => {
     if (
       isThisConversationStreaming ||
+      isRemoteResponse ||
       queuedMessages.length === 0 ||
       queueFlushInProgressRef.current ||
       pendingUserInput ||
-      pendingToolApproval
+      pendingToolApproval ||
+      platformReviewPending
     ) return;
 
-    const batch = queuedMessages;
+    // The Home effect may have registered a turn earlier in this same render.
+    if (activeConversationId && usePanelStore.getState().streamingConversations.has(activeConversationId)) return;
+    const waitingForAgent = agent === null || (agent?._id && agent._id !== agentId);
+    const sendable = queuedMessages.filter(item => !item.files.length || (!waitingForAgent && !checkFiles(item.files)));
+    if (!sendable.length) return;
+    const batch = isPlatformHelper || (policy && sendable.some(item => item.files.length))
+      ? sendable.slice(0, 1) : sendable;
     queueFlushInProgressRef.current = true;
-    setQueuedMessages([]);
-    void submitMessageBatch(batch).finally(() => {
+    void submitMessageBatch(batch, false).finally(() => {
       queueFlushInProgressRef.current = false;
     });
   }, [
     isThisConversationStreaming,
+    isRemoteResponse,
     pendingToolApproval,
     pendingUserInput,
+    platformReviewPending,
     queuedMessages,
+    activeConversationId,
+    usePanelStore,
+    agent,
+    agentId,
+    checkFiles,
+    policy,
     submitMessageBatch,
+    isPlatformHelper,
   ]);
 
   // Handle /skills locally so command output stays out of conversation context.
@@ -1696,8 +2110,13 @@ export function ChatPanel({
 
   // Handle /clear command
   const handleClearCommand = useCallback(async () => {
+    if (isPlatformHelper && activeConversationId) {
+      cancelConversationRequest(activeConversationId);
+      setQueuedMessages([]);
+      usePanelStore.getState().clearAllConversations();
+    }
     await createConversation(agentId);
-  }, [createConversation, agentId]);
+  }, [createConversation, agentId, activeConversationId, cancelConversationRequest, isPlatformHelper, usePanelStore]);
 
   const handleStop = useCallback(() => {
     if (activeConversationId) {
@@ -1724,10 +2143,15 @@ export function ChatPanel({
   // toasting anything rejected so the user knows why it didn't attach.
   const addFiles = useCallback((incoming: File[]) => {
     if (incoming.length === 0) return;
+    if (policyPending || policyError) {
+      toast(policyError ?? "Checking supported attachments…", "error");
+      return;
+    }
     setAttachments((prev) => {
-      const { accepted, rejected } = validateFiles(
+      const { accepted, rejected } = policy ? validateAssistantFiles(policy, prev.map(a => a.file), incoming) : validateFiles(
         prev.map((a) => a.file),
         incoming,
+        isPlatformHelper ? HELPER_IMAGE_LIMITS : undefined,
       );
       if (rejected.length > 0) {
         const detail = rejected.map((r) => `${r.name}: ${r.reason}`).join("\n");
@@ -1744,7 +2168,7 @@ export function ChatPanel({
       }));
       return [...prev, ...staged];
     });
-  }, [toast]);
+  }, [isPlatformHelper, policy, policyError, policyPending, toast]);
 
   const removeAttachment = useCallback((id: string) => {
     setAttachments((prev) => prev.filter((a) => a.id !== id));
@@ -1788,13 +2212,14 @@ export function ChatPanel({
 
   // Wrapper for form submission that uses input state
   const handleSubmit = useCallback(async (forceSend = false) => {
+    if (isStopping || platformReviewPending) return;
     // Allow a turn with text OR attachments (a file-only send is valid).
     if (!input.trim() && attachments.length === 0) return;
 
     // Check for slash commands via the registry
     const trimmed = input.trim();
     const effortMatch = trimmed.match(/^\/effort(?:\s+(.*))?$/i);
-    if (effortMatch) {
+    if (effortMatch && !isPlatformHelper) {
       setInput("");
       await handleEffortCommand(effortMatch[1] ?? "");
       return;
@@ -1811,11 +2236,29 @@ export function ChatPanel({
       }
     }
 
+    if (attachments.length && (agent === null || (agent?._id && agent._id !== agentId))) {
+      toast("Checking the selected agent’s attachments…", "error");
+      return;
+    }
+    if (attachments.length && (policyPending || policyError)) {
+      toast(policyError ?? "Checking supported attachments…", "error");
+      return;
+    }
     // Encode staged attachments once, up front, so both the queue and the
     // direct-send path carry the same InputFile[] shape the backend expects.
-    const encodedFiles: InputFile[] = attachments.length
-      ? await Promise.all(attachments.map((a) => fileToInputFile(a.file)))
-      : [];
+    let encodedFiles: InputFile[];
+    try {
+      encodedFiles = await Promise.all(attachments.map((a) => fileToInputFile(a.file)));
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "Could not read the attachment.", "error");
+      return;
+    }
+
+    const invalid = checkFiles(encodedFiles);
+    if (invalid) {
+      toast(invalid, "error");
+      return;
+    }
 
     // While a response streams, retain each prompt as a distinct queued bubble.
     if (isThisConversationStreaming && !forceSend) {
@@ -1832,6 +2275,15 @@ export function ChatPanel({
 
     // If streaming and force sending, stop current task first
     if (isThisConversationStreaming && forceSend) {
+      if (activeConversationId && usePanelStore.getState().streamingConversations.get(activeConversationId)?.streamAdapter?.canRecoverOnRefresh) {
+        // Keep the replacement prompt queued behind the server's stop/drain
+        // fence. A fixed delay cannot prove that a dispatched tool has ended.
+        setQueuedMessages([{ id: generateId(), text: input.trim(), files: encodedFiles }]);
+        setInput("");
+        setAttachments([]);
+        handleStop();
+        return;
+      }
       handleStop();
       // Clear queued messages when force sending
       setQueuedMessages([]);
@@ -1851,15 +2303,16 @@ export function ChatPanel({
     setAttachments([]);
 
     await submitMessage(message, encodedFiles);
-  }, [input, attachments, submitMessage, isThisConversationStreaming, pendingUserInput, slashCommands, executeSlashCommand, handleEffortCommand, handleStop]);
+  }, [agent, agentId, checkFiles, policyPending, policyError, toast, input, attachments, submitMessage, isThisConversationStreaming, isStopping, activeConversationId, pendingUserInput, platformReviewPending, slashCommands, executeSlashCommand, handleEffortCommand, handleStop, isPlatformHelper, usePanelStore]);
 
   // Auto-submit pending message from use case selection
   useEffect(() => {
+    if (isPlatformHelper || activeConversationId !== storeActiveConversationId) return;
     const pendingMessage = consumePendingMessage();
     if (pendingMessage) {
       submitMessage(pendingMessage);
     }
-  }, [activeConversationId, consumePendingMessage, submitMessage]);
+  }, [activeConversationId, consumePendingMessage, submitMessage, isPlatformHelper, storeActiveConversationId]);
 
   // Stable callback for feedback changes
   const handleFeedbackChange = useCallback((messageId: string, feedback: Feedback) => {
@@ -1867,6 +2320,74 @@ export function ChatPanel({
       updateMessageFeedback(activeConversationId, messageId, feedback);
     }
   }, [activeConversationId, updateMessageFeedback]);
+
+  const resumePlatformReview = useCallback(async (messageId: string, changeId: string) => {
+    if (!activeConversationId || panelReadOnly) return;
+    const state = usePanelStore.getState();
+    if (state.activeConversationId !== activeConversationId ||
+        state.streamingConversations.has(activeConversationId) || state.externalActivity[activeConversationId]) return;
+    const message = state.conversations.find(item => item.id === activeConversationId)?.messages.at(-1);
+    if (!message?.turnId || message.id !== messageId || message.turnStatus !== "waiting_for_input" ||
+        pendingPlatformReviewId(message.streamEvents) !== changeId) return;
+
+    const adapter = createStreamAdapter({ protocol: agentProtocol as "custom" | "agui", destination: runtime });
+    const clientContext = {
+      source: "webui",
+      ...(typeof suppliedClientContext === "function" ? suppliedClientContext() : suppliedClientContext),
+    };
+    const setTurnEvents = (events: StreamEvent[]) => usePanelStore.setState(store => ({
+      conversations: store.conversations.map(item => item.id === activeConversationId ? { ...item, streamEvents: events } : item),
+    }));
+    const priorEvents = message.streamEvents ?? [];
+    const pause = priorEvents.findLast(event => event.type === "input_required" && !event.namespace?.length);
+    setTurnEvents(priorEvents.map(event => event === pause
+      ? { ...event, metadata: { type: "platform_change_resumed", change_id: changeId } }
+      : event));
+    const registration = {
+      conversationId: activeConversationId,
+      messageId,
+      client: { abort: () => adapter.abort() },
+      streamAdapter: adapter,
+    };
+    setConversationStreaming(activeConversationId, registration);
+    const isCurrent = () => usePanelStore.getState().streamingConversations.get(activeConversationId)?.streamAdapter === adapter;
+    const loopState: StreamLoopState = {
+      accumulatedText: message.content,
+      rawStreamContent: message.rawStreamContent ?? message.content,
+      appendParagraph: Boolean(message.content.trim()),
+      hitlFormRequested: false,
+      hasError: false,
+      startedAt: Date.now(),
+    };
+    try {
+      await adapter.resumeStream({
+        conversationId: activeConversationId,
+        agentId,
+        turnId: message.turnId,
+        resumeData: JSON.stringify({ type: "platform_change", change_id: changeId }),
+        reasoningEffort: requestReasoningEffort,
+        clientContext,
+        forwardedProps: requestOptions,
+      }, buildStreamCallbacks(activeConversationId, messageId, loopState, new Map()));
+      if (!isCurrent()) return;
+      if (loopState.hasError || (!loopState.serverCompleted && !loopState.hitlFormRequested)) {
+        throw new Error("The platform review continuation did not finish.");
+      }
+      finalizeStreamLoop(activeConversationId, messageId, loopState);
+    } catch (error) {
+      if (isCurrent()) {
+        setTurnEvents(priorEvents);
+        updateMessage(activeConversationId, messageId, {
+          content: message.content,
+          rawStreamContent: message.rawStreamContent,
+        });
+        setConversationStreaming(activeConversationId, null);
+      }
+      throw error;
+    }
+  }, [activeConversationId, panelReadOnly, usePanelStore, agentProtocol, runtime, suppliedClientContext,
+    setConversationStreaming, agentId, requestReasoningEffort, requestOptions,
+    buildStreamCallbacks, finalizeStreamLoop, updateMessage]);
 
   // Handle user input form submission via SSE/Dynamic Agents resume
   const handleUserInputSubmitSSE = useCallback(async (formData: Record<string, string>) => {
@@ -1897,19 +2418,18 @@ export function ChatPanel({
     // Create protocol-agnostic adapter for resume
     const adapter = createStreamAdapter({
       protocol: agentProtocol as "custom" | "agui",
-      accessToken,
     });
 
     // Build client context for system prompt rendering and user_info tool
     const conv = getActiveConversation();
     const clientContext: Record<string, unknown> = {
       source: "webui",
-      ...suppliedClientContext,
+      ...(typeof suppliedClientContext === "function" ? suppliedClientContext() : suppliedClientContext),
       ...(conv?.sharing && { chat_sharing: conv.sharing }),
     };
 
     // Send form data as discriminated resume payload
-    const formDataJson = JSON.stringify({ type: "form_input", values: formData });
+    const formDataJson = JSON.stringify({ type: "form_input", values: formData, interrupt_id: pendingUserInput.interruptId });
 
     setConversationStreaming(activeConversationId, {
       conversationId: activeConversationId,
@@ -1931,7 +2451,7 @@ export function ChatPanel({
       const callbacks = buildStreamCallbacks(activeConversationId, assistantMsgId, loopState, toolCallIdToName);
 
       await adapter.resumeStream(
-        { conversationId: activeConversationId, agentId: resumeAgentId, resumeData: formDataJson, reasoningEffort: requestReasoningEffort, clientContext },
+        { conversationId: activeConversationId, agentId: resumeAgentId, resumeData: formDataJson, turnId, assistantMessageId: assistantMsgId, reasoningEffort: requestReasoningEffort, clientContext, forwardedProps: requestOptions },
         callbacks,
       );
 
@@ -1945,10 +2465,10 @@ export function ChatPanel({
       updateMessage(activeConversationId, assistantMsgId, { turnStatus: "interrupted" as TurnStatus });
       setConversationStreaming(activeConversationId, null);
     }
-  }, [pendingUserInput, activeConversationId, accessToken, agentProtocol, addMessage, updateMessage,
+  }, [pendingUserInput, activeConversationId, agentProtocol, addMessage, updateMessage,
       appendToMessage, addStreamEvent, setConversationStreaming,
       clearStreamEvents, getActiveConversation, buildStreamCallbacks, finalizeStreamLoop,
-      suppliedClientContext, requestReasoningEffort]);
+      suppliedClientContext, requestReasoningEffort, requestOptions]);
 
   // Handle tool approval decisions (approve/reject/edit)
   // Shows cards sequentially; only resumes after all tools are decided.
@@ -2002,12 +2522,11 @@ export function ChatPanel({
 
     const adapter = createStreamAdapter({
       protocol: agentProtocol as "custom" | "agui",
-      accessToken,
     });
 
     const clientContext: Record<string, unknown> = {
       source: "webui",
-      ...suppliedClientContext,
+      ...(typeof suppliedClientContext === "function" ? suppliedClientContext() : suppliedClientContext),
     };
 
     // Build resume payload using the format expected by the runtime.
@@ -2032,6 +2551,7 @@ export function ChatPanel({
         }),
       };
     }
+    resumePayload.interrupt_id = pendingToolApproval.interruptId;
     const resumeData = JSON.stringify(resumePayload);
 
     setConversationStreaming(activeConversationId, {
@@ -2053,7 +2573,7 @@ export function ChatPanel({
     try {
       const callbacks = buildStreamCallbacks(activeConversationId, assistantMsgId, loopState, toolCallIdToName);
       await adapter.resumeStream(
-        { conversationId: activeConversationId, agentId: resumeAgentId, resumeData, reasoningEffort: requestReasoningEffort, clientContext },
+        { conversationId: activeConversationId, agentId: resumeAgentId, resumeData, turnId, assistantMessageId: assistantMsgId, reasoningEffort: requestReasoningEffort, clientContext, forwardedProps: requestOptions },
         callbacks,
       );
       finalizeStreamLoop(activeConversationId, assistantMsgId, loopState);
@@ -2065,9 +2585,9 @@ export function ChatPanel({
       });
       setConversationStreaming(activeConversationId, null);
     }
-  }, [pendingToolApproval, activeConversationId, accessToken, agentProtocol, addMessage, updateMessage,
+  }, [pendingToolApproval, activeConversationId, agentProtocol, addMessage, updateMessage,
       addStreamEvent, setConversationStreaming, clearStreamEvents, getActiveConversation,
-      buildStreamCallbacks, finalizeStreamLoop, suppliedClientContext, requestReasoningEffort]);
+      buildStreamCallbacks, finalizeStreamLoop, suppliedClientContext, requestReasoningEffort, requestOptions]);
 
   // Handle slash command detection in input
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -2144,6 +2664,7 @@ export function ChatPanel({
   }, [input, executeSlashCommand, submitMessage, activeConversationId, updateConversationTitle]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing) return;
     if (commandPanel) {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -2209,14 +2730,84 @@ export function ChatPanel({
     }
   };
 
+  const showClaudeSession = !agent?.presentation?.app && (observedRuntime?.conversationId === activeConversationId
+    ? ["claude_code_acp", "claude_code_cli_acp"].includes(observedRuntime.harnessId ?? "")
+    : !conversation?.messages.length && ["claude_code_acp", "claude_code_cli_acp"].includes(agent?.execution_harness_id ?? ""));
+  const headerControls = (
+    <div className="flex max-w-full flex-wrap items-center justify-end gap-1">
+      {apiConversation && <ApiConversationIndicator readOnly={panelReadOnly} />}
+      <ConversationViewers conversationId={conversationId ?? activeConversationId} />
+      {showClaudeSession ? (
+        <ClaudeSessionPanel activity={isStopping ? "stopping" : externalActivity?.state ?? (isThisConversationStreaming ? "running" : "idle")}
+          cli={(observedRuntime?.conversationId === activeConversationId ? observedRuntime.harnessId : agent?.execution_harness_id) === "claude_code_cli_acp"}
+          readOnly={panelReadOnly || Boolean(readOnlySubscription)} />
+      ) : showAgentHeader && (agent ? (
+        <AgentHarnessBadge harnessId={agent.execution_harness_id} presentation={agent.presentation} />
+      ) : (
+        <Skeleton className="h-6 w-24 rounded-full" />
+      ))}
+    </div>
+  );
+
   return (
-    <div className="h-full w-full flex flex-col bg-background relative">
+    <div data-tour="chat-response" className="h-full w-full flex flex-col bg-background relative">
+      {showAgentHeader && <div
+        className="flex min-h-14 shrink-0 flex-wrap items-center gap-3 bg-gradient-to-r from-primary/[0.06] via-background/70 to-background px-4 py-2"
+        aria-label={`Chat: ${conversationTitle}`}
+      >
+        <div className="relative shrink-0">
+        <AgentAvatar
+          agent={agent}
+          agentId={agentId}
+          rounded="rounded-lg"
+          size="h-9 w-9"
+          iconSize="h-4 w-4"
+          isLoading={!agent && !readOnly}
+        />
+          {agent && <AgentHarnessBadge compact harnessId={observedRuntime?.conversationId === activeConversationId ? observedRuntime.harnessId : agent.execution_harness_id} presentation={agent.presentation} className="absolute -bottom-1 -right-1 rounded-sm bg-card ring-2 ring-card" />}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div aria-live="polite" aria-atomic="true">
+            <h1
+              key={conversationTitle}
+              className={cn(
+                "truncate text-sm font-semibold",
+                !conversation?.titleManuallySet && "motion-safe:animate-in motion-safe:fade-in motion-safe:duration-200",
+              )}
+              title={conversationTitle}
+            >
+              {conversationTitle}
+            </h1>
+          </div>
+          <p className="truncate text-xs text-muted-foreground" title={agentName || agentId}>
+            {agentName || agentId}
+          </p>
+        </div>
+        {headerControls}
+      </div>}
+      {!showAgentHeader && !isPlatformHelper && <div className="shrink-0 self-end px-3 py-1">{headerControls}</div>}
+
+      {!isPlatformHelper && conversationId && !panelReadOnly && !isAutonomousHistory && !isLoadingMessages &&
+        (!agent?.execution_harness_id || agent.execution_harness_id === "dynamic_agents") &&
+        !agent?.presentation?.app && getStorageMode() === "mongodb" && (
+          <ConversationRuntimeMigration key={`${agentId}:${conversationId}`} agentId={agentId} conversationId={conversationId}
+            busy={isConversationStreaming(conversationId) || Boolean(migrationActivity)} />
+        )}
+
       {/* Messages Area */}
-      <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
-        <ScrollArea className="flex-1" viewportRef={scrollViewportRef}>
-          <div className="max-w-7xl mx-auto pl-1 pr-1 py-4 space-y-6">
+      <div className="relative flex-1 min-h-0 overflow-hidden flex flex-col">
+        <ScrollArea className="min-h-0 flex-1" viewportRef={scrollViewportRef} viewportClassName="[overflow-anchor:none]">
+          <div ref={timelineContentRef} className="max-w-7xl mx-auto pl-1 pr-1 py-4 space-y-6">
+            {conversation?.source === "autonomous" && (
+              <div className="mx-3 rounded-md border border-blue-500/30 bg-blue-500/10 px-3 py-2 text-sm text-foreground">
+                This chat contains automated runs and is read-only. Select
+                <span className="font-medium"> Continue this run</span> to discuss any result
+                in a separate manual follow-up chat. Each follow-up has its own copy of
+                that run&apos;s context.
+              </div>
+            )}
             {!conversation?.messages.length && (
-              <div className="text-center py-20">
+              <div className={cn("text-center", isPlatformHelper ? "px-3 py-6" : "py-20")}>
                 {isLoadingMessages ? (
                   <>
                     <div className="w-16 h-16 mx-auto mb-6 rounded-2xl gradient-primary-br flex items-center justify-center">
@@ -2238,7 +2829,15 @@ export function ChatPanel({
                       icon={Sparkles}
                       useGlobalTheme
                     />
-                    <h2 className="text-2xl font-bold mb-4">Welcome to {getConfig('appName')}</h2>
+                    <h2 className="text-2xl font-bold mb-4">{emptyStateTitle ?? `Welcome to ${getConfig('appName')}`}</h2>
+                    {!panelReadOnly && !isAutonomousHistory && promptSuggestions.length ? <div role="group" aria-label="Suggested prompts" className="mx-auto mb-4 flex max-w-lg flex-wrap justify-center gap-2">
+                      {promptSuggestions.map((prompt, index) => <Button key={index} type="button" variant="outline" size="sm"
+                        disabled={isThisConversationStreaming || isRemoteResponse || Boolean(pendingUserInput || pendingToolApproval || platformReviewPending)}
+                        onClick={() => { setInput(prompt); inputRef.current?.focus(); }}
+                        className="h-auto whitespace-normal">{prompt}</Button>)}
+                    </div> : null}
+                    {emptyStateDescription && <p className="mx-auto max-w-sm text-sm text-muted-foreground">{emptyStateDescription}</p>}
+                    {!emptyStateTitle && <>
                     <p className="text-muted-foreground mb-3">
                       Start your conversation with
                     </p>
@@ -2255,12 +2854,13 @@ export function ChatPanel({
                         {agentName || "your agent"}
                       </span>
                     </div>
+                    </>}
                   </>
                 )}
               </div>
             )}
 
-            <AnimatePresence mode="popLayout">
+            <AnimatePresence>
               {(() => {
                 const allMessages = deduplicateByKey(conversation?.messages ?? [], (msg) => msg.id);
 
@@ -2274,7 +2874,10 @@ export function ChatPanel({
 
                     {allMessages.map((msg, index, arr) => {
                       const isLastMessage = index === arr.length - 1;
-                      const isAssistantStreaming = isThisConversationStreaming && msg.role === "assistant" && isLastMessage;
+                      const remoteMessage = isRemoteResponse && !msg.isFinal && (!externalActivity?.turnId || externalActivity.turnId === msg.turnId);
+                      const isAssistantStreaming = msg.role === "assistant" && (isThisConversationStreaming
+                        ? (streamingMessageId ? msg.id === streamingMessageId : isLastMessage)
+                        : remoteMessage && isLastMessage);
                       const messageOwner = msg.senderEmail ?? conversation?.owner_id;
                       const isOwnMessage = !messageOwner || !session?.user?.email ||
                         messageOwner === session.user.email;
@@ -2282,48 +2885,61 @@ export function ChatPanel({
                         conversation.owner_id === session.user.email;
                       const isLocalCommand = msg.content.trim() === "/skills" ||
                         msg.content.trim() === "/help";
-                      const canEditMessage = msg.role === "user" &&
+                      const canEditMessage = !isPlatformHelper && msg.role === "user" &&
                         isOwnMessage &&
                         isConversationOwner &&
                         !isLocalCommand &&
                         !panelReadOnly &&
+                        !isAutonomousHistory &&
                         !isThisConversationStreaming &&
+                        !isRemoteResponse &&
+                        !platformReviewPending &&
                         !pendingUserInput &&
                         !pendingToolApproval;
+
+                      // Queued user bubbles share one turnId and produce one response.
+                      // Regenerate the whole batch; older messages may lack that binding.
+                      const turnResponse = msg.role === "assistant" ? msg
+                        : (msg.turnId ? arr.findLast(message => message.role === "assistant" && message.turnId === msg.turnId) : undefined)
+                          ?? (arr[index + 1]?.role === "assistant" ? arr[index + 1] : undefined);
+                      const blockedTurn = turnResponse?.error === "HARNESS_AGENT_NOT_READY" || isAttachmentRejection(turnResponse);
+                      const canRetryMessage = !panelReadOnly &&
+                        !blockedTurn &&
+                        !isAutonomousHistory &&
+                        !isThisConversationStreaming &&
+                        !isRemoteResponse &&
+                        !platformReviewPending &&
+                        !pendingUserInput &&
+                        !pendingToolApproval;
+                      const getRetryMessages = (): ChatMessageType[] => {
+                        if (msg.role === "user") return [msg];
+                        if (msg.turnId) {
+                          const batch = arr.slice(0, index).filter(
+                            (message) => message.role === "user" && message.turnId === msg.turnId,
+                          );
+                          if (batch.length > 0) return batch;
+                        }
+                        for (let i = index - 1; i >= 0; i--) {
+                          if (arr[i].role === "user") return [arr[i]];
+                        }
+                        return [];
+                      };
+                      const retryMessages = canRetryMessage ? getRetryMessages() : [];
+                      const hasRetryPrompt = retryMessages.some(
+                        (message) => message.content.trim() || message.attachments?.length,
+                      );
 
                       // Check if this is the last assistant message (latest answer)
                       const isLastAssistantMessage = msg.role === "assistant" &&
                         index === arr.length - 1;
 
-                      // Get SSE events for this message turn:
-                      // - For completed messages: use msg.streamEvents (persisted with the message)
-                      // - For streaming (latest message): use conversation.streamEvents (live buffer)
-                      // - Fall back to timestamp-based filtering if msg.streamEvents is not available
-                      const isStreaming = isLastAssistantMessage && isThisConversationStreaming;
-                      let turnEvents: StreamEvent[];
-                      
-                      if (msg.role !== "assistant") {
-                        turnEvents = [];
-                      } else if (isStreaming) {
-                        // Streaming: use live buffer from conversation
-                        turnEvents = conversation?.streamEvents ?? [];
-                      } else if (msg.streamEvents && msg.streamEvents.length > 0) {
-                        // Completed message with persisted events
-                        turnEvents = msg.streamEvents;
-                      } else {
-                        // Fall back when a message has no persisted stream events.
-                        turnEvents = filterEventsForTurn(
-                          conversation?.streamEvents ?? [],
-                          msg,
-                          allMessages,
-                          allMessages.findIndex(m => m.id === msg.id)
-                        );
-                      }
+                      const isStreaming = isAssistantStreaming;
+                      const turnEvents = chatTurnStreamEvents(conversation?.streamEvents ?? [], arr, index, isStreaming);
 
                       return (
                         <ChatMessage
                           key={msg.id}
-                          message={msg}
+                          message={remoteMessage ? { ...msg, isInterrupted: false } : msg}
                           onCopy={handleCopy}
                           canEdit={canEditMessage}
                           isEditing={editingMessageId === msg.id}
@@ -2333,13 +2949,15 @@ export function ChatPanel({
                           onEditDraftChange={setEditDraft}
                           onCancelEdit={cancelEditingMessage}
                           onSaveEdit={requestEditedMessageSave}
+                          onRetry={hasRetryPrompt ? () => handleRetry(retryMessages) : undefined}
                           isCopied={copiedId === msg.id}
                           isStreaming={isAssistantStreaming}
                           isLatestAnswer={isLastAssistantMessage}
                           feedback={msg.feedback}
-                          onFeedbackChange={(feedback) => handleFeedbackChange(msg.id, feedback)}
+                          onFeedbackChange={isPlatformHelper ? undefined : (feedback) => handleFeedbackChange(msg.id, feedback)}
                           isRecovering={recoveringMessageId === msg.id}
-                          conversationId={conversationId}
+                          conversationId={activeConversationId ?? undefined}
+                          messageActions={messageActions}
                           userDisplayName={userDisplayName}
                           showTimestamp={showTimestamps}
                           agentGradient={agentGradient}
@@ -2352,13 +2970,34 @@ export function ChatPanel({
                           timelineTasks={timelineTasks}
                           onFileDownload={handleTimelineFileDownload}
                           getFileContent={handleGetFileContent}
-                          onFileDelete={handleTimelineFileDelete}
+                          onFileDelete={panelReadOnly ? undefined : handleTimelineFileDelete}
                           isDownloadingFile={isDownloadingFile}
                           downloadingFilePath={downloadingFilePath}
                            isDeletingFile={isDeletingFile}
                           deletingFilePath={deletingFilePath}
                           getSubagentInfo={getSubagentInfo}
-                          pendingHitl={!!(pendingUserInput || pendingToolApproval)}
+                          pendingHitl={!!(pendingUserInput || pendingToolApproval || platformReviewPending)}
+                          renderPlatformReview={!panelReadOnly && !isAutonomousHistory ? (id) => (
+                            <PlatformChangeReview
+                              id={id}
+                              actionsDisabled={isThisConversationStreaming || isRemoteResponse ||
+                                (!!platformReviewPending && (!isLastAssistantMessage || platformReviewPending !== id))}
+                              onContinue={isLastAssistantMessage && platformReviewPending === id
+                                ? () => resumePlatformReview(msg.id, id)
+                                : undefined}
+                            />
+                          ) : undefined}
+                          assistantFooter={
+                            isAutonomousHistory && !panelReadOnly &&
+                            msg.autonomousRunId && msg.autonomousExecutionContextId &&
+                            ["run_response", "run_error"].includes(msg.autonomousMessageKind ?? "")
+                              ? <RunFollowUpButton
+                                  runId={msg.autonomousRunId}
+                                  conversationId={autonomousFollowUps.links[msg.autonomousRunId]}
+                                  openChat={autonomousFollowUps.openChat}
+                                />
+                              : msg.role === "assistant" && renderAssistantFooter?.(turnEvents)
+                          }
                         />
                       );
                     })}
@@ -2368,7 +3007,7 @@ export function ChatPanel({
             </AnimatePresence>
 
             {/* User Input Form */}
-            {pendingUserInput && pendingUserInput.metadata.input_fields && (
+            {!panelReadOnly && pendingUserInput && pendingUserInput.metadata.input_fields && (
               <MetadataInputForm
                 messageId={pendingUserInput.messageId}
                 title={pendingUserInput.metadata.input_title}
@@ -2382,15 +3021,15 @@ export function ChatPanel({
                     if (pendingUserInput.isSSE && pendingUserInput.agentId && activeConversationId) {
                       const dismissAdapter = createStreamAdapter({
                         protocol: agentProtocol as "custom" | "agui",
-                        accessToken,
                       });
                       // Fire-and-forget: resume with rejection message
-                      const dismissalPayload = JSON.stringify({ type: "form_input", dismissed: true });
+                      const dismissalPayload = JSON.stringify({ type: "form_input", dismissed: true, interrupt_id: pendingUserInput.interruptId });
                       dismissAdapter.resumeStream(
                         {
                           conversationId: activeConversationId,
                           agentId: pendingUserInput.agentId,
                           resumeData: dismissalPayload,
+                          forwardedProps: requestOptions,
                           reasoningEffort: requestReasoningEffort,
                         },
                         {}, // No callbacks — we don't render the response
@@ -2406,7 +3045,7 @@ export function ChatPanel({
             )}
 
             {/* Tool Approval Card */}
-            {pendingToolApproval && (() => {
+            {!panelReadOnly && pendingToolApproval && (() => {
               const currentTool = pendingToolApproval.tools[pendingToolApproval.currentIndex];
               const total = pendingToolApproval.tools.length;
               const current = pendingToolApproval.currentIndex + 1;
@@ -2432,56 +3071,38 @@ export function ChatPanel({
               </div>
             )}
 
-            {/* Invisible marker for scroll-to-bottom */}
-            <div ref={messagesEndRef} className="h-px" />
           </div>
         </ScrollArea>
-      </div>
-
-      {/* Scroll to bottom button */}
-      <AnimatePresence>
-        {showScrollButton && conversation?.messages.length && (
-          <motion.div
-            initial={{ opacity: 0, scale: 0.8, y: 10 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.8, y: 10 }}
-            transition={{ duration: 0.2 }}
-            className="absolute bottom-24 left-1/2 -translate-x-1/2 z-10"
-          >
-            <Button
-              onClick={() => scrollToBottom("smooth")}
-              size="sm"
-              variant="secondary"
-              className="rounded-full shadow-lg border border-border/50 gap-1.5 px-4 hover:bg-primary hover:text-primary-foreground transition-colors"
+        <AnimatePresence>
+          {showScrollButton && Boolean(conversation?.messages.length) && (
+            <motion.div
+              initial={{ opacity: 0, scale: 0.8, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.8, y: 10 }}
+              transition={{ duration: 0.2 }}
+              className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2"
             >
-              <ArrowDown className="h-4 w-4" />
-              <span className="text-xs font-medium">New messages</span>
-            </Button>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {apiConversation && (
-        <div
-          role="note"
-          className="shrink-0 border-t border-amber-500/30 bg-amber-500/10 px-6 py-2.5 text-amber-800 dark:text-amber-300"
-        >
-          <div className="mx-auto flex max-w-7xl items-start gap-2">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-            <p className="text-xs">
-              <span className="font-medium">API-linked chat.</span>{" "}
-              Messages sent here update the same conversation used by the API. Continuing here may interfere with that API chat, especially if both clients send at the same time.
-            </p>
-          </div>
-        </div>
-      )}
+              <Button
+                onClick={scrollToBottom}
+                size="sm"
+                variant="secondary"
+                className="rounded-full shadow-lg border border-border/50 gap-1.5 px-4 hover:bg-primary hover:text-primary-foreground transition-colors"
+              >
+                <ArrowDown className="h-4 w-4" />
+                <span className="text-xs font-medium">New messages</span>
+              </Button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
 
       {/* Input Area - Fixed bottom, doesn't scroll */}
       {panelReadOnly ? (
         <div className={`border-t border-border shrink-0 ${panelReadOnlyReason === 'agent_deleted' || panelReadOnlyReason === 'agent_disabled' ? 'bg-red-500/10' : 'bg-amber-500/10'}`}>
-          <div className="max-w-7xl mx-auto px-6 py-3 flex items-center justify-between">
+          <div className="max-w-7xl mx-auto px-6 py-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className={`flex items-center gap-2 ${panelReadOnlyReason === 'agent_deleted' || panelReadOnlyReason === 'agent_disabled' ? 'text-red-700 dark:text-red-400' : 'text-amber-700 dark:text-amber-400'}`}>
-              <ShieldCheck className="h-4 w-4 shrink-0" />
+              <ShieldCheck className="h-4 w-4 shrink-0 self-start mt-0.5" aria-hidden="true" />
+              <div className="min-w-0 space-y-1">
               {panelReadOnlyReason === 'admin_audit' ? (
                 <>
                   <span className="text-sm font-medium">Read-Only Audit Mode</span>
@@ -2492,6 +3113,11 @@ export function ChatPanel({
                   <span className="text-sm font-medium">Agent No Longer Available</span>
                   <span className="text-xs text-red-600 dark:text-red-500">— This agent has been deprecated or deleted. You can view the history but cannot send new messages.</span>
                 </>
+              ) : panelReadOnlyReason === 'agent_unavailable' ? (
+                <>
+                  <span className="block text-sm font-medium">Read-only conversation</span>
+                  <span className="block text-xs">Sharing this chat does not grant access to its agent. You can read messages and follow live responses. To reply, ask the owner to share the agent with you.</span>
+                </>
               ) : panelReadOnlyReason === 'agent_disabled' ? (
                 <>
                   <span className="text-sm font-medium">Agent Disabled</span>
@@ -2499,10 +3125,11 @@ export function ChatPanel({
                 </>
               ) : (
                 <>
-                  <span className="text-sm font-medium">View Only</span>
-                  <span className="text-xs text-amber-600 dark:text-amber-500">— This conversation was shared with you as read-only.</span>
+                  <span className="block text-sm font-medium">Read-only conversation</span>
+                  <span className="block text-xs text-amber-600 dark:text-amber-500">You can read messages and follow live responses. To reply, ask the owner for Can edit access to this chat. You also need access to its agent.</span>
                 </>
               )}
+              </div>
             </div>
             {panelReadOnlyReason === 'admin_audit' ? (
             <NavigationProgressLink
@@ -2512,7 +3139,7 @@ export function ChatPanel({
               <ArrowLeft className="h-3 w-3" />
               Back to Feedback
             </NavigationProgressLink>
-            ) : (panelReadOnlyReason === 'agent_deleted' || panelReadOnlyReason === 'agent_disabled') ? (
+            ) : ['agent_deleted', 'agent_disabled', 'agent_unavailable'].includes(panelReadOnlyReason ?? '') ? (
             <div className="flex items-center gap-2 flex-wrap">
               {showAgentPicker ? (
                 <>
@@ -2526,11 +3153,11 @@ export function ChatPanel({
                     />
                   </div>
                   <button
-                    onClick={handleResumeWithChosenAgent}
-                    disabled={!chosenAgentId}
+                    onClick={() => void startNewChat(chosenAgentId)}
+                    disabled={!chosenAgentId || startingNewChat}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-red-600/20 text-red-700 dark:text-red-300 hover:bg-red-600/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    Resume
+                    Start new chat
                   </button>
                   <button
                     onClick={() => setShowAgentPicker(false)}
@@ -2542,16 +3169,17 @@ export function ChatPanel({
               ) : (
                 <>
                   <button
-                    onClick={handleStartNewConversation}
+                    onClick={() => void startNewChat()}
+                    disabled={startingNewChat}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-red-600/20 text-red-700 dark:text-red-300 hover:bg-red-600/30 transition-colors"
                   >
-                    Resume with default agent
+                    New chat with default agent
                   </button>
                   <button
                     onClick={() => setShowAgentPicker(true)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-muted text-muted-foreground hover:bg-muted/80 transition-colors"
                   >
-                    Choose agent
+                    New chat with another agent
                   </button>
                 </>
               )}
@@ -2559,7 +3187,7 @@ export function ChatPanel({
             ) : null}
           </div>
         </div>
-      ) : (
+      ) : !isAutonomousHistory && (
       <div className="border-t border-border bg-background shrink-0">
         <div className="max-w-7xl mx-auto px-6 py-3 space-y-2">
           {/* Queued Messages Display */}
@@ -2589,6 +3217,9 @@ export function ChatPanel({
                           ×
                         </button>
                       </div>
+                      {queuedMsg.files.length > 0 && checkFiles(queuedMsg.files) && (
+                        <p role="status" className="text-xs text-destructive">{checkFiles(queuedMsg.files)}</p>
+                      )}
                       {queuedMsg.text && (
                         <p className="text-sm text-foreground/90 break-words">{queuedMsg.text}</p>
                       )}
@@ -2690,8 +3321,10 @@ export function ChatPanel({
             />
 
             <div
+              data-testid="message-composer"
+              data-chat-composer
               className={cn(
-                "relative flex flex-col gap-2 bg-card rounded-xl border p-3 transition-all duration-200",
+                "relative flex flex-col gap-1 rounded-3xl border bg-card px-3 py-2.5 shadow-sm transition-all duration-200 focus-within:border-foreground/30",
                 isDraggingFiles
                   ? "border-primary ring-2 ring-primary/40"
                   : "border-border",
@@ -2699,18 +3332,23 @@ export function ChatPanel({
               onDragOver={handleDragOver}
               onDragLeave={handleDragLeave}
               onDrop={handleDrop}
+              onClick={(event) => {
+                if (!(event.target as HTMLElement).closest("button, input, textarea, select, a, [role='button']")) {
+                  inputRef.current?.focus();
+                }
+              }}
             >
               {maxEffortAnimationKey > 0 && (
                 <div
                   key={`max-effort-armor-${maxEffortAnimationKey}`}
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 z-10 overflow-hidden rounded-xl"
+                  className="pointer-events-none absolute inset-0 z-10 overflow-hidden rounded-3xl"
                   data-testid="max-effort-animation"
                 >
                   {!prefersReducedMotion && (
                     <>
                       <motion.span
-                        className="absolute inset-y-1 left-0 w-[calc(50%+4rem)] rounded-r-xl border-y border-l border-white/20"
+                        className="absolute inset-y-1 left-0 w-[calc(50%+4rem)] rounded-r-3xl border-y border-l border-white/20"
                         style={{
                           background: `linear-gradient(115deg, ${maxEffortTheme.from}, ${maxEffortTheme.to})`,
                           boxShadow: `inset 0 0 18px rgb(255 255 255 / 0.24), 0 0 14px ${maxEffortTheme.to}`,
@@ -2723,7 +3361,7 @@ export function ChatPanel({
                         transition={{ duration: 2.4, times: [0, 0.2, 0.4, 0.78, 1], ease: "easeInOut" }}
                       />
                       <motion.span
-                        className="absolute inset-y-1 right-0 w-[calc(50%+4rem)] rounded-l-xl border-y border-r border-white/20"
+                        className="absolute inset-y-1 right-0 w-[calc(50%+4rem)] rounded-l-3xl border-y border-r border-white/20"
                         style={{
                           background: `linear-gradient(245deg, ${maxEffortTheme.from}, ${maxEffortTheme.to})`,
                           boxShadow: `inset 0 0 18px rgb(255 255 255 / 0.24), 0 0 14px ${maxEffortTheme.to}`,
@@ -2768,7 +3406,7 @@ export function ChatPanel({
                     </>
                   )}
                   <motion.span
-                    className="absolute inset-0 rounded-xl border-2"
+                    className="absolute inset-0 rounded-3xl border-2"
                     style={{ borderColor: maxEffortTheme.to }}
                     initial={{ opacity: 0 }}
                     animate={{ opacity: prefersReducedMotion ? [0, 0.75, 0] : [0, 1, 0.55, 0] }}
@@ -2785,17 +3423,22 @@ export function ChatPanel({
               {/* Hidden native picker driven by the paperclip button. */}
               <input
                 ref={fileInputRef}
+                disabled={policyPending || !!policyError}
                 type="file"
-                multiple
-                accept={ACCEPT_ATTRIBUTE}
+                multiple={policy?.maxFiles !== 1}
+                accept={policy ? acceptedExtensions(policy) : isPlatformHelper ? HELPER_IMAGE_LIMITS.mimeTypes.join(",") : ACCEPT_ATTRIBUTE}
                 className="hidden"
                 onChange={handleFileInputChange}
               />
 
               {/* Staged attachment previews (above the input row). */}
+              {composerHeader}
+              {policyError && <p role="status" className="mb-2 text-xs text-destructive">{policyError} <button type="button" className="underline" onClick={retryPolicy}>Retry file support</button></p>}
               <AttachmentChips attachments={attachments} onRemove={removeAttachment} />
+              {isStopping && <p role="status" className="mb-2 text-xs text-muted-foreground">Stopping… Waiting for active work to finish. You can send another message once the server confirms.</p>}
+              {stopError && <p role="alert" className="mb-2 text-xs text-destructive">{stopError}</p>}
 
-              <div className="relative z-20 flex items-end gap-3">
+              <div className="relative z-20 flex items-center">
                 <AnimatePresence initial={false} mode="wait">
                   {effortStatus && (
                     <motion.span
@@ -2821,101 +3464,127 @@ export function ChatPanel({
                 </AnimatePresence>
                 <TextareaAutosize
                   ref={inputRef}
-                  aria-label="Message"
+                  aria-label={composerLabel}
+                  data-chat-composer-input
+                  maxLength={isPlatformHelper ? PLATFORM_HELPER_MAX_MESSAGE_LENGTH : undefined}
+                  disabled={isRemoteResponse}
                   value={input}
                   onChange={handleInputChange}
                   onKeyDown={handleKeyDown}
                   onPaste={handlePaste}
                   placeholder={
-                    isThisConversationStreaming
+                    isStopping ? "Draft your next message while this response stops…" : isRemoteResponse ? "Response is continuing in another view…" : isThisConversationStreaming
                       ? `Type to queue another message${queuedMessages.length > 0 ? ` (${queuedMessages.length} queued)` : ""}, or Cmd+Enter to send now...`
-                      : `Ask anything, or type / to see commands, skills, and agents...`
+                      : platformReviewPending ? "Review the proposed change to continue…"
+                      : placeholder ?? `Ask anything, or type / to see commands, skills, and agents...`
                   }
-                  className="flex-1 bg-transparent resize-none outline-none px-3 py-2.5 text-sm"
+                  className={cn("min-h-10 w-full resize-none bg-transparent px-1.5 py-2 leading-6 text-foreground outline-none placeholder:text-muted-foreground", isPlatformHelper ? "text-base sm:text-sm" : "text-sm")}
                   minRows={1}
-                  maxRows={10}
+                  maxRows={isPlatformHelper ? 4 : 10}
                 />
-                <div className="relative flex shrink-0 items-center gap-2 pt-5">
-                  <span
-                    className="absolute right-0 top-0 flex max-w-56 items-center gap-1 whitespace-nowrap text-[10px] font-medium text-muted-foreground max-sm:max-w-40"
-                    title={`${agent?.model?.id || "Model"} · ${reasoningEffort}`}
-                    data-testid="composer-model-effort"
-                  >
-                    <span className="truncate">{agent?.model?.id || "Model"}</span>
-                    <span aria-hidden="true">·</span>
-                    <span
-                      className={cn("text-foreground/80", reasoningEffort === "max" && "font-bold")}
-                      style={reasoningEffort === "max"
-                        ? {
-                            background: `linear-gradient(90deg, ${maxEffortTheme.from}, ${maxEffortTheme.to})`,
-                            backgroundClip: "text",
-                            color: "transparent",
-                            WebkitBackgroundClip: "text",
-                            WebkitTextFillColor: "transparent",
-                          }
-                        : undefined}
-                    >
-                      {reasoningEffort}
-                    </span>
-                  </span>
+              </div>
 
-                  {/* Attach files */}
-                  <div className="shrink-0">
+              <div className="relative z-20 flex min-h-9 items-center justify-end gap-2">
+                {!isPlatformHelper && <span
+                  className="flex min-w-0 max-w-56 items-center gap-1 whitespace-nowrap text-xs text-muted-foreground max-sm:max-w-40"
+                  title={`${composerModelLabel} · ${reasoningEffort}`}
+                  data-testid="composer-model-effort"
+                >
+                  <span className="truncate">{composerModelLabel}</span>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={cn("text-foreground/80", reasoningEffort === "max" && "font-bold")}
+                    style={reasoningEffort === "max"
+                      ? {
+                          background: `linear-gradient(90deg, ${maxEffortTheme.from}, ${maxEffortTheme.to})`,
+                          backgroundClip: "text",
+                          color: "transparent",
+                          WebkitBackgroundClip: "text",
+                          WebkitTextFillColor: "transparent",
+                        }
+                      : undefined}
+                  >
+                    {reasoningEffort}
+                  </span>
+                </span>}
+
+                <div className="shrink-0">
+                  <Button
+                    size="icon"
+                    onClick={() => fileInputRef.current?.click()}
+                    variant="ghost"
+                    className="h-8 w-8 rounded-full text-muted-foreground hover:text-foreground"
+                    disabled={policyPending || !!policyError}
+                    title={attachmentHint}
+                    aria-label={attachmentHint}
+                  >
+                    <Paperclip className="h-4 w-4" />
+                  </Button>
+                </div>
+
+                {/* Send/Stop button - toggles based on streaming state */}
+                <div className="shrink-0">
+                  {isThisConversationStreaming ? (
                     <Button
                       size="icon"
-                      onClick={() => fileInputRef.current?.click()}
-                      variant="ghost"
-                      title="Attach files"
-                      aria-label="Attach files"
+                      onClick={handleStop}
+                      disabled={readOnlySubscription || isStopping}
+                      variant="destructive"
+                      className="h-8 w-8 rounded-full"
+                      title={isStopping ? "Stopping response" : "Stop generating"}
+                      aria-label={isStopping ? "Stopping response" : "Stop generating"}
                     >
-                      <Paperclip className="h-4 w-4" />
+                      {isStopping ? <Loader2 className="h-4 w-4 animate-spin" /> : <Square className="h-4 w-4" />}
                     </Button>
-                  </div>
-
-                  {/* Send/Stop button - toggles based on streaming state */}
-                  <div className="shrink-0">
-                    {isThisConversationStreaming ? (
-                      <Button
-                        size="icon"
-                        onClick={handleStop}
-                        variant="destructive"
-                        title="Stop generating"
-                      >
-                        <Square className="h-4 w-4" />
-                      </Button>
-                    ) : (
-                      <Button
-                        size="icon"
-                        onClick={() => handleSubmit(false)}
-                        disabled={!input.trim() && attachments.length === 0}
-                        variant="default"
-                        title="Send message"
-                      >
-                        <Send className="h-4 w-4" />
-                      </Button>
-                    )}
-                  </div>
+                  ) : (
+                    <Button
+                      size="icon"
+                      onClick={() => handleSubmit(false)}
+                      disabled={isRemoteResponse || !!platformReviewPending || (!input.trim() && attachments.length === 0)}
+                      className="h-8 w-8 rounded-full border-0 bg-blue-600 text-white hover:bg-blue-700 disabled:bg-muted disabled:text-muted-foreground"
+                      title="Send message"
+                      aria-label="Send message"
+                    >
+                      <Send className="h-4 w-4" />
+                    </Button>
+                  )}
                 </div>
               </div>
             </div>
           </div>
 
-          <div className="relative flex min-h-6 items-center justify-center">
+          {!isPlatformHelper && <div className="relative flex min-h-6 items-center justify-center">
             <p className="px-28 text-center text-xs text-muted-foreground max-sm:px-0 max-sm:pr-24">
-              {getConfig('appName')} can make mistakes. Verify important info.
-              {getConfig('auditLogsEnabled') && ' · Conversations are logged for audit.'}
+              {showFeedbackPrompt && feedbackPrompt ? <>
+                {feedbackPrompt.message && <>{feedbackPrompt.message}{" "}</>}
+                <button type="button" className="underline underline-offset-2 hover:text-foreground focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={() => {
+                    const current = conversation?.id === (conversationId ?? activeConversationId) ? conversation : undefined;
+                    setFeedbackChatContext(current
+                      ? captureChatFeedbackContext(current, window.location.origin, isThisConversationStreaming || isRemoteResponse)
+                      : undefined);
+                    setFeedbackFormOpen(true);
+                  }}>
+                  {feedbackPrompt.actionLabel}
+                </button>
+                {feedbackPrompt.trailingText && <> {feedbackPrompt.trailingText}</>}
+              </> : <>{getConfig('appName')} can make mistakes. Verify important info.</>}
+              {showAuditNotice && getConfig('auditLogsEnabled') && ' · Conversations are logged for audit.'}
             </p>
             {showContextUsage && contextUsage && (
               <div className="absolute right-0">
                 <ContextUsageIndicator usage={contextUsage} />
               </div>
             )}
-          </div>
+          </div>}
         </div>
       </div>
       )}
 
-      <RewindConfirmationDialog
+      {showFeedbackPrompt && feedbackFormOpen && (
+        <ReportProblemDialog conversationId={conversationId ?? activeConversationId ?? undefined} open={feedbackFormOpen} onOpenChange={setFeedbackFormOpen} chatContext={feedbackChatContext} />
+      )}
+      {!isPlatformHelper && <RewindConfirmationDialog
         open={isRewindConfirmationOpen}
         messageCount={rewindMessageCount}
         isConfirming={isSavingEdit}
@@ -2923,48 +3592,9 @@ export function ChatPanel({
         onConfirm={() => {
           void saveEditedMessage();
         }}
-      />
+      />}
     </div>
   );
-}
-
-/**
- * Filter SSE events for a specific message turn based on timestamps.
- * Returns events that occurred between this message and the next user message.
- * 
- * Prefer msg.streamEvents for completed assistant messages because message
- * timestamps can be after all events finished.
- */
-function filterEventsForTurn(
-  streamEvents: StreamEvent[],
-  message: ChatMessageType,
-  allMessages: ChatMessageType[],
-  messageIndex: number
-): StreamEvent[] {
-  if (message.role !== "assistant") return [];
-  
-  const msgTime = new Date(message.timestamp).getTime();
-  
-  // Find next user message timestamp (or use Infinity for latest)
-  let endTime = Infinity;
-  for (let i = messageIndex + 1; i < allMessages.length; i++) {
-    if (allMessages[i].role === "user") {
-      endTime = new Date(allMessages[i].timestamp).getTime();
-      break;
-    }
-  }
-  
-  // Filter events within this turn's time window
-  // Events without timestamps are assumed to be from this turn if it's the latest
-  return streamEvents.filter(e => {
-    if (!e.timestamp) {
-      // For events without timestamps, include only if this is the latest assistant message
-      return messageIndex === allMessages.length - 1 || 
-             (messageIndex === allMessages.length - 2 && allMessages[allMessages.length - 1].role === "assistant");
-    }
-    const eventTime = new Date(e.timestamp).getTime();
-    return eventTime >= msgTime && eventTime < endTime;
-  });
 }
 
 interface ChatMessageProps {
@@ -2978,12 +3608,15 @@ interface ChatMessageProps {
   onEditDraftChange?: (value: string) => void;
   onCancelEdit?: () => void;
   onSaveEdit?: () => void;
+  /** Re-send the prompt behind this message as a new turn. */
+  onRetry?: () => void;
   isCopied: boolean;
   isStreaming?: boolean;
   isLatestAnswer?: boolean;
   feedback?: Feedback;
   onFeedbackChange?: (feedback: Feedback) => void;
   conversationId?: string;
+  messageActions?: MessageActionDeclaration[];
   isRecovering?: boolean;
   userDisplayName?: string;
   showTimestamp?: boolean;
@@ -3004,6 +3637,18 @@ interface ChatMessageProps {
   deletingFilePath?: string;
   getSubagentInfo?: (agentId: string) => SubagentLookupInfo | undefined;
   pendingHitl?: boolean;
+  renderPlatformReview?: (id: string) => React.ReactNode;
+  assistantFooter?: React.ReactNode;
+}
+
+function AgentTimelinePhase({ events, isStreaming, turnStatus, ...props }:
+  Omit<React.ComponentProps<typeof AgentTimeline>, "data"> & {
+    events: StreamEvent[];
+    isStreaming: boolean;
+    turnStatus: StatusType | undefined;
+  }) {
+  const { data } = useAgentTimeline(events, isStreaming, turnStatus);
+  return <AgentTimeline data={data} {...props} />;
 }
 
 const ChatMessage = React.memo(function ChatMessage({
@@ -3017,12 +3662,14 @@ const ChatMessage = React.memo(function ChatMessage({
   onEditDraftChange,
   onCancelEdit,
   onSaveEdit,
+  onRetry,
   isCopied,
   isStreaming = false,
   isLatestAnswer = false,
   feedback,
   onFeedbackChange,
   conversationId,
+  messageActions,
   isRecovering = false,
   userDisplayName = "You",
   showTimestamp = false,
@@ -3043,19 +3690,29 @@ const ChatMessage = React.memo(function ChatMessage({
   deletingFilePath,
   getSubagentInfo,
   pendingHitl = false,
+  renderPlatformReview,
+  assistantFooter,
 }: ChatMessageProps) {
   const isUser = message.role === "user";
+  const attachmentRejected = isAttachmentRejection(message);
+  const configurationBlocked = message.error === "HARNESS_AGENT_NOT_READY";
   const [isHovered, setIsHovered] = useState(false);
-
   const displayContent = message.content;
 
   // Transform SSE events into grouped timeline data for assistant messages
-  // Use turnStatus from message (defaults to "done" for backward compatibility)
-  const { data: timelineData } = useAgentTimeline(
-    turnEvents, 
-    isStreaming, 
-    message.turnStatus
-  );
+  // An explicitly unfinished persisted message is never evidence of completion.
+  const effectiveTurnStatus = message.turnStatus ?? (message.isInterrupted ? "interrupted" :
+    isLatestAnswer && pendingHitl ? "waiting_for_input" : !isStreaming && message.isFinal === false ? "unknown" : undefined);
+  const { phases, standaloneReviewIds } = useMemo(() => platformReviewTimeline(turnEvents), [turnEvents]);
+  const filePhase = phases.length === 1 ? 0 : phases.findLastIndex(phase => phase.events.some(
+    event => event.type === "tool_start" && isToolStartData(event.toolData) && isFileToolName(event.toolData.tool_name),
+  ));
+  const taskPhase = phases.length === 1 ? 0 : phases.findLastIndex(phase => phase.events.some(
+    event => event.type === "tool_start" && isToolStartData(event.toolData) && isTodoToolName(event.toolData.tool_name),
+  ));
+  // The server re-checks that the answer is stored; this only hides the control until it has finished.
+  const showMessageActions = Boolean(messageActions?.length) && !isStreaming && !isRecovering &&
+    message.isFinal !== false && (effectiveTurnStatus === undefined || effectiveTurnStatus === "done");
 
   return (
     <motion.div
@@ -3072,7 +3729,7 @@ const ChatMessage = React.memo(function ChatMessage({
       {isUser ? (
             <div
               className={cn(
-            "w-9 h-9 rounded-xl flex items-center justify-center shrink-0 shadow-sm overflow-hidden bg-primary",
+            "w-9 h-9 rounded-xl flex items-center justify-center shrink-0 shadow-sm overflow-hidden bg-slate-600",
           )}
         >
           {message.senderImage ? (
@@ -3186,7 +3843,7 @@ const ChatMessage = React.memo(function ChatMessage({
                   </Button>
                   <Button
                     size="sm"
-                    disabled={isSavingEdit || (!editDraft.trim() && !message.attachments?.length)}
+                    disabled={!canEdit || isSavingEdit || (!editDraft.trim() && !message.attachments?.length)}
                     onClick={onSaveEdit}
                   >
                     {isSavingEdit ? (
@@ -3200,7 +3857,7 @@ const ChatMessage = React.memo(function ChatMessage({
               </div>
             ) : message.content.trim() ? (
               <div
-                className="rounded-xl rounded-tr-sm relative overflow-hidden inline-block bg-primary text-primary-foreground px-4 py-3 max-w-full selection:bg-primary-foreground selection:text-primary"
+                className="chat-user-message rounded-xl rounded-tr-sm relative overflow-hidden inline-block px-4 py-3 max-w-full"
               >
                 <div className="overflow-hidden break-words text-left" style={{ overflowWrap: 'anywhere' }}>
                   <MarkdownRenderer content={message.content} variant="user" />
@@ -3229,7 +3886,27 @@ const ChatMessage = React.memo(function ChatMessage({
                         </Button>
                       </TooltipTrigger>
                       <TooltipContent>
-                        Edit message and rewind conversation
+                        Edit message and rewind conversation (removes later messages)
+                      </TooltipContent>
+                    </Tooltip>
+                  </TooltipProvider>
+                )}
+                {onRetry && (
+                  <TooltipProvider>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 text-muted-foreground hover:text-foreground hover:bg-muted"
+                          onClick={onRetry}
+                          aria-label="Retry this prompt"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        Retry this prompt
                       </TooltipContent>
                     </Tooltip>
                   </TooltipProvider>
@@ -3261,8 +3938,15 @@ const ChatMessage = React.memo(function ChatMessage({
         ) : (
           // ── Assistant message ──
           <>
+            {effectiveTurnStatus === "unknown" && <p role="status" className="mb-3 text-xs text-muted-foreground">Completion has not been confirmed by the server.</p>}
+            {effectiveTurnStatus === "cancelled" && <p role="status" className="mb-3 text-xs text-muted-foreground">Response stopped</p>}
+            {attachmentRejected && (
+              <p role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm">
+                {message.content || "Choose another attachment and send a new message."}
+              </p>
+            )}
             {/* Recovery / interrupted banner */}
-            {(isRecovering || message.isInterrupted) && (
+            {!attachmentRejected && (isRecovering || !isStreaming && (message.isInterrupted || effectiveTurnStatus === "interrupted")) && (
               <motion.div
                 initial={{ opacity: 0, y: -5 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -3284,40 +3968,72 @@ const ChatMessage = React.memo(function ChatMessage({
                   <>
                     <Activity className="h-4 w-4 shrink-0" />
                     <div className="flex-1 min-w-0">
-                      <p className="text-sm font-medium">Response was interrupted</p>
+                      <p className="text-sm font-medium">{configurationBlocked ? "Agent configuration needs attention" : "Response was interrupted"}</p>
+                      {configurationBlocked && agentId && <a className="text-sm underline" href={`/dynamic-agents?tab=agents&agent=${encodeURIComponent(agentId)}`}>Open agent settings</a>}
                     </div>
+                    {onRetry && !configurationBlocked && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={onRetry}
+                        className="shrink-0 gap-1.5 border-amber-500/30 text-amber-400 hover:bg-amber-500/20 hover:text-amber-300"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Retry
+                      </Button>
+                    )}
                   </>
                 )}
               </motion.div>
             )}
 
             {/* Main content: timeline (streaming or completed with events) or fallback */}
-            {isStreaming || turnEvents.length > 0 ? (
-              <AgentTimeline
-                data={timelineData}
-                files={isLatestAnswer ? timelineFiles : []}
-                tasks={isLatestAnswer ? timelineTasks : []}
-                isLatestMessage={isLatestAnswer}
-                onFileDownload={onFileDownload}
-                getFileContent={getFileContent}
-                onFileDelete={onFileDelete}
-                isDownloadingFile={isDownloadingFile}
-                downloadingFilePath={downloadingFilePath}
-                isDeletingFile={isDeletingFile}
-                deletingFilePath={deletingFilePath}
-                getSubagentInfo={getSubagentInfo}
-                pendingHitl={pendingHitl}
-              />
+            {attachmentRejected ? null : isStreaming || turnEvents.length > 0 ? (
+              phases.map((phase, index) => {
+                const active = index === phases.length - 1;
+                return (
+                  <React.Fragment key={phase.key}>
+                    {(phase.events.length > 0 || (active && isStreaming)) && (
+                      <div className={index > 0 ? "mt-3" : undefined}>
+                        <AgentTimelinePhase
+                          events={phase.events}
+                          isStreaming={active && isStreaming}
+                          turnStatus={active ? effectiveTurnStatus : "done"}
+                          preserveContentOrder={phases.length > 1}
+                          files={isLatestAnswer && filePhase === index ? timelineFiles : []}
+                          tasks={isLatestAnswer && taskPhase === index ? timelineTasks : []}
+                          isLatestMessage={isLatestAnswer}
+                          onFileDownload={onFileDownload}
+                          getFileContent={getFileContent}
+                          onFileDelete={onFileDelete}
+                          isDownloadingFile={isDownloadingFile}
+                          downloadingFilePath={downloadingFilePath}
+                          isDeletingFile={isDeletingFile}
+                          deletingFilePath={deletingFilePath}
+                          getSubagentInfo={getSubagentInfo}
+                          pendingHitl={active && pendingHitl}
+                        />
+                      </div>
+                    )}
+                    {phase.reviewId && renderPlatformReview?.(phase.reviewId)}
+                  </React.Fragment>
+                );
+              })
             ) : displayContent ? (
               // Legacy fallback: completed message with no persisted events
               <div className="rounded-xl bg-card/50 border border-border/50 px-4 py-3">
                 <MarkdownRenderer content={displayContent} />
               </div>
-            ) : message.turnStatus === "interrupted" ? (
-              <div className="text-xs text-muted-foreground italic px-1">
-                This response failed to complete. No content was generated.
+            ) : effectiveTurnStatus === "interrupted" ? (
+              <div className="text-xs text-destructive px-1">
+                {interruptedTurnFallbackText(message.error)}
               </div>
             ) : null}
+
+            {!isStreaming && renderPlatformReview && standaloneReviewIds.map(id => (
+              <React.Fragment key={id}>{renderPlatformReview(id)}</React.Fragment>
+            ))}
+            {assistantFooter}
 
             {/* Assistant message actions */}
             {displayContent && (
@@ -3326,6 +4042,26 @@ const ChatMessage = React.memo(function ChatMessage({
                 animate={{ opacity: isHovered ? 1 : 0.8 }}
                 className="flex items-center gap-1 mt-2"
               >
+                {onRetry && !configurationBlocked && (
+                  <TooltipProvider>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 text-muted-foreground hover:text-foreground hover:bg-muted"
+                          onClick={onRetry}
+                          aria-label="Regenerate response"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        Regenerate response
+                      </TooltipContent>
+                    </Tooltip>
+                  </TooltipProvider>
+                )}
                 <TooltipProvider>
                   <Tooltip>
                     <TooltipTrigger asChild>
@@ -3348,14 +4084,32 @@ const ChatMessage = React.memo(function ChatMessage({
                   </Tooltip>
                 </TooltipProvider>
 
-                <div className="h-4 w-px bg-border/50" />
+                {onFeedbackChange && (
+                  <>
+                    <div className="h-4 w-px bg-border/50" />
+                    <FeedbackButton
+                      key={conversationId}
+                      messageId={message.id}
+                      conversationId={conversationId}
+                      feedback={feedback}
+                      onFeedbackChange={onFeedbackChange}
+                      disabled={isStreaming || isRecovering}
+                    />
+                  </>
+                )}
 
-                <FeedbackButton
-                  messageId={message.id}
-                  conversationId={conversationId}
-                  feedback={feedback}
-                  onFeedbackChange={onFeedbackChange}
-                />
+                {showMessageActions && messageActions && conversationId && agentId && (
+                  <>
+                    <div className="h-4 w-px bg-border/50" />
+                    <MessageActionButtons
+                      actions={messageActions}
+                      conversationId={conversationId}
+                      agentId={agentId}
+                      messageId={message.id}
+                      messageContent={displayContent}
+                    />
+                  </>
+                )}
               </motion.div>
             )}
 

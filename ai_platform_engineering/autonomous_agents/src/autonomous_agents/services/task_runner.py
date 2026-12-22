@@ -14,6 +14,7 @@ contexts that never wire up MongoDB. Do not promote these to top-level
 imports.
 """
 
+import asyncio
 import logging
 import re
 import uuid
@@ -33,9 +34,11 @@ from autonomous_agents.services.chat_history import (
     NoopChatHistoryPublisher,
     conversation_id_for_task,
     conversation_id_for_webhook_run,
+    execution_context_id_for_task_run,
 )
 from autonomous_agents.services.dynamic_agents_client import (
     DynamicAgentsAuthorizationRevokedError,
+    DynamicAgentsClientError,
     invoke_dynamic_agent_streaming,
 )
 from autonomous_agents.services.mongo import RunStore
@@ -280,6 +283,7 @@ async def execute_task(
     *,
     run_id: str | None = None,
     trigger_instance_id: str | None = None,
+    prompt_override: str | None = None,
 ) -> TaskRun:
     """Run a single task, record the result, and return the TaskRun.
 
@@ -308,64 +312,64 @@ async def execute_task(
     """
     run_id = run_id or str(uuid.uuid4())
     root_run_id: str | None = None
-    if isinstance(task.trigger, WebhookTrigger):
-        if follow_up is None:
-            # Every initial delivery gets a separate Dynamic Agents context.
-            # The UI groups these by task, but the model/checkpointer must not
-            # inherit state from an unrelated webhook payload.
-            root_run_id = run_id
-            execution_context_id = conversation_id_for_webhook_run(task.id, root_run_id)
+    if follow_up is not None:
+        # A UI follow-up must inherit the explicitly selected run's context,
+        # regardless of whether that run came from cron, interval, manual, or
+        # webhook execution. The stable task chat is only a display grouping.
+        recent_runs = await get_run_store().list_by_task(task.id, limit=500)
+        parent = next(
+            (candidate for candidate in recent_runs if candidate.run_id == follow_up.parent_run_id),
+            None,
+        )
+        if parent is not None and parent.execution_context_id:
+            root_run_id = parent.root_run_id or parent.run_id
+            execution_context_id = parent.execution_context_id
         else:
-            # Follow-ups inherit only the selected parent run's context. Routes
-            # validate parent ownership before enqueueing; this lookup carries
-            # the durable context id through the asynchronous worker boundary.
-            recent_runs = await get_run_store().list_by_task(task.id, limit=500)
-            parent = next(
-                (candidate for candidate in recent_runs if candidate.run_id == follow_up.parent_run_id),
-                None,
+            # Runs created before isolated execution contexts used the stable
+            # per-task conversation id. Preserve that legacy context rather
+            # than silently starting an unrelated conversation.
+            root_run_id = (
+                (parent.root_run_id or parent.run_id)
+                if parent
+                else follow_up.parent_run_id
             )
-            if parent is not None and parent.execution_context_id:
-                root_run_id = parent.root_run_id or parent.run_id
-                execution_context_id = parent.execution_context_id
-            else:
-                # Legacy webhook runs used the per-task context and have no
-                # execution_context_id. Preserve that context for continuations
-                # instead of silently losing the prior conversation state.
-                root_run_id = (
-                    (parent.root_run_id or parent.run_id)
-                    if parent
-                    else follow_up.parent_run_id
-                )
-                execution_context_id = conversation_id_for_task(task.id)
+            execution_context_id = conversation_id_for_task(task.id)
+    elif isinstance(task.trigger, WebhookTrigger):
+        # Every initial delivery gets a separate Dynamic Agents context.
+        # The UI groups these by task, but the model/checkpointer must not
+        # inherit state from an unrelated webhook payload.
+        root_run_id = run_id
+        execution_context_id = conversation_id_for_webhook_run(task.id, root_run_id)
     else:
-        # Scheduled tasks intentionally keep one continuing context per task.
-        execution_context_id = conversation_id_for_task(task.id)
+        # Cron, interval, and manual fires each start with clean model state.
+        # Their results still append to one stable UI conversation below.
+        execution_context_id = execution_context_id_for_task_run(task.id, run_id)
 
     publish_to_chat = task_chat_history_publishing_enabled(task)
-    published_conversation_id = execution_context_id if publish_to_chat else None
+    published_conversation_id = (
+        conversation_id_for_task(task.id) if publish_to_chat else None
+    )
     # Materialise the prompt the agent will actually see. For follow-up
     # runs we splice the operator reply into a clearly-labelled section
     # so the LLM treats it as new instructions rather than confusing it
     # with the original webhook payload context. The original task
     # definition is left untouched (we work off a model_copy) so this
     # has no persistence side-effects.
-    effective_task = (
-        task.model_copy(update={"prompt": _augment_prompt_for_followup(task.prompt, follow_up)})
-        if follow_up is not None
-        else task
-    )
+    effective_task = task.model_copy(update={"prompt": prompt_override}) if prompt_override is not None else task
+    if follow_up is not None:
+        effective_task = effective_task.model_copy(
+            update={"prompt": _augment_prompt_for_followup(effective_task.prompt, follow_up)}
+        )
     # Use the task owner's email as the identity for this invocation so the
     # dynamic-agents service creates the conversation under the correct user.
     # Fall back to the configured system email for tasks created before the
     # owner_id field was introduced (backward compat).
     from autonomous_agents.config import get_settings as _get_settings
     _owner_email = task.owner_id or _get_settings().dynamic_agents_system_email
-    # Keycloak subject (UUID) of the owner — the identifier OpenFGA/CAS key
-    # subjects by. The dynamic-agents runtime authorizes the run against this
-    # (not the email) so agent-use is decided as the owner, respecting group
-    # sharing and revocation. None for legacy tasks; dynamic-agents then falls
-    # back to the service-principal decision (which will deny unless separately
-    # granted), so such tasks must be recreated to be authorized per-owner.
+    # Keycloak subject (UUID) of the owner — the identifier OpenFGA/CAS and MCP
+    # credential lookup key by. The Dynamic Agents client exchanges its scoped
+    # runner credential for a short-lived owner bearer. When OAuth is enabled,
+    # a legacy task without this field fails closed and must be recreated.
     _owner_sub = task.owner_sub
 
     run = TaskRun(
@@ -385,20 +389,18 @@ async def execute_task(
     )
 
     store = get_run_store()
-    # Persist the RUNNING state so observers (UI, CLI) can see in-flight
-    # work, not only completed runs. Failure here MUST NOT abort the
-    # task — see _record_safely.
-    await _record_safely(store, run)
-
-    logger.info(
-        "[%s] Starting run %s%s",
-        task.id,
-        run_id,
-        f" (follow-up to {follow_up.parent_run_id})" if follow_up else "",
-    )
     response_text: str | None = None
     error_text: str | None = None
     try:
+        # Initial persistence may save RUNNING before cancellation interrupts
+        # its summary update. Keep it inside terminal-state finalization too.
+        await _record_safely(store, run)
+        logger.info(
+            "[%s] Starting run %s%s",
+            task.id,
+            run_id,
+            f" (follow-up to {follow_up.parent_run_id})" if follow_up else "",
+        )
         if not effective_task.dynamic_agent_id:
             # Every autonomous task runs against a dynamic agent. A task
             # without a dynamic_agent_id predates the dynamic-only routing
@@ -458,10 +460,17 @@ async def execute_task(
             await get_task_store().update(task.id, paused)
         except Exception:
             logger.exception("[%s] Failed to auto-pause task after schedule revoke", task.id)
+    except asyncio.CancelledError:
+        error_text = "Execution interrupted; review run history before retrying."
+        run.status = TaskStatus.FAILED
+        run.error = error_text
+        run.retryable = False
+        raise
     except Exception as e:
         error_text = str(e)
         run.status = TaskStatus.FAILED
         run.error = error_text
+        run.retryable = isinstance(e, DynamicAgentsClientError) and e.retryable
         logger.error(f"[{task.id}] Run {run_id} failed: {e}")
     finally:
         run.finished_at = datetime.now(timezone.utc)

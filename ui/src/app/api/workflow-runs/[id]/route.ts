@@ -1,7 +1,6 @@
 /**
  * GET  /api/workflow-runs/[id]  — Fetch a single run by path param (shareable URL)
  * PATCH /api/workflow-runs/[id] — Update sharing visibility (owner only)
- * # assisted-by claude code claude-sonnet-4-6
  */
 
 import {
@@ -12,6 +11,7 @@ import {
 import { getCollection, isMongoDBConfigured } from "@/lib/mongodb";
 import { detectStaleRun, type WorkflowRunDocument, type WorkflowRunVisibility } from "@/lib/server/workflow-engine";
 import { deleteEventsByRun, readEventsByRun } from "@/lib/server/event-store";
+import { deleteWorkflowRunFiles } from "@/lib/server/workflow-run-files";
 import {
   requireWorkflowRunAccess,
   workflowSubjectFromSession,
@@ -125,7 +125,7 @@ export const DELETE = withErrorHandler(async (
   }
 
   const { id } = await params;
-  const { user, session } = await getAuthFromBearerOrSession(request);
+  const { session } = await getAuthFromBearerOrSession(request);
 
   const col = await getCollection<WorkflowRunDocument>("workflow_runs");
   const run = await col.findOne({ _id: id });
@@ -135,19 +135,7 @@ export const DELETE = withErrorHandler(async (
 
   await requireWorkflowRunAccess(session, run, "delete");
 
-  try {
-    const daUrl = process.env.DYNAMIC_AGENTS_URL || "http://localhost:8100";
-    const fsNamespace = JSON.stringify([run.workflow_config_id, id, "filesystem"]);
-    await fetch(
-      `${daUrl}/api/v1/files/namespace?fs_namespace=${encodeURIComponent(fsNamespace)}`,
-      {
-        method: "DELETE",
-        headers: {
-          "X-User-Context": Buffer.from(JSON.stringify({ email: user.email, name: user.name })).toString("base64"),
-        },
-      },
-    );
-  } catch { /* best-effort */ }
+  await deleteWorkflowRunFiles(run);
 
   try {
     await deleteEventsByRun(id);

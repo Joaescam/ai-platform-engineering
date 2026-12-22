@@ -7,13 +7,14 @@ import type { Participant } from "@/types/mongodb";
 // lives in `StreamEvent`.
 
 // Turn status for Dynamic Agents (shown in timeline)
-export type TurnStatus = "done" | "interrupted" | "waiting_for_input";
+export type TurnStatus = "done" | "interrupted" | "waiting_for_input" | "cancelled";
 export type ConversationAccessLevel = "owner" | "shared" | "shared_readonly" | "admin_audit";
 
 // Chat conversation types
 export interface Conversation {
   id: string;
   title: string;
+  titleManuallySet?: boolean;
   createdAt: Date;
   updatedAt: Date;
   messages: ChatMessage[];
@@ -26,7 +27,6 @@ export interface Conversation {
   /** Current viewer access level returned by the conversation detail API. */
   accessLevel?: ConversationAccessLevel;
   /** Server list says the current viewer sees this row through sharing. */
-  // assisted-by Codex Codex-sonnet-4-6
   isSharedWithViewer?: boolean;
   /** Sharing information (optional, only for MongoDB conversations) */
   sharing?: {
@@ -107,6 +107,8 @@ export interface ChatMessage {
   /** Stream events for Dynamic Agents (stored per-message) */
   streamEvents?: StreamEvent[];
   isFinal?: boolean;
+  /** View-only Engine replay; reconcile with the persisted answer before saving. */
+  isReadOnlyReplay?: boolean;
   feedback?: MessageFeedback;
   /** Turn ID links user message to its assistant response for event grouping */
   turnId?: string;
@@ -114,6 +116,12 @@ export interface ChatMessage {
   rawStreamContent?: string;
   /** Task ID from the backend — used for crash recovery (tasks/get polling) */
   taskId?: string;
+  /** Autonomous run represented by this persisted task-history message. */
+  autonomousRunId?: string;
+  /** Autonomous publisher message kind (for example, run_response). */
+  autonomousMessageKind?: string;
+  /** Isolated backend context used to continue this exact autonomous run. */
+  autonomousExecutionContextId?: string;
   /** True when streaming was interrupted by a crash/reload before completion */
   isInterrupted?: boolean;
   /**
@@ -124,7 +132,7 @@ export interface ChatMessage {
   senderEmail?: string;
   senderName?: string;
   senderImage?: string;
-  /** Turn status for Dynamic Agents: done, interrupted, or waiting_for_input */
+  /** Server-confirmed completion, cancellation, interruption or input wait. */
   turnStatus?: TurnStatus;
   /** Connection/server error — rendered as inline banner, not as bot content */
   error?: string;

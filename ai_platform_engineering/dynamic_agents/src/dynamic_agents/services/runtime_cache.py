@@ -14,10 +14,13 @@ import os
 import resource
 import sys
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from copy import deepcopy
+from typing import TYPE_CHECKING, Any
 
+from fastapi import HTTPException
 from pymongo import MongoClient
 
+from dynamic_agents.auth.token_context import get_caller_token
 from dynamic_agents.config import get_settings
 from dynamic_agents.metrics import metrics as prom_metrics
 from dynamic_agents.models import (
@@ -28,6 +31,7 @@ from dynamic_agents.models import (
 )
 from dynamic_agents.services.agent_runtime import AgentRuntime
 from dynamic_agents.services.llm_clients import close_all as close_llm_clients
+from dynamic_agents.services.platform_mcp import platform_tool_mode
 
 if TYPE_CHECKING:
     from dynamic_agents.services.mongo import MongoDBService
@@ -81,6 +85,7 @@ class AgentRuntimeCache:
         # Prevents duplicate init when concurrent requests hit the same key.
         # Self-cleaning: removed in finally block after init completes/fails.
         self._pending: dict[str, asyncio.Future["AgentRuntime"]] = {}
+        self._pending_response_formats: dict[str, Any] = {}
 
         # Flat cap on concurrent cached runtimes
         if max_size is not None:
@@ -146,6 +151,16 @@ class AgentRuntimeCache:
         """Create cache key from agent and session IDs."""
         return f"{agent_id}:{session_id}"
 
+    @staticmethod
+    def _response_format(client_context: ClientContext | None) -> Any:
+        return client_context.model_dump().get("response_format") if client_context else None
+
+    @staticmethod
+    def _response_format_matches(runtime: AgentRuntime, client_context: ClientContext | None) -> bool:
+        """The schema fixes the graph's submission tool and prompt at initialization."""
+        previous_context = getattr(runtime, "_client_context", None)
+        return AgentRuntimeCache._response_format(previous_context) == AgentRuntimeCache._response_format(client_context)
+
     async def get_or_create(
         self,
         agent_config: DynamicAgentConfig,
@@ -153,57 +168,90 @@ class AgentRuntimeCache:
         session_id: str,
         user: UserContext | None = None,
         client_context: ClientContext | None = None,
+        cache_scope: str | None = None,
     ) -> "AgentRuntime":
         """Get an existing runtime or create a new one.
 
-        Uses a single-flight pattern: if multiple concurrent requests arrive
-        for the same key, only the first performs initialization. Others await
-        the same future, receiving the same runtime (or the same exception).
+        Concurrent requests for the same key wait on one initialization.
+        Each caller then validates the runtime under its own reservation.
 
         Raises:
             RuntimeCapacityError: If the cache is full and all runtimes are streaming.
             RuntimeInitError: If the new runtime fails to initialize.
         """
         key = self._make_key(agent_config.id, session_id)
+        if cache_scope:
+            key = f"{key}:caller:{cache_scope}"
+        caller_token = get_caller_token(user)
+        requested_format = self._response_format(client_context)
 
-        # Fast path: cached and valid
-        if key in self._cache:
-            runtime = self._cache[key]
-            if runtime.is_stale(agent_config, mcp_servers):
-                logger.info(
-                    "Runtime cache invalidated due to config change for agent %s",
-                    agent_config.id,
-                )
-                await runtime.cleanup()
-                del self._cache[key]
-                prom_metrics.runtime_cache_evictions_total.labels(reason="config_change").inc()
-                self._update_metrics()
-            elif runtime.idle_seconds >= self._ttl:
-                logger.info(
-                    "Runtime cache expired due to inactivity (%.0fs idle) for agent %s",
-                    runtime.idle_seconds,
-                    agent_config.id,
-                )
-                await runtime.cleanup()
-                del self._cache[key]
-                prom_metrics.runtime_cache_evictions_total.labels(reason="expired").inc()
-                self._update_metrics()
-            else:
-                runtime.touch()
-                logger.debug("Runtime cache hit for agent %s session %s", agent_config.id, session_id)
-                return runtime
-
-        # Someone else is already initializing this key — wait for their result
-        if key in self._pending:
-            return await self._pending[key]
+        # Wait for this key, then validate under our own single-flight reservation.
+        # Returning the completed future directly could race with another request
+        # cleaning up that runtime while credential validation is suspended.
+        while key in self._pending:
+            pending = self._pending[key]
+            same_format = self._pending_response_formats.get(key) == requested_format
+            try:
+                await asyncio.shield(pending)
+            except HTTPException as error:
+                # Authorization belongs to the first caller. The waiter must
+                # acquire its own reservation and check its own permissions.
+                if error.status_code not in (401, 403):
+                    raise
+            except RuntimeInitError:
+                if same_format:
+                    raise
+                # Another schema's initialization failure does not reject this request.
+                logger.debug("Retrying initialization with a different schema for agent %s", agent_config.id)
 
         # We're the first — create a future and perform initialization
         loop = asyncio.get_event_loop()
         fut: asyncio.Future["AgentRuntime"] = loop.create_future()
         self._pending[key] = fut
+        self._pending_response_formats[key] = deepcopy(requested_format)
         self._update_metrics()
 
         try:
+            # Fast path: cached and valid
+            if key in self._cache:
+                runtime = self._cache[key]
+                format_changed = not self._response_format_matches(runtime, client_context)
+                # MCP, A2A and credential clients retain the bearer from initialization.
+                # Rebuild them together when the authenticated caller token changes.
+                caller_changed = getattr(runtime, "_auth_bearer", None) != caller_token
+                platform_tools_changed = getattr(runtime, "_platform_tool_mode", None) != platform_tool_mode(
+                    agent_config, get_settings().caipe_api_url, client_context,
+                )
+                if runtime._is_streaming:
+                    # Do not tear down a graph while another request is using it.
+                    raise RuntimeCapacityError(self._max_size)
+                if caller_changed or format_changed or platform_tools_changed or not await runtime.model_credentials_current(user) or await asyncio.to_thread(runtime.is_stale, agent_config, mcp_servers):
+                    logger.info(
+                        "Runtime cache invalidated due to configuration or credentials change for agent %s",
+                        agent_config.id,
+                    )
+                    await runtime.cleanup()
+                    del self._cache[key]
+                    prom_metrics.runtime_cache_evictions_total.labels(reason="config_change").inc()
+                    self._update_metrics()
+                elif runtime.idle_seconds >= self._ttl:
+                    logger.info(
+                        "Runtime cache expired due to inactivity (%.0fs idle) for agent %s",
+                        runtime.idle_seconds,
+                        agent_config.id,
+                    )
+                    await runtime.cleanup()
+                    del self._cache[key]
+                    prom_metrics.runtime_cache_evictions_total.labels(reason="expired").inc()
+                    self._update_metrics()
+                else:
+                    if agent_config.subagents:
+                        await runtime.require_subagent_access(user)
+                    runtime.touch()
+                    logger.debug("Runtime cache hit for agent %s session %s", agent_config.id, session_id)
+                    fut.set_result(runtime)
+                    return runtime
+
             runtime = await self._create_runtime(key, agent_config, mcp_servers, session_id, user, client_context)
             self._cache[key] = runtime
             self._update_metrics()
@@ -216,11 +264,16 @@ class AgentRuntimeCache:
                 self._max_size,
             )
             return runtime
+        except asyncio.CancelledError:
+            fut.cancel()
+            raise
         except Exception as e:
             fut.set_exception(e)
+            fut.exception()  # Consume it when no other request awaited the single-flight future.
             raise
         finally:
             self._pending.pop(key, None)
+            self._pending_response_formats.pop(key, None)
             self._update_metrics()
 
     @asynccontextmanager
@@ -248,6 +301,9 @@ class AgentRuntimeCache:
         )
         try:
             await runtime.initialize()
+        except HTTPException:
+            await runtime.cleanup()
+            raise
         except Exception as e:
             logger.exception("Ephemeral runtime initialization failed for agent '%s'", agent_config.id)
             raise RuntimeInitError(agent_config.id, e) from e
@@ -285,6 +341,9 @@ class AgentRuntimeCache:
         )
         try:
             await runtime.initialize()
+        except HTTPException:
+            await runtime.cleanup()
+            raise
         except Exception as e:
             logger.exception(
                 "Persistent runtime initialization failed for agent '%s'",
@@ -335,6 +394,9 @@ class AgentRuntimeCache:
         )
         try:
             await runtime.initialize()
+        except HTTPException:
+            await runtime.cleanup()
+            raise
         except Exception as e:
             logger.exception("Runtime initialization failed for agent '%s'", agent_config.id)
             raise RuntimeInitError(agent_config.id, e) from e
@@ -351,7 +413,7 @@ class AgentRuntimeCache:
         candidate_idle: float = -1
 
         for key, runtime in self._cache.items():
-            if runtime._is_streaming:
+            if key in self._pending or runtime._is_streaming:
                 continue
             if runtime.idle_seconds > candidate_idle:
                 candidate_idle = runtime.idle_seconds
@@ -378,7 +440,7 @@ class AgentRuntimeCache:
 
     async def _cleanup_expired(self) -> None:
         """Remove expired runtimes from cache."""
-        expired_keys = [key for key, runtime in self._cache.items() if runtime.idle_seconds >= self._ttl]
+        expired_keys = [key for key, runtime in self._cache.items() if key not in self._pending and not runtime._is_streaming and runtime.idle_seconds >= self._ttl]
         for key in expired_keys:
             runtime = self._cache.pop(key, None)
             if runtime:
@@ -403,6 +465,8 @@ class AgentRuntimeCache:
             True if a runtime was invalidated, False if not found.
         """
         key = self._make_key(agent_id, session_id)
+        if key in self._pending:
+            await asyncio.shield(self._pending[key])
         runtime = self._cache.pop(key, None)
         if runtime:
             await runtime.cleanup()

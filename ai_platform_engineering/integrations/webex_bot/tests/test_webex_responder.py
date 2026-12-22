@@ -5,10 +5,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from ai_platform_engineering.integrations.webex_bot.app import WebexMessageResult
@@ -16,16 +22,29 @@ from ai_platform_engineering.integrations.webex_bot.a2a_client import (
     AgentAccessDeniedError,
     SSEEvent,
     SSEEventType,
+    WebexSSEClient,
 )
+from ai_platform_engineering.integrations.webex_bot.utils.feedback import parse_thread_feedback
 from ai_platform_engineering.integrations.webex_bot.utils.thread_ownership import ThreadOwnerCache
 from ai_platform_engineering.integrations.webex_bot.webex_responder import (
     WebexResponder,
+    WebexRestApi,
     WebexThreadedStreamDispatcher,
     _BOT_REPLY_MARKER,
     _agent_reply_markdown,
     _format_thread_context,
     _is_webex_bot_reply,
+    _message_with_thread_context,
+    _public_conversation_url,
 )
+
+
+@pytest.mark.parametrize("gateway_enabled", ["false", "true"])
+def test_gateway_setting_is_independent_of_slack(monkeypatch: pytest.MonkeyPatch, gateway_enabled: str) -> None:
+    monkeypatch.setenv("WEBEX_HARNESS_GATEWAY_ENABLED", gateway_enabled)
+    monkeypatch.setenv("SLACK_HARNESS_GATEWAY_ENABLED", "false" if gateway_enabled == "true" else "true")
+    dispatcher = WebexThreadedStreamDispatcher(webex_api=SimpleNamespace())
+    assert dispatcher._sse_client.harness_gateway_enabled is (gateway_enabled == "true")
 
 
 @dataclass
@@ -92,6 +111,9 @@ class FakeSseClient:
     conversation_metadata: dict[str, Any] = field(default_factory=dict)
     metadata_updates: list[dict[str, Any]] = field(default_factory=list)
     messages: list[dict[str, Any]] = field(default_factory=list)
+
+    def get_agent_name(self, *, agent_id: str, bearer_token: str | None = None) -> str:
+        return "Original Agent" if agent_id == "original-agent" else "Example Agent"
 
     def create_conversation(self, **kwargs: Any) -> dict[str, Any]:
         self.conversations.append(kwargs)
@@ -486,7 +508,7 @@ def test_threaded_stream_dispatcher_updates_reply_from_sse_events() -> None:
             "parent_id": "message-public-id",
             "markdown": (
                 "Working on it...\n\n"
-                "_Agent: incident-agent_ • **Mention @CAIPE to continue**"
+                "Agent: Example Agent • **Mention @CAIPE to continue**"
                 f"{_BOT_REPLY_MARKER}"
             ),
         }
@@ -496,7 +518,7 @@ def test_threaded_stream_dispatcher_updates_reply_from_sse_events() -> None:
         "room_id": "room-public-id",
         "markdown": (
             "hello world\n\n"
-            "_Agent: incident-agent_ • **Mention @CAIPE to continue**"
+            "Agent: Example Agent • **Mention @CAIPE to continue**"
             f"{_BOT_REPLY_MARKER}"
         ),
     }
@@ -524,10 +546,257 @@ def test_threaded_stream_dispatcher_updates_reply_from_sse_events() -> None:
         "surface": "webex",
         "webex_space_id": "6f91b070-531a-11f1-926d-6fd3c20dfdc4",
         "webex_message_id": "message-public-id",
+        "webex_room_id": "room-public-id",
+        "webex_is_direct": False,
+        "webex_thread_parent_id": "message-public-id",
         # Phase 1 channel-derived team binding (spec FR-016/FR-017):
         "channel_id": "6f91b070-531a-11f1-926d-6fd3c20dfdc4",
         "surface_kind": "channel",
     }
+
+
+@pytest.mark.parametrize("is_direct", [False, True])
+@pytest.mark.parametrize(("hint_setting", "signing_enabled", "expect_hint"), [
+    (None, True, False),
+    ("false", True, False),
+    ("true", False, False),
+    ("true", True, True),
+])
+def test_dispatcher_uses_distinct_agent_and_catalog_bot_names(
+    monkeypatch: pytest.MonkeyPatch, is_direct: bool, hint_setting: str | None,
+    signing_enabled: bool, expect_hint: bool,
+) -> None:
+    if hint_setting is None:
+        monkeypatch.delenv("WEBEX_FEEDBACK_HINT_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("WEBEX_FEEDBACK_HINT_ENABLED", hint_setting)
+    monkeypatch.setenv("APP_NAME", "Fallback App")
+    monkeypatch.setenv("WEBEX_LINK_HMAC_SECRET", "example-webex-signing-key-for-test" if signing_enabled else "")
+    monkeypatch.setenv(
+        "WEBEX_INTEGRATION_BOTS_JSON",
+        json.dumps(
+            [
+                {
+                    "id": "secondary",
+                    "name": "Example Bot (example-bot@example.com)",
+                    "tokenEnv": "SECONDARY_TOKEN",
+                    "spaces": {"accessMode": "allowlist"},
+                    "directMessages": {"accessMode": "allowlist"},
+                }
+            ]
+        ),
+    )
+    api = FakeWebexApi()
+    sse = FakeSseClient(
+        events=[
+            SSEEvent(SSEEventType.TEXT_MESSAGE_CONTENT, delta="hello "),
+            SSEEvent(SSEEventType.TEXT_MESSAGE_CONTENT, delta="world"),
+            SSEEvent(SSEEventType.RUN_FINISHED),
+        ]
+    )
+    dispatcher = WebexThreadedStreamDispatcher(
+        webex_api=api, sse_client=sse, update_every_chars=1
+    )
+
+    asyncio.run(
+        dispatcher(
+            {
+                "bot_id": "secondary",
+                "person_id": "example-person-id",
+                "space_id": "example-space-id",
+                "webex_room_id": "example-room-id",
+                "message_id": "example-message-id",
+                "text": "hello",
+                "agent_id": "example-agent",
+                "obo_token": "example-access-token",
+                "is_direct": is_direct,
+            }
+        )
+    )
+
+    footer = "Agent: Example Agent"
+    if not is_direct:
+        footer += " • **Mention @Example Bot to continue**"
+    mention = " mentioning @Example Bot" if not is_direct else ""
+    feedback = f"\n\nFor feedback, reply in this thread{mention} with `correction: …` or `👎 …`."
+    if not expect_hint:
+        feedback = ""
+    assert api.created[0]["markdown"] == f"Working on it...\n\n{footer}{_BOT_REPLY_MARKER}"
+    assert api.updated[-1]["markdown"] == f"hello world\n\n{footer}{feedback}{_BOT_REPLY_MARKER}"
+    for reply in [*api.created, *api.updated]:
+        assert footer in reply["markdown"]
+        if not expect_hint:
+            assert "For feedback," not in reply["markdown"]
+        assert "example-bot@example.com" not in reply["markdown"]
+        assert "Fallback App" not in reply["markdown"]
+        assert "example-agent" not in reply["markdown"]
+        if is_direct:
+            assert "Mention @" not in reply["markdown"]
+    assert sse.conversations[0]["agent_id"] == "example-agent"
+    assert sse.calls[0]["agent_id"] == "example-agent"
+
+
+def test_dispatcher_continues_when_agent_name_lookup_raises(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    api = FakeWebexApi()
+    sse = FakeSseClient(events=[
+        SSEEvent(SSEEventType.TEXT_MESSAGE_CONTENT, delta="hello world"),
+        SSEEvent(SSEEventType.RUN_FINISHED),
+    ])
+
+    def fail_lookup(**kwargs: Any) -> str:
+        raise RuntimeError("example-sensitive-detail")
+
+    monkeypatch.setattr(sse, "get_agent_name", fail_lookup)
+    dispatcher = WebexThreadedStreamDispatcher(webex_api=api, sse_client=sse)
+    asyncio.run(dispatcher({
+        "space_id": "example-space-id",
+        "webex_room_id": "example-room-id",
+        "message_id": "example-message-id",
+        "text": "hello",
+        "agent_id": "example-agent",
+        "obo_token": "example-access-token",
+        "is_direct": True,
+    }))
+
+    assert sse.calls[0]["agent_id"] == "example-agent"
+    assert api.created[0]["markdown"] == f"Working on it...\n\nAgent: Assistant{_BOT_REPLY_MARKER}"
+    assert api.updated[-1]["markdown"] == f"hello world\n\nAgent: Assistant{_BOT_REPLY_MARKER}"
+    assert len(sse.messages) == 2
+    assert "Agent display-name lookup failed (type=RuntimeError)" in caplog.text
+    assert "example-sensitive-detail" not in caplog.text
+
+
+def test_reply_footer_collapses_line_breaks_in_the_agent_name() -> None:
+    reply = _agent_reply_markdown(" Example\nAgent\r\n\t", "Answer", bot_name="Example Bot")
+    assert reply == f"Answer\n\nAgent: Example Agent • **Mention @Example Bot to continue**{_BOT_REPLY_MARKER}"
+
+
+@pytest.mark.parametrize(("is_direct", "response_code", "response", "acknowledgment"), [
+    (False, 200, {"success": True, "suggestionQueued": True}, "draft a suggestion"),
+    (True, 200, {"success": True, "suggestionQueued": False}, "Your feedback was recorded."),
+    (False, 403, {"success": False}, "I couldn't save your feedback."),
+])
+def test_thread_feedback_submits_only_a_signed_feedback_request(
+    monkeypatch: pytest.MonkeyPatch, is_direct: bool, response_code: int,
+    response: dict[str, bool], acknowledgment: str,
+) -> None:
+    secret = "example-webex-signing-key-for-test"
+    monkeypatch.setenv("WEBEX_FEEDBACK_HINT_ENABLED", "false")
+    monkeypatch.setenv("WEBEX_LINK_HMAC_SECRET", secret)
+    api = FakeWebexApi()
+    requests: list[httpx.Request] = []
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(response_code, json=response)
+
+    with httpx.Client(transport=httpx.MockTransport(handle_request)) as http_client:
+        client = WebexSSEClient("https://example.test", http_client=http_client)
+        dispatcher = WebexThreadedStreamDispatcher(webex_api=api, sse_client=client)
+        asyncio.run(dispatcher({
+            "space_id": "example-space", "webex_room_id": "example-room", "bot_id": "primary",
+            "workspace_id": "example-workspace", "message_id": "example-correction", "thread_parent_id": "example-root",
+            "text": "correction: Use the secondary region.", "feedback_reason": "Use the secondary region.",
+            "agent_id": "example-agent", "obo_token": "example-obo", "is_direct": is_direct,
+        }))
+
+    (request,) = requests
+    assert request.method == "POST"
+    assert request.url.path == "/api/feedback"
+    assert request.headers["Authorization"] == "Bearer example-obo"
+    assert json.loads(request.content) == {
+        "source": "webex", "feedbackType": "dislike", "value": "thread_correction", "reason": "Use the secondary region.",
+        "workspaceId": "example-workspace", "botId": "primary", "channelId": "example-space", "threadTs": "example-root",
+        "messageId": "example-correction", "agentId": "example-agent",
+    }
+    encoded = request.headers["x-caipe-webex-context"]
+    proof = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    assert proof == {
+        "version": 1, "client": "webex", "kind": "direct" if is_direct else "group", "roomId": "example-room",
+        "spaceId": "example-space", "threadId": "example-root", "conversationId": "webex:primary:example-space:example-root",
+        "agentId": "example-agent", "method": "POST", "path": "/api/feedback", "iat": proof["iat"], "botId": "primary",
+        "bodyHash": hashlib.sha256(request.content).hexdigest(), "tokenHash": hashlib.sha256(b"example-obo").hexdigest(),
+    }
+    assert request.headers["x-caipe-webex-signature"] == hmac.new(
+        secret.encode(), f"caipe.webex.assistant.v1\n{encoded}".encode(), hashlib.sha256,
+    ).hexdigest()
+    assert api.created[0]["parent_id"] == "example-root"
+    assert acknowledgment in api.created[0]["markdown"]
+    assert "Use the secondary region" not in api.created[0]["markdown"]
+    assert not api.list_calls
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("Please update the example.", None),
+    ("@Example Bot correction:", ""),
+    ("@Example Bot 👎 Use the secondary region.", "Use the secondary region."),
+])
+def test_parse_thread_feedback_distinguishes_empty_command_from_regular_message(
+    text: str, expected: str | None,
+) -> None:
+    assert parse_thread_feedback(text, "Example Bot") == expected
+
+
+@pytest.mark.parametrize(("parent_id", "reason", "instruction"), [
+    (None, "Example feedback", "Reply in the thread"),
+    ("example-root", "", "Add what I got wrong"),
+    ("example-root", "Example feedback", "Feedback is unavailable here"),
+])
+def test_incomplete_or_unsigned_feedback_stays_out_of_chat(
+    monkeypatch: pytest.MonkeyPatch, parent_id: str | None, reason: str, instruction: str,
+) -> None:
+    monkeypatch.delenv("WEBEX_LINK_HMAC_SECRET", raising=False)
+    api = FakeWebexApi()
+
+    def reject_request(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Unexpected request {request.url.path}")
+
+    with httpx.Client(transport=httpx.MockTransport(reject_request)) as http_client:
+        dispatcher = WebexThreadedStreamDispatcher(
+            webex_api=api, sse_client=WebexSSEClient("https://example.test", http_client=http_client),
+        )
+        asyncio.run(dispatcher({
+            "space_id": "example-space", "webex_room_id": "example-room", "bot_id": "primary",
+            "workspace_id": "example-workspace", "message_id": "example-correction", "thread_parent_id": parent_id,
+            "text": f"👎 {reason}", "feedback_reason": reason, "agent_id": "example-agent", "obo_token": "example-obo",
+        }))
+    assert instruction in api.created[0]["markdown"]
+
+
+@pytest.mark.parametrize(("is_direct", "thread_owner", "guidance_applied"), [
+    (False, "example-agent", True),
+    (False, "other-agent", False),
+    (True, "example-agent", False),
+])
+def test_webex_thread_context_excludes_feedback_and_scopes_owner_guidance(
+    is_direct: bool, thread_owner: str, guidance_applied: bool,
+) -> None:
+    api = FakeWebexApi(thread_messages=[
+        {"id": "example-correction", "text": "Example Bot correction: Private correction"},
+        {"id": "example-dislike", "text": "@Example Bot 👎 Private feedback"},
+        {"id": "example-ack", "markdown": f"Feedback sent.{_BOT_REPLY_MARKER}"},
+        {"id": "example-prompt", "text": "Existing request"},
+    ])
+    sse = FakeSseClient(
+        events=[SSEEvent(SSEEventType.RUN_FINISHED)],
+        conversation_metadata={"thread_owner_agent_id": thread_owner},
+    )
+    dispatcher = WebexThreadedStreamDispatcher(webex_api=api, sse_client=sse, thread_owner_cache=ThreadOwnerCache())
+    asyncio.run(dispatcher({
+        "space_id": "example-space", "webex_room_id": "example-room", "bot_id": "primary",
+        "bot_display_name": "Example Bot", "message_id": "example-message", "thread_parent_id": "example-root",
+        "text": "Current request", "agent_id": "example-agent", "obo_token": "example-obo",
+        "is_direct": is_direct, "channel_instructions": "Use <example>.",
+    }))
+    request = sse.calls[0]["message"]
+    assert "Current request" in request
+    assert "Existing request" in request
+    assert "Private" not in request
+    assert "Feedback sent" not in request
+    assert ("<channel_guidance>Use &lt;example&gt;.</channel_guidance>" in request) is guidance_applied
+    assert sse.messages[0]["content"] == "Current request"
 
 
 def test_threaded_stream_dispatcher_tags_message_turns_with_webex_source() -> None:
@@ -668,7 +937,7 @@ def test_threaded_stream_dispatcher_reuses_root_parent_for_thread_replies() -> N
         "parent_id": "root-message-public-id",
         "markdown": (
             "Working on it...\n\n"
-            "_Agent: incident-agent_ • **Mention @CAIPE to continue**"
+            "Agent: Example Agent • **Mention @CAIPE to continue**"
             f"{_BOT_REPLY_MARKER}"
         ),
     }
@@ -680,6 +949,8 @@ def test_threaded_stream_dispatcher_reuses_root_parent_for_thread_replies() -> N
         "surface": "webex",
         "webex_space_id": "6f91b070-531a-11f1-926d-6fd3c20dfdc4",
         "webex_message_id": "reply-message-public-id",
+        "webex_room_id": "room-public-id",
+        "webex_is_direct": False,
         "webex_thread_parent_id": "root-message-public-id",
         # Phase 1 channel-derived team binding (spec FR-016/FR-017):
         "channel_id": "6f91b070-531a-11f1-926d-6fd3c20dfdc4",
@@ -796,13 +1067,12 @@ def test_threaded_stream_dispatcher_overrides_reconfigured_space_route_for_exist
     )
 
     assert sse.calls[0]["agent_id"] == "original-agent"
-    # Placeholder reply was created with the owner's agent from the start —
-    # never shows the requested/reconfigured agent, so nothing needs correcting.
+    # The bot identity stays visible while routing uses the pinned agent.
     assert len(api.created) == 1
     assert api.created[0]["markdown"].startswith(
-        "Working on it...\n\n_Agent: original-agent_"
+        "Working on it...\n\nAgent: Original Agent • **Mention @CAIPE to continue**"
     )
-    assert api.updated[-1]["markdown"].startswith("Done.\n\n_Agent: original-agent_")
+    assert api.updated[-1]["markdown"].startswith("Done.\n\nAgent: Original Agent • **Mention @CAIPE to continue**")
     # Ownership was already persisted — no redundant metadata write.
     assert sse.metadata_updates == []
 
@@ -955,6 +1225,98 @@ def test_threaded_stream_dispatcher_includes_bounded_thread_context_in_agent_pro
     assert "prior bot answer" not in sse.calls[0]["message"]
 
 
+@pytest.mark.parametrize("parent_status", [404, None], ids=["not-found", "timeout"])
+def test_thread_context_uses_replies_when_parent_fetch_fails(
+    parent_status: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WEBEX_THREAD_CONTEXT_ENABLED", "true")
+    monkeypatch.setenv("WEBEX_THREAD_CONTEXT_MAX_MESSAGES", "10")
+    requests: list[httpx.Request] = []
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/messages/root-message-id":
+            if parent_status is None:
+                raise httpx.ReadTimeout("parent fetch timed out", request=request)
+            return httpx.Response(parent_status)
+        assert request.url.path == "/messages"
+        assert dict(request.url.params) == {
+            "roomId": "room-id",
+            "parentId": "root-message-id",
+            "beforeMessage": "current-message-id",
+            "max": "10",
+        }
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {"id": "current-message-id", "text": "create an issue"},
+                    {"id": "newer-reply-id", "text": "Add a settings tab", "personEmail": "bob@example.com"},
+                    {"id": "bot-reply-id", "markdown": f"prior bot answer{_BOT_REPLY_MARKER}"},
+                    {"id": "older-reply-id", "text": "Remove the duplicate button", "personEmail": "alice@example.com"},
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handle_request)) as client:
+        api = WebexRestApi(access_token="example-token", base_url="https://webex.example.test", http_client=client)
+        prompt = _message_with_thread_context(
+            api,
+            room_id="room-id",
+            parent_id="root-message-id",
+            message_id="current-message-id",
+            text="create an issue",
+        )
+
+    assert len(requests) == 2
+    assert prompt == (
+        "Webex thread context (oldest to newest, excluding the current request):\n"
+        "- alice@example.com: Remove the duplicate button\n"
+        "- bob@example.com: Add a settings tab\n\n"
+        "Current Webex request:\n"
+        "create an issue"
+    )
+
+
+@pytest.mark.parametrize("parent_status", [200, 404], ids=["parent-retained", "no-history"])
+def test_thread_context_preserves_available_context_when_replies_fetch_fails(
+    parent_status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WEBEX_THREAD_CONTEXT_ENABLED", "true")
+    requests: list[httpx.Request] = []
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/messages/root-message-id":
+            return httpx.Response(
+                parent_status,
+                json={"id": "root-message-id", "text": "original incident details", "personEmail": "alice@example.com"},
+            )
+        assert request.url.path == "/messages"
+        return httpx.Response(503)
+
+    with httpx.Client(transport=httpx.MockTransport(handle_request)) as client:
+        api = WebexRestApi(access_token="example-token", base_url="https://webex.example.test", http_client=client)
+        prompt = _message_with_thread_context(
+            api,
+            room_id="room-id",
+            parent_id="root-message-id",
+            message_id="current-message-id",
+            text="continue investigating",
+        )
+
+    assert len(requests) == 2
+    if parent_status == 200:
+        assert prompt == (
+            "Webex thread context (oldest to newest, excluding the current request):\n"
+            "- alice@example.com: original incident details\n\n"
+            "Current Webex request:\n"
+            "continue investigating"
+        )
+    else:
+        assert prompt == "continue investigating"
+
+
 def test_thread_context_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("WEBEX_THREAD_CONTEXT_ENABLED", "false")
     api = FakeWebexApi(
@@ -1019,7 +1381,7 @@ def test_bot_reply_recognized_after_app_name_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("APP_NAME", "OldName")
-    reply_markdown = _agent_reply_markdown("incident-agent", "prior bot answer")
+    reply_markdown = _agent_reply_markdown("Example Agent", "prior bot answer", bot_name="Example Bot")
 
     monkeypatch.setenv("APP_NAME", "NewName")
 
@@ -1044,3 +1406,315 @@ def test_bot_reply_recognized_via_legacy_app_name_pattern_pre_upgrade(
     message = {"markdown": legacy_markdown, "personEmail": "bot@example.com"}
     assert _is_webex_bot_reply(message) is True
     assert _format_thread_context([message]) == ""
+
+
+@pytest.mark.parametrize("max_edits", [1, 2, 10, 20])
+@pytest.mark.parametrize("failure", [None, "edit", "persistence", "run"])
+@pytest.mark.parametrize("oversized", [False, True])
+def test_stream_limits_preserve_completion(
+    monkeypatch: pytest.MonkeyPatch, max_edits: int, failure: str | None, oversized: bool,
+) -> None:
+    """Exhausting/rejecting previews must still consume the stream and deliver its outcome."""
+    monkeypatch.setenv("APP_NAME", "Example")
+    monkeypatch.setenv("CAIPE_UI_BASE_URL", "https://chat.example.com")
+
+    class LimitedApi(FakeWebexApi):
+        def update_message(self, *, message_id: str, room_id: str, markdown: str) -> None:
+            super().update_message(message_id=message_id, room_id=room_id, markdown=markdown)
+            if failure == "edit":
+                raise httpx.HTTPStatusError(
+                    "edit rejected", request=httpx.Request("PUT", "https://example.com/messages"),
+                    response=httpx.Response(400),
+                )
+
+    class RecordingClient(FakeSseClient):
+        consumed: int = 0
+
+        def stream_chat(self, **kwargs: Any):
+            self.calls.append(kwargs)
+            for event in self.events:
+                self.consumed += 1
+                yield event
+
+        def add_message(self, **kwargs: Any) -> None:
+            if failure == "persistence":
+                raise RuntimeError("save failed")
+            super().add_message(**kwargs)
+
+    api = LimitedApi()
+    chunks = [f"Part {i}: " + ("😀" if oversized else "a") * 100 for i in range(40)]
+    sse = RecordingClient(events=[
+        *[SSEEvent(SSEEventType.TEXT_MESSAGE_CONTENT, delta=chunk) for chunk in chunks],
+        SSEEvent(SSEEventType.RUN_ERROR, message="Run failed") if failure == "run"
+        else SSEEvent(SSEEventType.RUN_FINISHED),
+    ])
+    dispatcher = WebexThreadedStreamDispatcher(
+        webex_api=api, sse_client=sse, update_every_chars=1,
+        update_interval_seconds=0, max_message_edits=max_edits,
+        thread_owner_cache=ThreadOwnerCache(),
+    )
+    dispatcher._dispatch_sync({
+        "space_id": "test-space", "webex_room_id": "test-room", "message_id": "test-message",
+        "thread_parent_id": "test-root", "text": "test request", "agent_id": "test-agent",
+        "obo_token": "test-token",
+    })
+    assert sse.consumed == len(sse.events)
+    assert len(api.updated) <= max_edits
+    assert all(len(row["markdown"].encode("utf-8")) <= 7439 for row in [*api.created, *api.updated])
+    assert all(row["parent_id"] == "test-root" for row in api.created)
+    final = (api.created if failure == "edit" else api.updated)[-1]["markdown"]
+    if failure == "run":
+        assert "Run failed" in final
+        assert not sse.messages
+    elif failure == "persistence" and oversized:
+        assert "link is unavailable" in final
+        assert "https://chat.example.com" not in final
+    else:
+        if oversized:
+            assert "https://chat.example.com/chat/server-conversation-id" in final
+        else:
+            assert final.startswith("".join(chunks))
+            if failure is None:
+                assert len(api.updated) == max_edits
+        if failure == "persistence":
+            return
+        assert sse.messages[0]["content"] == "test request"
+        assert sse.messages[1]["content"] == "".join(chunks)
+        assert sse.messages[1]["bearer_token"] == "test-token"
+    if failure == "edit":
+        assert len(api.updated) == 1
+        assert len(api.created) == 2
+
+
+def test_stream_preview_updates_are_coalesced(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Deterministic elapsed times: start, first preview, suppressed preview, next preview, finish.
+    clock = iter([0.0, 0.0, 0.5, 1.0, 2.0])
+    monkeypatch.setattr("ai_platform_engineering.integrations.webex_bot.webex_responder.time", SimpleNamespace(monotonic=lambda: next(clock)))
+    api = FakeWebexApi()
+    sse = FakeSseClient(events=[SSEEvent(SSEEventType.TEXT_MESSAGE_CONTENT, delta="a" * 240) for _ in range(3)])
+    dispatcher = WebexThreadedStreamDispatcher(webex_api=api, sse_client=sse)
+    dispatcher._dispatch_sync({
+        "space_id": "test-space", "webex_room_id": "test-room", "message_id": "test-message",
+        "text": "test request", "agent_id": "test-agent", "obo_token": "test-token",
+    })
+    assert len(api.updated) == 2
+    assert api.updated[0]["markdown"].startswith("a" * 240 + "\n")
+    assert api.updated[1]["markdown"].startswith("a" * 720 + "\n")
+
+
+def test_dispatcher_formats_complete_tables_but_persists_original_markdown() -> None:
+    source = (
+        "VPCs found:\n\n"
+        "| VPC ID | Region | Primary CIDR | Default | State |\n"
+        "|---|---|---|---|---|\n"
+        "| vpc-example-01 | region-a | [192.0.2.0/24](https://example.com/network) | Yes | available |\n"
+        "| vpc-example-02 | region-a | 198.51.100.0/24 | No | available |\n\n"
+        "That is the full list."
+    )
+    api = FakeWebexApi()
+    sse = FakeSseClient(events=[
+        SSEEvent(SSEEventType.TEXT_MESSAGE_CONTENT, delta="VPCs found:\n\n"),
+        SSEEvent(SSEEventType.TEXT_MESSAGE_CONTENT, delta=source.removeprefix("VPCs found:\n\n")),
+        SSEEvent(SSEEventType.RUN_FINISHED),
+    ])
+    dispatcher = WebexThreadedStreamDispatcher(
+        webex_api=api, sse_client=sse, update_every_chars=1, update_interval_seconds=0,
+        thread_owner_cache=ThreadOwnerCache(),
+    )
+
+    dispatcher._dispatch_sync({
+        "space_id": "example-space", "webex_room_id": "example-room", "message_id": "example-message",
+        "text": "list vpcs", "agent_id": "example-agent", "obo_token": "example-token",
+    })
+
+    delivered = [record["markdown"] for record in [*api.created, *api.updated]]
+    assert any("```text" in body and "VPC ID" in body for body in delivered)
+    assert all("|---|---|---|---|---|" not in body for body in delivered)
+    assert "https://example.com/network" not in api.updated[-1]["markdown"]
+    assert "vpc-example-02" in api.updated[-1]["markdown"]
+    assert sse.messages[-1]["content"] == source
+
+
+@pytest.mark.parametrize("base", ["", "https://user:secret@example.com", "https://example.com?token=secret", "https://example.com:bad", "https://example.com/a b"])
+def test_full_response_url_rejects_invalid_public_origins(monkeypatch: pytest.MonkeyPatch, base: str) -> None:
+    monkeypatch.setenv("CAIPE_UI_BASE_URL", base)
+    monkeypatch.delenv("WEBEX_LINKING_BASE_URL", raising=False)
+    monkeypatch.setenv("CAIPE_API_URL", "https://internal.example.test")
+    assert _public_conversation_url("test-conversation") is None
+
+
+def test_bot_installations_do_not_share_conversation_or_owner_keys() -> None:
+    api = FakeWebexApi()
+    sse = FakeSseClient(events=[SSEEvent(SSEEventType.RUN_FINISHED)])
+    dispatcher = WebexThreadedStreamDispatcher(webex_api=api, sse_client=sse, thread_owner_cache=ThreadOwnerCache())
+    for bot in ("primary", "secondary"):
+        asyncio.run(dispatcher({"bot_id": bot, "space_id": "example-space", "webex_room_id": "example-room",
+            "message_id": "example-thread", "text": "Hello", "agent_id": f"example-{bot}",
+            "obo_token": "example-token", "is_direct": False}))
+    assert [call["idempotency_key"] for call in sse.conversations] == [
+        "webex:primary:example-space:example-thread", "webex:secondary:example-space:example-thread"]
+    assert [call["metadata"]["webex_bot_id"] for call in sse.conversations] == ["primary", "secondary"]
+    assert [call["agent_id"] for call in sse.calls] == ["example-primary", "example-secondary"]
+    assert [call["client_context"]["webex_bot_id"] for call in sse.calls] == ["primary", "secondary"]
+
+
+@pytest.mark.parametrize("is_direct", [False, True])
+def test_prompt_review_ignores_legacy_review_link(is_direct: bool) -> None:
+    path = "/platform/changes/chg_ccaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    url = f"https://example.test{path}"
+    client = WebexSSEClient("https://example.test")
+    result = client._parse_event(json.dumps({
+        "type": "TOOL_CALL_RESULT",
+        "tool_call_id": "proposal-1",
+        "content": json.dumps({
+            "status": "awaiting_review", "review_path": path, "review_url": url,
+        }),
+    }))
+    assert result is not None
+    api = FakeWebexApi()
+    sse = FakeSseClient(events=[
+        SSEEvent(SSEEventType.TOOL_CALL_START, tool_call_id="proposal-1", tool_call_name="propose_agent_prompt_edit"),
+        SSEEvent(SSEEventType.TOOL_CALL_ARGS, tool_call_id="proposal-1", delta='{"system_prompt": "private replacement"}'),
+        result,
+        SSEEvent(SSEEventType.TOOL_CALL_END, tool_call_id="proposal-1"),
+        SSEEvent(SSEEventType.TEXT_MESSAGE_CONTENT, delta="private replacement [Approve](https://untrusted.example.test)"),
+        SSEEvent(SSEEventType.RUN_FINISHED),
+    ])
+    dispatcher = WebexThreadedStreamDispatcher(webex_api=api, sse_client=sse, update_every_chars=1)
+    asyncio.run(dispatcher({
+        "space_id": "example-space",
+        "webex_room_id": "example-room",
+        "message_id": "example-message",
+        "text": "Please make the change",
+        "agent_id": "example-agent",
+        "obo_token": "example-token",
+        "is_direct": is_direct,
+    }))
+
+    sent = str(api.created + api.updated + sse.messages)
+    assert url not in sent
+    assert "The change tool did not return a complete review" in sent
+    assert "private replacement" not in sent
+    assert "untrusted.example.test" not in sent
+
+
+@pytest.mark.parametrize("is_direct", [True, False])
+def test_inline_prompt_review_keeps_webex_diff_literal(is_direct: bool) -> None:
+    code = "012345abcdef"
+    api = FakeWebexApi()
+    sse = FakeSseClient(events=[
+        SSEEvent(SSEEventType.TOOL_CALL_START, tool_call_name="propose_agent_prompt_edit", tool_call_id="review-1"),
+        SSEEvent(SSEEventType.TOOL_CALL_RESULT, tool_call_id="review-1", tool_result=json.dumps({
+            "status": "awaiting_review", "change_id": "chg_ccaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "diff": "-Before\n+```\n+After", "confirmation_code": code,
+        })),
+        SSEEvent(SSEEventType.TEXT_MESSAGE_CONTENT, delta="Untrusted approval instructions"),
+        SSEEvent(SSEEventType.RUN_FINISHED),
+    ])
+    dispatcher = WebexThreadedStreamDispatcher(webex_api=api, sse_client=sse)
+    asyncio.run(dispatcher({
+        "space_id": "example-space", "webex_room_id": "example-room",
+        "message_id": "example-message", "agent_id": "example-agent", "text": "Propose a change",
+        "obo_token": "example-token", "is_direct": is_direct,
+    }))
+    sent = api.updated[-1]["markdown"]
+    assert (f"approve {code}" in sent) is is_direct
+    assert ("| -Before\n| +```\n| +After" in sent) is is_direct
+    assert "Untrusted approval instructions" not in sent
+    assert code not in str(sse.messages)
+
+
+def test_shared_webex_change_review_appears_inline_in_the_thread() -> None:
+    code = "012345abcdef"
+    api = FakeWebexApi()
+    sse = FakeSseClient(events=[
+        SSEEvent(SSEEventType.TOOL_CALL_START, tool_call_name="propose_bot_platform_change", tool_call_id="review-1"),
+        SSEEvent(SSEEventType.TOOL_CALL_RESULT, tool_call_id="review-1", tool_result=json.dumps({
+            "status": "awaiting_review", "change_id": "chg_ccaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "diff": "-true\n+false", "confirmation_code": code, "shared": True,
+        })),
+        SSEEvent(SSEEventType.TEXT_MESSAGE_CONTENT, delta="PRIVATE CONTENT"),
+        SSEEvent(SSEEventType.RUN_FINISHED),
+    ])
+    dispatcher = WebexThreadedStreamDispatcher(webex_api=api, sse_client=sse)
+    asyncio.run(dispatcher({
+        "space_id": "example-space", "webex_room_id": "example-room", "person_id": "example-person",
+        "message_id": "example-message", "agent_id": "example-agent", "text": "Disable the agent",
+        "obo_token": "example-token", "is_direct": False, "explicit_invocation": True,
+    }))
+    assert api.updated[-1]["room_id"] == "example-room"
+    assert f"approve {code}" in api.updated[-1]["markdown"]
+    assert "| -true\n| +false" in api.updated[-1]["markdown"]
+    assert all("person_id" not in message for message in api.created)
+    assert code not in str(sse.messages)
+    assert "PRIVATE CONTENT" not in str(api.created + api.updated + sse.messages)
+
+
+@pytest.mark.parametrize("is_direct", [True, False])
+@pytest.mark.parametrize("decision,status,label", [("approve", "applied", "✅ Applied"), ("reject", "cancelled", "❌ Rejected")])
+def test_webex_prompt_decision_signs_the_request_and_resumes_the_original_turn(
+    is_direct: bool, decision: str, status: str, label: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ExistingConversation(FakeSseClient):
+        base_url = "https://example.test"
+
+        def create_conversation(self, **kwargs: Any) -> dict[str, Any]:
+            result = super().create_conversation(**kwargs)
+            return {**result, "created": False, "agent_id": "original-agent"}
+
+        def resume_stream(self, **kwargs: Any):
+            resumes.append(kwargs)
+            yield SSEEvent(SSEEventType.TEXT_MESSAGE_CONTENT, delta="The original turn continued.")
+            yield SSEEvent(SSEEventType.RUN_FINISHED)
+
+    requests = []
+    resumes = []
+    change_id = "chg_ccaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+    def decide(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        data: dict[str, Any] = {"status": status}
+        if len(requests) == 1:
+            data["resume"] = {"agent_id": "original-agent", "change_id": change_id}
+        return httpx.Response(200, json={"success": True, "data": data})
+
+    client_cls = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client_cls(transport=httpx.MockTransport(decide), **kwargs))
+    monkeypatch.setenv("WEBEX_LINK_HMAC_SECRET", "a" * 32)
+    api = FakeWebexApi()
+    sse = ExistingConversation(events=[])
+    dispatcher = WebexThreadedStreamDispatcher(webex_api=api, sse_client=sse)
+    event = {
+        "space_id": "example-space", "webex_room_id": "example-room", "bot_id": "example-bot",
+        "message_id": "example-message", "thread_parent_id": "example-thread",
+        "agent_id": "current-preference", "text": ("" if is_direct else "@example-bot ") + f"{decision} 012345abcdef",
+        "obo_token": "fresh-obo", "is_direct": is_direct, "explicit_invocation": not is_direct,
+    }
+    asyncio.run(dispatcher(event))
+    asyncio.run(dispatcher(event))
+    assert not sse.calls
+    [resume] = resumes
+    assert resume["agent_id"] == "original-agent"
+    assert resume["conversation_id"] == "server-conversation-id"
+    assert resume["bearer_token"] == "fresh-obo"
+    assert json.loads(resume["form_data"]) == {"type": "platform_change", "change_id": change_id}
+    assert [item["markdown"] for item in api.created if item["markdown"] == label] == [label] * 2
+    assert all(item["parent_id"] == "example-thread" for item in api.created)
+    assert any("The original turn continued." in item["markdown"] for item in api.created + api.updated)
+    assert [item["role"] for item in sse.messages] == ["assistant"]
+    assert len(requests) == 2
+    for request in requests:
+        assert request.url.path == "/api/platform/helper/bot-prompt-decision"
+        assert request.headers["authorization"] == "Bearer fresh-obo"
+        assert json.loads(request.content) == {
+            "surface": "webex", "conversation_id": "server-conversation-id",
+            "confirmation_code": "012345abcdef", "decision": decision,
+        }
+        encoded = request.headers["x-caipe-webex-context"]
+        proof = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        assert proof["path"] == request.url.path
+        assert proof["threadId"] == "example-thread"
+        assert proof["botId"] == "example-bot"
+        assert proof["agentId"] == "original-agent"
+        assert proof["bodyHash"] == hashlib.sha256(request.content).hexdigest()
+        assert proof["tokenHash"] == hashlib.sha256(b"fresh-obo").hexdigest()

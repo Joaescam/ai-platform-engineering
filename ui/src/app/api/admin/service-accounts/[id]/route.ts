@@ -3,11 +3,11 @@ import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth-config";
 import {
   checkOpenFgaTuple,
-  deleteExactOpenFgaTuples,
   listOpenFgaObjects,
 } from "@/lib/rbac/openfga";
 import type { OpenFgaTupleKey } from "@/lib/rbac/openfga";
 import { deleteServiceAccountClient } from "@/lib/rbac/keycloak-admin";
+import { reconcileTupleDiff } from "@/lib/authz";
 import { logOpenFgaRebacAuditEvent } from "@/lib/rbac/audit";
 import { getBySub, updateStatus } from "@/lib/service-accounts";
 import { isProtectedServiceAccount } from "@/types/mongodb";
@@ -23,13 +23,13 @@ import {
  *
  * Detail for a single service account. `[id]` is the SA's OpenFGA subject id
  * (`sa_sub`). Gated by `check(user:<caller>, can_manage, service_account:<id>)`
- * — i.e. the caller must belong to the owning team (FR-021/022) — OR be an
+ * — i.e. the caller must belong to the owning team — OR be an
  * org admin (`hasOrganizationAdmin`), mirroring the bypass every other
  * shareable resource type grants org admins. Non-members get 404 (do not
  * reveal existence).
  *
  * Current scopes are read AUTHORITATIVELY from OpenFGA (not the Mongo display
- * snapshot, FR-014). NEVER returns credential material (FR-005).
+ * snapshot). NEVER returns credential material.
  *
  * Response: { success, data: { id, name, description, owning_team_id,
  *   created_by, created_at, status, scopes: [{type,ref}] } }
@@ -74,7 +74,7 @@ export async function GET(_request: Request, context: RouteContext) {
       object: `service_account:${id}`,
     });
     if (!decision.allowed && !(await hasOrganizationAdmin(session))) {
-      // Do not reveal existence to non-members (FR-022).
+      // Do not reveal existence to non-members.
       return NextResponse.json(
         { success: false, error: "Service account not found" },
         { status: 404 },
@@ -142,7 +142,7 @@ export async function GET(_request: Request, context: RouteContext) {
 /**
  * DELETE /api/admin/service-accounts/[id]
  *
- * Revoke a service account (US4; FR-018/018a) — terminal. Gated by can_manage
+ * Revoke a service account — terminal. Gated by can_manage
  * OR org admin.
  * Steps:
  *  1. Delete the Keycloak client (the credential stops authenticating).
@@ -256,20 +256,25 @@ export async function DELETE(_request: Request, context: RouteContext) {
       ...knowledgeScopes.map((scope) => scopeWriteTuple(scope, saSubject)),
     ];
 
-    // Ordering rationale (FR-018): kill the CREDENTIAL first. The primary
+    // Ordering rationale: kill the CREDENTIAL first. The primary
     // security guarantee of revoke is "the credential no longer authenticates",
     // so we delete the Keycloak client before anything else — once it's gone the
     // SA's tokens fail validation and any lingering OpenFGA tuples are unusable
     // (no live credential can present them). Each step is idempotent, so a crash
     // mid-sequence is fully repaired by re-running DELETE: deleteServiceAccountClient
-    // tolerates 404, deleteExactOpenFgaTuples is a no-op on absent tuples, and
+    // tolerates 404, CAS reconciliation filters absent direct tuples before writing, and
     // updateStatus is idempotent. We deliberately do NOT reorder to
     // tuples→Mongo→client: that would leave a window where Mongo reports
     // "revoked" while the credential still authenticates if the final step failed.
     // 1. Delete the Keycloak client (tolerates already-gone).
     await deleteServiceAccountClient(doc.client_uuid);
     // 2. Delete all OpenFGA tuples (ownership + coarse-gate baseline + scopes).
-    await deleteExactOpenFgaTuples(tuples);
+    // Optional baselines and computed scopes may not have direct tuples.
+    // Reconcile through CAS to filter absent keys and invalidate cached grants.
+    await reconcileTupleDiff(
+      { writes: [], deletes: tuples },
+      { caller: { type: "user", id: session.sub }, source: "service_account_revoke" },
+    );
     // 3. Mark revoked in Mongo (retain doc; frees the name for reuse).
     await updateStatus(id, "revoked");
 

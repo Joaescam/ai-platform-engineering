@@ -1,9 +1,25 @@
+# Optional shared UI database Secret management.
+# Keep the MongoDB subchart enabled independently to retain existing data/PVs.
+caipeDatabase:
+  # -- Let the parent chart manage the shared UI database ExternalSecret.
+  manageExternalSecret: false
+  # -- Shared URI backend: mongodb or documentdb (AWS DocumentDB). See docs/docs/installation/persistence.md.
+  backend: mongodb
+  # -- Target Secret name; must match caipe-ui.existingSecret.
+  secretName: ""
+  documentdb:
+    # -- Secret-store key containing the DocumentDB MONGODB_URI property.
+    remoteKey: ""
+    # -- DocumentDB hostname used by UI health checks.
+    host: ""
+
 tags:
   basic: false
   complete: false
   caipe-ui: false
   dynamic-agents: false
   autonomous-agents: false
+  mcp-autonomous: false
   mcp-argocd: false
   mcp-aws: false
   mcp-backstage: false
@@ -13,6 +29,7 @@ tags:
   mcp-jira: false
   mcp-komodor: false
   mcp-pagerduty: false
+  mcp-sharepoint: false
   mcp-slack: false
   mcp-splunk: false
   mcp-victorops: false
@@ -26,6 +43,20 @@ tags:
 
 # Global configuration shared across all subcharts
 global:
+  harnessEngine:
+    enabled: false
+    deepAgentsEnabled: false
+    configurationRevision: ""
+    tokenSecret: {name: "", key: HARNESS_ENGINE_INTERNAL_TOKEN}
+
+  # Optional notification producers. The same existing Secret must be available
+  # to the UI and producer pods. Disabled leaves existing deployments unchanged.
+  notifications:
+    enabled: false
+    tokenSecret:
+      name: ""
+      key: token
+
   # -- Global image tag override. When set, overrides the default appVersion-based
   # image tag for ALL subcharts (MCP servers, dynamic agents, UI, etc.) in a single place.
   # Individual subchart `image.tag` values still take highest precedence.
@@ -58,9 +89,23 @@ global:
     secretName: "llm-secret"
   externalSecrets:
     enabled: false
-    apiVersion: "v1beta1"  # API version for ExternalSecret resources. Options: "v1" or "v1beta1". Defaults to "v1beta1" if not specified.
+    # -- ExternalSecret API version: v1 or v1beta1. Empty uses global.llmSecrets.externalSecrets.apiVersion, then v1beta1. A nonempty value takes precedence over the legacy setting.
+    apiVersion: ""
   # RAG Stack configuration
   rag:
+    writesPaused: false
+    redisMigration:
+      enabled: false
+      # Set for an authenticated or differently named legacy Redis source.
+      existingSecret: ""
+      uriKey: "RAG_LEGACY_REDIS_URL"
+    mongodb:
+      # Reuse the application database URI Secret; never place credentials here.
+      existingSecret: ""
+      uriKey: "MONGODB_URI"
+      database: "caipe"
+      caConfigMap: ""
+      caKey: "global-bundle.pem"
     enableGraphRag: true
     openfga:
       httpUrl: ""
@@ -521,6 +566,25 @@ mcp-gitlab:
       #
       # GITLAB_DENIED_TOOLS_REGEX: "^(delete_|remove_|create_|fork_|new_|update_|edit_|merge_|push_|publish_|retry_|cancel_|play_|promote_|upload_|resolve_|bulk_)|^(execute_graphql)$"
 
+mcp-autonomous:
+  nameOverride: "mcp-autonomous"
+  agentSecrets:
+    requiresSecret: false
+  mcp:
+    templateEnv: true
+    image:
+      repository: "ghcr.io/caipe-io/mcp-autonomous"
+      tag: ""
+      pullPolicy: "IfNotPresent"
+    mode: "http"
+    port: 8000
+    agentgateway:
+      enabled: false
+      protocol: StreamableHTTP
+      providerTokenAuth: true
+    env:
+      AUTONOMOUS_API_URL: 'http://{{ .Release.Name }}-caipe-ui:3000/api/autonomous'
+
 mcp-jira:
   nameOverride: "mcp-jira"
   image:
@@ -553,6 +617,28 @@ mcp-pagerduty:
     port: 8000
     agentgateway:
       enabled: false
+      protocol: StreamableHTTP
+
+mcp-sharepoint:
+  nameOverride: "mcp-sharepoint"
+  mcpSecrets:
+    requiresSecret: true
+    create: false
+    secretName: "mcp-sharepoint-secret"
+  mcp:
+    image:
+      repository: "ghcr.io/caipe-io/mcp-sharepoint"
+      # tag defaults to .Chart.AppVersion when not specified
+      tag: ""
+      pullPolicy: "IfNotPresent"
+    mode: "http"
+    port: 8000
+    env:
+      MCP_AUTH_MODE: "none"
+    agentgateway:
+      enabled: true
+      id: sharepoint
+      pathPrefix: /mcp/sharepoint
       protocol: StreamableHTTP
 
 mcp-slack:
@@ -594,19 +680,19 @@ mcp-aws:
     agentgateway:
       enabled: false
       protocol: StreamableHTTP
-  env:
-    # -- Block kubectl get/describe secret(s) and redact Secret data from output. Defaults to true (on).
-    RESTRICT_KUBECTL_SECRETS: "true"
-    # -- Block kubectl proxy, which exposes the entire Kubernetes API server. Defaults to true (on).
-    RESTRICT_KUBECTL_PROXY: "true"
-    # -- Block kubectl exec (shell access inside pods). Defaults to false (off); enable for stricter environments.
-    RESTRICT_KUBECTL_EXEC: "false"
-    # -- Block kubectl attach (attach to a running process inside a pod). Defaults to false (off).
-    RESTRICT_KUBECTL_ATTACH: "false"
-    # -- Block kubectl cp (copy files out of pods). Defaults to false (off).
-    RESTRICT_KUBECTL_CP: "false"
-    # -- Block kubectl port-forward (tunnel internal services). Defaults to false (off).
-    RESTRICT_KUBECTL_PORT_FORWARD: "false"
+    env:
+      # -- Block kubectl get/describe secret(s) and redact Secret data from output. Defaults to true (on).
+      RESTRICT_KUBECTL_SECRETS: "true"
+      # -- Block kubectl proxy, which exposes the entire Kubernetes API server. Defaults to true (on).
+      RESTRICT_KUBECTL_PROXY: "true"
+      # -- Block kubectl exec (shell access inside pods). Defaults to true (on); set "false" to opt in.
+      RESTRICT_KUBECTL_EXEC: "true"
+      # -- Block kubectl attach (attach to a running process inside a pod). Defaults to true (on); set "false" to opt in.
+      RESTRICT_KUBECTL_ATTACH: "true"
+      # -- Block kubectl cp (copy files out of pods). Defaults to true (on); set "false" to opt in.
+      RESTRICT_KUBECTL_CP: "true"
+      # -- Block kubectl port-forward (tunnel internal services). Defaults to true (on); set "false" to opt in.
+      RESTRICT_KUBECTL_PORT_FORWARD: "true"
 
 mcp-splunk:
   nameOverride: "mcp-splunk"
@@ -809,6 +895,9 @@ caipe-ui:
     # Dynamic Agents: set to "true" to enable custom agent creation and management
     # Requires admin role and MongoDB storage mode
     DYNAMIC_AGENTS_ENABLED: "false"
+    # Set "false" to suppress the setup checklist and automatic product tour.
+    # Admin setup and Settings tour replay remain available on request.
+    SETUP_WIZARD_ENABLED: "true"
     # Dynamic Agents service URL. Leave empty to use the chart default.
     # DYNAMIC_AGENTS_URL: ""
     # Scheduler service used by the Schedules page and scheduled-run BFF path.
@@ -861,6 +950,8 @@ caipe-ui:
     KEYCLOAK_RESOURCE_SERVER_ID: "caipe-platform"
     # NextAuth URL (non-sensitive)
     NEXTAUTH_URL: "http://localhost:3000"
+    CAIPE_PLATFORM_MCP_ENABLED: "false"
+    CAIPE_PLATFORM_MCP_OAUTH_ENABLED: "false"
     # Node environment
     NODE_ENV: "production"
     # Branding configuration
@@ -890,6 +981,7 @@ caipe-ui:
     CAIPE_ORG_DISPLAY_NAME: "CAIPE"
     LOGO_URL: "/logo.svg"
     LOGO_STYLE: "default"
+    LOGO_THEMED: ""
     # SPINNER_COLOR: ""
     SHOW_POWERED_BY: "false"
     # Environment badge (e.g. "Dev", "Preview", "Staging", "Prod"; empty = hidden)
@@ -1066,6 +1158,20 @@ litellmMcp:
     LITELLM_API_URL: ""
     LITELLM_API_TIMEOUT: "120"
     LITELLM_VERIFY_SSL: "true"
+    LITELLM_TOKEN_ALERTS_ENABLED: "false"
+    LITELLM_TOKEN_ALERT_THRESHOLD: "0.8"
+    LITELLM_TOKEN_ALERT_LIMITS_JSON: "{}"
+    LITELLM_TOKEN_ALERT_TARGETS_JSON: "[]"
+    LITELLM_TOKEN_ALERT_NOTIFICATION_CHANNEL: "none"
+    LITELLM_TOKEN_ALERT_ALLOWED_RECIPIENTS: ""
+    LITELLM_TOKEN_ALERT_WEBEX_API_URL: "https://webexapis.com/v1"
+  tokenAlertScanner:
+    enabled: false
+    intervalSeconds: 3600
+    dryRun: false
+    dedupeFile: "/tmp/litellm-token-alerts/state.json"
+    dedupeTtlSeconds: 86400
+    resources: {}
   # Existing Secret containing LITELLM_API_KEY. Takes precedence over secret.name.
   existingSecret: ""
   # Simple Secret creation for local/dev installs. Prefer existingSecret or
@@ -1087,6 +1193,102 @@ litellmMcp:
       #   remoteRef:
       #     key: dev/litellm-mcp
       #     property: LITELLM_API_KEY
+  podAnnotations: {}
+  podLabels: {}
+  podSecurityContext: {}
+  securityContext: {}
+  resources: {}
+    # requests:
+    #   cpu: 100m
+    #   memory: 256Mi
+    # limits:
+    #   cpu: 500m
+    #   memory: 512Mi
+  livenessProbe:
+    tcpSocket:
+      port: http
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readinessProbe:
+    tcpSocket:
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+######### Cloudability MCP configuration #########
+# Standalone MCP server for Cloudability FinOps reporting.
+# Enable this with litellmMcp when the Grid FinOps agent should answer both
+# LLM spend and broader cloud cost questions.
+cloudabilityMcp:
+  enabled: false
+  nameOverride: "cloudability-mcp"
+  fullnameOverride: ""
+  replicaCount: 1
+  revisionHistoryLimit: 3
+  image:
+    repository: "ghcr.io/cnoe-io/mcp-cloudability"
+    # tag defaults to .Chart.AppVersion when not specified
+    tag: ""
+    pullPolicy: "IfNotPresent"
+  imagePullSecrets: []
+  service:
+    type: ClusterIP
+    port: 8000
+  # Non-sensitive environment variables.
+  config:
+    SERVER_NAME: "Cloudability"
+    CLOUDABILITY_API_URL: "https://api.cloudability.com/v3"
+    CLOUDABILITY_REGION: ""
+  # Existing Secret containing either CLOUDABILITY_API_PUBLIC_KEY/
+  # CLOUDABILITY_API_PRIVATE_KEY, CLOUDABILITY_API_KEY, or
+  # APPTIO_OPENTOKEN/APPTIO_ENVIRONMENT_ID. Takes precedence over secret.name.
+  existingSecret: ""
+  # Simple Secret creation for local/dev installs. Prefer existingSecret or
+  # externalSecrets in shared clusters.
+  secret:
+    create: false
+    name: ""
+    data: {}
+      # CLOUDABILITY_API_KEY: ""
+      # CLOUDABILITY_API_PUBLIC_KEY: ""
+      # CLOUDABILITY_API_PRIVATE_KEY: ""
+      # APPTIO_OPENTOKEN: ""
+      # APPTIO_ENVIRONMENT_ID: ""
+  externalSecrets:
+    enabled: false
+    apiVersion: "v1beta1"
+    refreshInterval: "1h"
+    secretStoreRef:
+      name: "vault"
+      kind: "ClusterSecretStore"
+    data: []
+      # - secretKey: CLOUDABILITY_API_KEY
+      #   remoteRef:
+      #     key: dev/cloudability-mcp
+      #     property: CLOUDABILITY_API_KEY
+      # - secretKey: CLOUDABILITY_API_PUBLIC_KEY
+      #   remoteRef:
+      #     key: dev/cloudability-mcp
+      #     property: CLOUDABILITY_API_PUBLIC_KEY
+      # - secretKey: CLOUDABILITY_API_PRIVATE_KEY
+      #   remoteRef:
+      #     key: dev/cloudability-mcp
+      #     property: CLOUDABILITY_API_PRIVATE_KEY
+      # - secretKey: APPTIO_OPENTOKEN
+      #   remoteRef:
+      #     key: dev/cloudability-mcp
+      #     property: APPTIO_OPENTOKEN
+      # - secretKey: APPTIO_ENVIRONMENT_ID
+      #   remoteRef:
+      #     key: dev/cloudability-mcp
+      #     property: APPTIO_ENVIRONMENT_ID
   podAnnotations: {}
   podLabels: {}
   podSecurityContext: {}
@@ -1208,6 +1410,12 @@ dynamic-agents:
 # full recipe.
 autonomous-agents:
   nameOverride: "autonomous-agents"
+  # Restrict which supported webhook providers users may configure.
+  enabledWebhookProviders:
+    - github
+    - jira
+    - slack
+    - pagerduty
   image:
     repository: "ghcr.io/caipe-io/caipe-autonomous-agents"
     # tag defaults to .Chart.AppVersion when not specified
@@ -1215,17 +1423,19 @@ autonomous-agents:
     pullPolicy: "IfNotPresent"
   service:
     port: 8002
-  # Authenticate scheduled calls to Dynamic Agents with the bundled Keycloak
-  # platform client. Override tokenUrl and the Secret reference when using an
-  # external identity provider or a custom platform-client Secret.
+  # Mint the task owner's bearer with the bundled Keycloak scheduler-runner
+  # client. Dynamic Agents uses that identity for both authorization and
+  # caller-scoped MCP credentials. External IdPs must support RFC 8693
+  # requested_subject token exchange.
   dynamicAgentsAuth:
     enabled: true
     tokenUrl: ""
-    clientId: "caipe-platform"
-    scope: "openid profile email"
+    clientId: "caipe-scheduler-runner"
+    audience: "caipe-platform"
+    scope: ""
     clientSecretRef:
-      name: "caipe-platform-secret"
-      key: "OIDC_CLIENT_SECRET"
+      name: ""
+      key: "KC_SCHEDULER_CLIENT_SECRET"
   # ConfigMap for non-sensitive configuration.
   # DYNAMIC_AGENTS_URL defaults to the in-release dynamic-agents Service in the
   # autonomous-agents subchart helper. Set it here only to override that default.
@@ -1441,6 +1651,7 @@ webex-bot:
     CAIPE_API_URL: ""
     WEBEX_WORKSPACE_ALIAS: "CAIPE-WEBEX"
     WEBEX_AGENT_ROUTES_MODE: "db_prefer"
+    WEBEX_FEEDBACK_HINT_ENABLED: "false"
     WEBEX_THREAD_CONTEXT_ENABLED: "true"
     WEBEX_THREAD_CONTEXT_MAX_MESSAGES: "10"
     WEBEX_THREAD_CONTEXT_MAX_CHARS: "4000"
@@ -1503,7 +1714,7 @@ webex-bot:
 keycloak:
   image:
     repository: "quay.io/keycloak/keycloak"
-    tag: "26.3"
+    tag: "26.8.2"
     pullPolicy: IfNotPresent
 
   # Admin credentials — auto-generated random password by default.
@@ -1590,6 +1801,8 @@ openfga:
     pullPolicy: IfNotPresent
   init:
     enabled: true
+    # -- Existing same-namespace ConfigMap containing the complete composed authorization-model.json. Empty uses the bundled model.
+    existingModelConfigMap: ""
     storeName: caipe-openfga
     seedTuples: []
     platformClient:
@@ -1657,11 +1870,6 @@ openfga-authz-bridge:
 # Below values are only a subset of the values that are available in the rag-stack chart.
 # For more values, please refer to the rag-stack chart values.yaml file.
 rag-stack:
-######### RAG Stack configuration #########
-# RAG Stack - Complete stack including web, server, agent, Redis, and Milvus
-# Below values are only a subset of the values that are available in the rag-stack chart.
-# For more values, please refer to the rag-stack chart values.yaml file.
-rag-stack:
 
   rag-server:
     enabled: true
@@ -1689,6 +1897,7 @@ rag-stack:
     enabled: true
 
   rag-redis:
+    # Keep until the MongoDB cutover and retained-volume backup are verified.
     enabled: true
     image:
       repository: "redis"
@@ -1699,3 +1908,193 @@ rag-stack:
 
   milvus:
     enabled: true
+
+# Optional evictable platform cache; use a new volume, separate from RAG state.
+caipe-redis:
+  enabled: false
+  image:
+    repository: redis
+    tag: "7.2-alpine"
+    pullPolicy: IfNotPresent
+  auth:
+    existingSecret:
+      name: ""
+      key: password
+  podAnnotations: {}
+  persistence:
+    enabled: true
+    size: 1Gi
+    storageClass: ""
+    existingClaim: ""
+    retain: true
+  redis:
+    appendonly: "yes"
+    save: "60 1"
+    maxmemory: 512mb
+    maxmemoryPolicy: allkeys-lru
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  networkPolicy:
+    enabled: true
+
+# Optional durable runtimes. Requires existing tokens, MongoDB and workspace storage.
+harnessEngine:
+  mongodbSecret:
+    name: ''
+    key: MONGODB_URI
+  attachmentsClaimName: ''
+  terminationGracePeriodSeconds: 120
+  tmpSizeLimit: 512Mi
+  noProxy: localhost,127.0.0.1,::1,.svc,.svc.cluster.local
+  imagePullSecrets: []
+  nodeSelector: {}
+  tolerations: []
+  extraVolumes: []
+  extraVolumeMounts: []
+  commonEnv: {}
+  engine:
+    image:
+      repository: ghcr.io/caipe-io/caipe-harness-engine-deep
+      tag: ''
+      digest: ''
+      pullPolicy: IfNotPresent
+    args:
+    - python
+    - -m
+    - harness_engine.main
+    database: harness_engine
+    serviceAccountName: ''
+    podLabels: {}
+    sidecars: []
+    env: {}
+    secretEnv: {}
+    envFromSecrets: []
+    affinity: {}
+    persistence:
+      enabled: true
+      existingClaim: ''
+      storageClass: ''
+      size: 5Gi
+    resources: &id001
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: '2'
+        memory: 2Gi
+  workers:
+    sdk:
+      enabled: false
+      image:
+        repository: ghcr.io/caipe-io/caipe-harness-engine
+        tag: ''
+        digest: ''
+        pullPolicy: IfNotPresent
+      args:
+      - python
+      - -m
+      - harness_engine.claude_worker
+      database: harness_worker_sdk
+      tokenSecret:
+        name: ''
+        key: token
+      serviceAccountName: ''
+      podLabels: {}
+      sidecars: []
+      env: {}
+      secretEnv: {}
+      envFromSecrets: []
+      affinity: {}
+      persistence:
+        enabled: true
+        existingClaim: ''
+        storageClass: ''
+        size: 5Gi
+      resources: *id001
+    sdk-acp:
+      enabled: false
+      image:
+        repository: ghcr.io/caipe-io/caipe-claude-acp-worker
+        tag: ''
+        digest: ''
+        pullPolicy: IfNotPresent
+      args:
+      - python
+      - -m
+      - harness_engine.claude_worker
+      database: harness_worker_sdk_acp
+      tokenSecret:
+        name: ''
+        key: token
+      serviceAccountName: ''
+      podLabels: {}
+      sidecars: []
+      env: {}
+      secretEnv: {}
+      envFromSecrets: []
+      affinity: {}
+      persistence:
+        enabled: true
+        existingClaim: ''
+        storageClass: ''
+        size: 5Gi
+      resources: *id001
+    cli-acp:
+      enabled: false
+      # Requires Linux Landlock ABI 6+; never silently falls back to unisolated execution.
+      # "disabled" is an explicit operator opt-out for a trusted single-user worker.
+      # "artifacts" requires research profiles with an empty native-tool allowlist.
+      isolation: landlock
+      image:
+        repository: ghcr.io/caipe-io/caipe-claude-cli-acp-worker
+        tag: ''
+        digest: ''
+        pullPolicy: IfNotPresent
+      args:
+      - python
+      - -m
+      - harness_engine.claude_worker
+      database: harness_worker_cli_acp
+      tokenSecret:
+        name: ''
+        key: token
+      serviceAccountName: ''
+      podLabels: {}
+      sidecars: []
+      env: {}
+      secretEnv: {}
+      envFromSecrets: []
+      affinity: {}
+      persistence:
+        enabled: true
+        existingClaim: ''
+        storageClass: ''
+        size: 5Gi
+      resources: *id001
+  egress:
+    enabled: true
+    image:
+      repository: ghcr.io/caipe-io/caipe-worker-egress
+      tag: ''
+      digest: ''
+      pullPolicy: IfNotPresent
+    allowedDomains: []
+    resources:
+      requests:
+        cpu: 100m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+  networkPolicy:
+    enabled: true
+    databasePort: 27017
+    dnsNamespace: kube-system
+    dnsPodSelector:
+      k8s-app: kube-dns
+    databaseEgress: []

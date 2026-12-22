@@ -14,7 +14,9 @@ import { config } from "@/lib/config";
 import { cn } from "@/lib/utils";
 import { AnimatePresence,motion } from "framer-motion";
 import { Bug,ChevronDown,ChevronRight,ExternalLink,Info,Lightbulb,Loader2,LogIn,LogOut,Shield,Tag } from "lucide-react";
-import { signIn,signOut,useSession } from "next-auth/react";
+import { signIn,useSession } from "next-auth/react";
+import { signOutWithFeedback } from "@/lib/sign-out";
+import { SeasonalMark } from "@/components/season/SeasonalTheme";
 import Image from "next/image";
 import { NavigationProgressLink } from "@/components/layout/NavigationProgressLink";
 import { useCallback,useEffect,useRef,useState } from "react";
@@ -102,20 +104,22 @@ export function UserMenu(): React.ReactElement | null {
         onClick={() => setOpen((current) => !current)}
         type="button"
       >
-        {session?.user?.image ? (
-          <Image
-            alt={displayName}
-            className="h-6 w-6 rounded-full"
-            height={24}
-            src={session.user.image}
-            unoptimized
-            width={24}
-          />
-        ) : (
-          <span className="gradient-primary-br flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-medium text-white">
-            {userInitials}
-          </span>
-        )}
+        <SeasonalMark>
+          {session?.user?.image ? (
+            <Image
+              alt={displayName}
+              className="h-6 w-6 rounded-full"
+              height={24}
+              src={session.user.image}
+              unoptimized
+              width={24}
+            />
+          ) : (
+            <span className="gradient-primary-br flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-medium text-white">
+              {userInitials}
+            </span>
+          )}
+        </SeasonalMark>
         <ChevronDown className={cn("h-3 w-3 text-muted-foreground transition-transform",open && "rotate-180")} />
       </button>
 
@@ -130,20 +134,22 @@ export function UserMenu(): React.ReactElement | null {
           >
             <div className="border-b border-border p-3">
               <div className="flex items-center gap-3">
-                {session?.user?.image ? (
-                  <Image
-                    alt={displayName}
-                    className="h-10 w-10 rounded-full"
-                    height={40}
-                    src={session.user.image}
-                    unoptimized
-                    width={40}
-                  />
-                ) : (
-                  <span className="gradient-primary-br flex h-10 w-10 items-center justify-center rounded-full text-sm font-medium text-white">
-                    {userInitials}
-                  </span>
-                )}
+                <SeasonalMark>
+                  {session?.user?.image ? (
+                    <Image
+                      alt={displayName}
+                      className="h-10 w-10 rounded-full"
+                      height={40}
+                      src={session.user.image}
+                      unoptimized
+                      width={40}
+                    />
+                  ) : (
+                    <span className="gradient-primary-br flex h-10 w-10 items-center justify-center rounded-full text-sm font-medium text-white">
+                      {userInitials}
+                    </span>
+                  )}
+                </SeasonalMark>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <p className="truncate text-sm font-medium">{displayName}</p>
@@ -222,7 +228,7 @@ export function UserMenu(): React.ReactElement | null {
                 className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-destructive transition-colors hover:bg-destructive/10"
                 onClick={() => {
                   setOpen(false);
-                  void signOut({ callbackUrl: "/login" });
+                  void signOutWithFeedback({ callbackUrl: "/login" });
                 }}
                 type="button"
               >

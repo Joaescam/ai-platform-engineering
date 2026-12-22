@@ -15,6 +15,7 @@ construction and are handled with explicit builder functions.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from collections import OrderedDict
@@ -22,7 +23,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from cnoe_agent_utils.llm_factory import resolve_bedrock_client
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain.agents.middleware.context_editing import (
     ClearToolUsesEdit,
@@ -38,6 +38,7 @@ from langchain.agents.middleware.tool_selection import LLMToolSelectorMiddleware
 from langchain_aws.middleware.prompt_caching import BedrockPromptCachingMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp
+from llm_wrapper.bedrock_family import resolve_bedrock_client
 
 from dynamic_agents.services.llm import get_configured_llm
 
@@ -46,7 +47,9 @@ if TYPE_CHECKING:
 
 from dynamic_agents.metrics import MetricsAgentMiddleware
 from dynamic_agents.models import FeaturesConfig, MiddlewareEntry
+from dynamic_agents.services.attachment_store import ExpiringAttachmentStore
 from dynamic_agents.services.context_usage import ContextUsageMiddleware
+from dynamic_agents.services.tool_call_recovery import ToolCallRecoveryError, ToolCallRecoveryMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -234,7 +237,7 @@ class AttachmentRehydrationMiddleware(AgentMiddleware):
     ) -> None:
         super().__init__()
         self._store = store
-        self._cache_max_entries = cache_max_entries
+        self._cache_max_entries = 0 if isinstance(store, ExpiringAttachmentStore) else cache_max_entries
         self._lru: "OrderedDict[str, bytes]" = OrderedDict()
         # Text-family documents must be shaped as text sources (not base64) on
         # the Anthropic Messages API client. Resolve once — the client doesn't
@@ -271,6 +274,8 @@ class AttachmentRehydrationMiddleware(AgentMiddleware):
             logger.warning(
                 "[attachment] Rehydration failed for store_key=%s: %s", key, exc
             )
+            if isinstance(self._store, ExpiringAttachmentStore):
+                return {"type": "text", "text": "[An earlier image attachment is unavailable.]"}
             return dict(block)
         # Text-family documents on the Anthropic client must ride as a text
         # source; base64 document sources there are PDF-only. Everything else
@@ -316,7 +321,7 @@ class AttachmentRehydrationMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        messages, changed = self._rehydrate_messages(list(request.messages))
+        messages, changed = await asyncio.to_thread(self._rehydrate_messages, list(request.messages))
         if not changed:
             return await handler(request)
         return await handler(request.override(messages=messages))
@@ -330,14 +335,15 @@ class InterruptAwareToolRetryMiddleware(ToolRetryMiddleware):
     failures, relaunches the subagent, and eventually converts the interrupt
     into an error ``ToolMessage``. Raising from the retry predicate preserves
     LangGraph's checkpoint-and-resume behavior while retaining the configured
-    retry policy for real tool exceptions.
+    retry policy for real tool exceptions. Exhausted model-output recovery in a
+    child agent must also propagate, rather than relaunching that child.
     """
 
     def __init__(self, **kwargs: Any) -> None:
         retry_on = kwargs.pop("retry_on", (Exception,))
 
         def retry_non_control_flow(exc: Exception) -> bool:
-            if isinstance(exc, GraphBubbleUp):
+            if isinstance(exc, (GraphBubbleUp, ToolCallRecoveryError)):
                 raise exc
             if callable(retry_on):
                 return retry_on(exc)
@@ -408,6 +414,17 @@ MIDDLEWARE_REGISTRY: dict[str, MiddlewareSpec] = {
         param_schema={
             "run_limit": "number",
             "exit_behavior": "end|error|continue",
+        },
+    ),
+    "structured_response": MiddlewareSpec(
+        cls=object,
+        default_params={"allowed_schema_ids": ""},
+        enabled_by_default=False,
+        allow_multiple=False,
+        label="Structured Response",
+        description="Allows app clients to request validated structured JSON output",
+        param_schema={
+            "allowed_schema_ids": "string",
         },
     ),
     "tool_call_limit": MiddlewareSpec(
@@ -506,12 +523,14 @@ def _build_pii(params: dict[str, Any]) -> PIIMiddleware:
 def _instantiate_model(
     model_id: str,
     model_provider: str,
+    streaming: bool | None = None,
 ) -> Any:
-    """Instantiate an LLM via LLMFactory for middleware that need a model.
+    """Instantiate an LLM via `build_chat_model` for middleware that need a model.
 
     Args:
         model_id: LLM model identifier.
         model_provider: LLM provider string.
+        streaming: Agent's streaming override, or None for the deployment default.
 
     Returns:
         Initialized BaseChatModel instance.
@@ -519,22 +538,26 @@ def _instantiate_model(
     return get_configured_llm(
         model_id=model_id,
         model_provider=model_provider,
+        streaming=streaming,
     )
 
 
 def _build_llm_tool_selector(params: dict[str, Any]) -> LLMToolSelectorMiddleware:
     """Build LLMToolSelectorMiddleware from params.
 
-    Requires ``model_id`` and ``model_provider`` in params to instantiate
-    the selector LLM.  Falls back to no model (uses agent's own model)
-    if not provided.
+    Uses a resolved saved connection when present, otherwise instantiates
+    ``model_id`` with ``model_provider``. Without either configuration,
+    uses the agent's own model.
     """
     kwargs: dict[str, Any] = {"max_tools": params.get("max_tools", 10)}
 
     model_id = params.get("model_id")
     model_provider = params.get("model_provider")
-    if model_id and model_provider:
-        kwargs["model"] = _instantiate_model(model_id, model_provider)
+    resolved_model = params.get("resolved_model")
+    if resolved_model is not None:
+        kwargs["model"] = resolved_model.instantiate(streaming=params.get("model_streaming"))
+    elif model_id and model_provider:
+        kwargs["model"] = _instantiate_model(model_id, model_provider, params.get("model_streaming"))
 
     return LLMToolSelectorMiddleware(**kwargs)
 
@@ -542,21 +565,35 @@ def _build_llm_tool_selector(params: dict[str, Any]) -> LLMToolSelectorMiddlewar
 def _build_model_fallback(params: dict[str, Any]) -> ModelFallbackMiddleware | None:
     """Build ModelFallbackMiddleware from params.
 
-    Requires ``model_id`` and ``model_provider`` to specify the fallback
-    model.  Returns None if no model is configured (middleware is skipped).
+    Uses a resolved saved connection or a ``model_id``/``model_provider``
+    pair. Returns None if no model is configured (middleware is skipped).
     """
     model_id = params.get("model_id")
     model_provider = params.get("model_provider")
-    if not model_id or not model_provider:
+    resolved_model = params.get("resolved_model")
+    if resolved_model is not None:
+        fallback_model = resolved_model.instantiate(streaming=params.get("model_streaming"))
+    elif model_id and model_provider:
+        fallback_model = _instantiate_model(model_id, model_provider, params.get("model_streaming"))
+    else:
         logger.warning("model_fallback enabled but no model_id/model_provider configured, skipping")
         return None
 
-    fallback_model = _instantiate_model(model_id, model_provider)
     return ModelFallbackMiddleware(fallback_model)
+
+
+def _build_structured_response(_params: dict[str, Any]) -> None:
+    """Structured response is handled by AgentRuntime tool injection.
+
+    The registry entry exists so the UI can configure the capability per
+    agent. It does not add a LangChain middleware object to the stack.
+    """
+    return None
 
 
 # Keys that need special construction instead of simple cls(**params)
 _SPECIAL_BUILDERS: dict[str, Callable[..., Any]] = {
+    "structured_response": _build_structured_response,
     "context_editing": _build_context_editing,
     "pii": _build_pii,
     "llm_tool_selector": _build_llm_tool_selector,
@@ -612,7 +649,7 @@ def _build_prompt_cache_middleware(model_id: str) -> AgentMiddleware | None:
     """Return the native prompt-caching middleware for the resolved Bedrock client.
 
     The Bedrock client adapter is selected by ``resolve_bedrock_client`` (the same
-    logic ``LLMFactory`` uses at instantiation time):
+    logic ``build_chat_model`` uses at instantiation time):
 
     - ``anthropic`` -> ``ChatAnthropicBedrock``: return None. ``create_deep_agent``
       already appends ``AnthropicPromptCachingMiddleware`` unconditionally to the
@@ -645,6 +682,8 @@ def build_middleware(
     model_provider: str = "unknown",
     attachment_store: Any | None = None,
     enable_prompt_cache: bool = False,
+    model_streaming: bool | None = None,
+    resolved_models: dict[str, Any] | None = None,
 ) -> list[AgentMiddleware]:
     """Build the middleware stack from an agent's features config.
 
@@ -663,6 +702,7 @@ def build_middleware(
         session_id: Optional conversation ID for log context.
         agent_name: Agent name for metric labels.
         model_id: Model identifier for metric labels.
+        model_streaming: Agent's streaming override for middleware-owned models.
 
     Returns:
         Ordered list of middleware instances.
@@ -677,7 +717,7 @@ def build_middleware(
     else:
         entries = features.middleware
 
-    result: list[AgentMiddleware] = []
+    result: list[AgentMiddleware] = [ToolCallRecoveryMiddleware()]
     seen_singletons: set[str] = set()
 
     for entry in entries:
@@ -701,6 +741,11 @@ def build_middleware(
 
         # Merge user params over defaults
         params = {**spec.default_params, **entry.params}
+        if spec.model_params and model_streaming is not None:
+            params["model_streaming"] = model_streaming
+
+        if resolved_models and params.get("model_id") in resolved_models:
+            params["resolved_model"] = resolved_models[params["model_id"]]
 
         # Special-case construction for middleware with non-trivial init
         builder = _SPECIAL_BUILDERS.get(entry.type)
@@ -712,7 +757,7 @@ def build_middleware(
             instance = spec.cls(**params)
 
         result.append(instance)
-        logger.debug("Middleware '%s' added with params: %s", entry.type, params)
+        logger.debug("Middleware '%s' added", entry.type)
 
     # Rehydrate attachment references into inline bytes just before the model
     # call. Placed before ToolResultInvariant so the final pre-model messages

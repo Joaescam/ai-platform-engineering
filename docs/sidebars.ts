@@ -21,7 +21,16 @@ const sidebars: SidebarsConfig = {
       items: [
         {
           type: 'doc',
+          id: 'getting-started/index',
+          label: 'Overview',
+        },
+        {
+          type: 'doc',
           id: 'getting-started/quick-start',
+        },
+        {
+          type: 'doc',
+          id: 'getting-started/first-agent',
         },
       ],
     },
@@ -66,6 +75,11 @@ const sidebars: SidebarsConfig = {
           ],
         },
         {
+          type: 'doc',
+          id: 'getting-started/eks/setup',
+          label: 'Amazon EKS',
+        },
+        {
           type: 'category',
           label: 'Helm',
           items: [
@@ -77,6 +91,10 @@ const sidebars: SidebarsConfig = {
             {
               type: 'doc',
               id: 'getting-started/helm/setup',
+            },
+            {
+              type: 'doc',
+              id: 'installation/openfga-model-override',
             },
             {
               type: 'category',
@@ -186,22 +204,42 @@ const sidebars: SidebarsConfig = {
         },
         {
           type: 'doc',
+          id: 'development/cli-backed-skills',
+          label: 'CLI-Backed Skills',
+        },
+        {
+          type: 'doc',
           id: 'development/spec-driven-development',
           label: 'Spec-Driven Development',
         },
         {
           type: 'doc',
           id: 'development/ci-cd-and-releases',
-          label: 'CI/CD & Releases',
+          label: 'CI/CD & Release Artifacts',
+        },
+        {
+          type: 'doc',
+          id: 'development/caipe-regression-suite',
+          label: 'Regression & Release Readiness',
+        },
+        {
+          type: 'doc',
+          id: 'development/caipe-regression-screen-coverage',
+          label: 'Screen & API Coverage',
+        },
+        {
+          type: 'doc',
+          id: 'development/regression-report-artifacts',
+          label: 'Regression Report Artifacts',
         },
         {
           type: 'doc',
           id: 'development/prebuild-flow',
           label: 'Prebuild Flow',
         },
-        { type: 'doc', id: 'repo-ops/ci', label: 'CI Workflows' },
+        { type: 'ref', id: 'development/ci-cd-and-releases', label: 'CI/CD & Release Artifacts' },
         { type: 'doc', id: 'repo-ops/releases', label: 'How to Cut a Release' },
-        { type: 'doc', id: 'repo-ops/issue-triage', label: 'Issue Triage Dashboard' },
+        { type: 'link', href: 'https://github.com/orgs/caipe-io/projects/1', label: 'GitHub Project Board' },
         { type: 'doc', id: 'repo-ops/code-review', label: 'Code Review' },
         {
           type: 'category',
@@ -212,6 +250,7 @@ const sidebars: SidebarsConfig = {
               id: 'development/advanced/ci-infrastructure',
               label: 'CI Infrastructure',
             },
+            { type: 'doc', id: 'development/migrate-to-monorepo' },
           ],
         },
         {
@@ -234,7 +273,10 @@ const sidebars: SidebarsConfig = {
       },
       items: [
         { type: 'doc', id: 'architecture/index', label: 'Solution Architecture' },
+        { type: 'doc', id: 'architecture/ai-agent-vs-mcp-server' },
         { type: 'doc', id: 'architecture/gateway', label: 'AgentGateway' },
+        { type: 'doc', id: 'architecture/claude-acp', label: 'Claude ACP' },
+        { type: 'doc', id: 'architecture/notification-framework', label: 'Notification Framework' },
         { type: 'doc', id: 'architecture/scheduler', label: 'Scheduler' },
         { type: 'doc', id: 'architecture/autonomous-agents', label: 'Autonomous Agents' },
         {
@@ -253,8 +295,15 @@ const sidebars: SidebarsConfig = {
       items: [
         { type: 'doc', id: 'features/index', label: 'Overview' },
         { type: 'doc', id: 'features/agent-builder', label: 'Agent Builder' },
+        { type: 'doc', id: 'features/harness-runtimes' },
+        { type: 'doc', id: 'features/remote-agents' },
+        { type: 'doc', id: 'features/model-providers' },
+        { type: 'doc', id: 'features/report-feedback' },
+        { type: 'doc', id: 'features/release-announcements' },
         { type: 'doc', id: 'features/workflows', label: 'Workflows' },
         { type: 'doc', id: 'features/agentic-apps', label: 'External Apps' },
+        { type: 'doc', id: 'features/agentic-app-manifest', label: 'Shared App Manifest' },
+        { type: 'doc', id: 'features/native-ui-extensions', label: 'Native UI Extensions' },
         {
           type: 'category',
           label: 'Rich Web UI',
@@ -266,6 +315,7 @@ const sidebars: SidebarsConfig = {
             { type: 'doc', id: 'ui/customization', label: 'Customization & Branding' },
             { type: 'doc', id: 'ui/development', label: 'Development Guide' },
             { type: 'doc', id: 'ui/selection-controls', label: 'Selection Controls' },
+            { type: 'doc', id: 'ui/message-actions', label: 'Message Actions' },
             { type: 'doc', id: 'ui/api-reference', label: 'API Reference' },
             { type: 'doc', id: 'ui/troubleshooting', label: 'Troubleshooting' },
           ],
@@ -297,6 +347,7 @@ const sidebars: SidebarsConfig = {
           items: [
             { type: 'doc', id: 'integrations/slack-bot', label: 'Slack Bot' },
             { type: 'doc', id: 'integrations/webex-bot', label: 'Webex Bot' },
+            { type: 'doc', id: 'integrations/bot-harness-gateway', label: 'Bot Harness Gateway' },
             { type: 'doc', id: 'integrations/webex-meetings-mcp', label: 'Webex Meetings MCP' },
             { type: 'doc', id: 'api/webex-integration', label: 'Webex Bot RBAC API' },
             { type: 'doc', id: 'integrations/cli', label: 'CAIPE CLI' },
@@ -308,7 +359,9 @@ const sidebars: SidebarsConfig = {
           items: [
             { type: 'doc', id: 'security/index', label: 'Overview' },
             { type: 'doc', id: 'security/auth-flow', label: 'Authentication Flow' },
+            { type: 'doc', id: 'security/browser-sessions', label: 'Browser Sessions' },
             { type: 'doc', id: 'security/agent-context-hmac', label: 'Agent Context HMAC' },
+            { type: 'doc', id: 'security/claude-acp-threat-model', label: 'Claude ACP Threat Model' },
             {
               type: 'category',
               label: 'RBAC',
@@ -326,7 +379,6 @@ const sidebars: SidebarsConfig = {
                 { type: 'doc', id: 'security/rbac/caipe-rbac-migration', label: 'CAIPE RBAC Migration' },
                 { type: 'doc', id: 'security/rbac/audit-log-performance', label: 'Audit Log Performance' },
                 { type: 'doc', id: 'security/rbac/secrets-bootstrap', label: 'Secrets Bootstrap' },
-                { type: 'doc', id: 'security/rbac/agent-context-hmac', label: 'Agent Context HMAC' },
                 { type: 'doc', id: 'security/rbac/file-map', label: 'File Map' },
               ],
             },
@@ -343,7 +395,6 @@ const sidebars: SidebarsConfig = {
             { type: 'doc', id: 'evaluations/ui-performance-benchmark-results', label: 'UI Performance Benchmarks' },
           ],
         },
-        { type: 'doc', id: 'agent-ops/index', label: 'AgentOps' },
       ],
     },
     {
@@ -355,6 +406,8 @@ const sidebars: SidebarsConfig = {
           id: 'agents/README',
           label: 'Overview',
         },
+        { type: 'doc', id: 'agents/sharepoint' },
+        { type: 'doc', id: 'agents/finops' },
       ],
     },
     {
@@ -364,10 +417,6 @@ const sidebars: SidebarsConfig = {
         {
           type: 'doc',
           id: 'tools-utils/openapi-mcp-codegen',
-        },
-        {
-          type: 'doc',
-          id: 'tools-utils/cnoe-agent-utils',
         },
         {
           type: 'doc',
@@ -383,16 +432,6 @@ const sidebars: SidebarsConfig = {
       type: 'doc',
       id: 'contributing/index',
       label: 'Contributing',
-    },
-    {
-      type: 'category',
-      label: 'Specifications',
-      items: [
-        {
-          type: 'autogenerated',
-          dirName: 'specs',
-        },
-      ],
     },
   ],
   communitySidebar: [
@@ -410,6 +449,7 @@ const sidebars: SidebarsConfig = {
           id: 'community/meeting-recordings',
           label: 'Meeting Recordings',
         },
+        { type: 'doc', id: 'community/cncf-sandbox-application' },
       ],
     },
   ]

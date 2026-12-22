@@ -1,6 +1,7 @@
-import { createHash,createHmac,randomBytes,timingSafeEqual } from "crypto";
+import { createHash,createHmac,timingSafeEqual } from "crypto";
 
 import { ApiError } from "@/lib/api-error";
+export { randomOpaqueSecret as randomOAuthValue } from "@/lib/auth/opaque-secret";
 
 export interface OAuthStatePayload {
   providerKey: string;
@@ -12,6 +13,7 @@ export interface OAuthStatePayload {
   // ⇒ the connector default was used (legacy behavior). Carried through the
   // signed state cookie so the callback can persist it on the connection.
   requestedScopes?: string[];
+  webexLinkContext?: { returnTo?: string; botId?: string };
 }
 
 function base64url(input: Buffer | string): string {
@@ -26,10 +28,6 @@ function stateSecret(): string {
   return process.env.CREDENTIAL_OAUTH_STATE_SECRET || process.env.NEXTAUTH_SECRET || "caipe-local-oauth-state";
 }
 
-export function randomOAuthValue(bytes = 32): string {
-  return randomBytes(bytes).toString("base64url");
-}
-
 export function pkceChallenge(codeVerifier: string): string {
   return createHash("sha256").update(codeVerifier).digest("base64url");
 }
@@ -40,6 +38,7 @@ export function createOAuthStateCookie(input: {
   state: string;
   codeVerifier: string;
   requestedScopes?: string[];
+  webexLinkContext?: { returnTo?: string; botId?: string };
   secret?: string;
   nowMs?: number;
 }): string {
@@ -50,6 +49,7 @@ export function createOAuthStateCookie(input: {
     codeVerifier: input.codeVerifier,
     issuedAt: input.nowMs ?? Date.now(),
     ...(input.requestedScopes ? { requestedScopes: input.requestedScopes } : {}),
+    ...(input.webexLinkContext ? { webexLinkContext: input.webexLinkContext } : {}),
   };
   const encoded = base64url(JSON.stringify(payload));
   return `${encoded}.${sign(encoded, input.secret ?? stateSecret())}`;

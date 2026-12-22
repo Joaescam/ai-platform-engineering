@@ -8,6 +8,8 @@ helpers. The dynamic-agents client is mocked everywhere so no live runtime is re
 
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -24,7 +26,9 @@ from autonomous_agents.models import (
 from autonomous_agents.services.chat_history import (
     conversation_id_for_task,
     conversation_id_for_webhook_run,
+    execution_context_id_for_task_run,
 )
+from autonomous_agents.services.dynamic_agents_client import DynamicAgentsClientError
 from autonomous_agents.services.scheduler import (
     get_scheduler,
     register_scheduler_task,
@@ -278,6 +282,7 @@ class TestRunStoreWiring:
             dynamic_agent_id="agent-x",
             prompt="run the custom thing",
             trigger=CronTrigger(schedule="0 9 * * *"),
+            owner_sub="task-owner-sub",
         )
 
         invoke_da = AsyncMock(return_value=("custom agent answer", []))
@@ -295,6 +300,7 @@ class TestRunStoreWiring:
         assert run.response_full == "custom agent answer"
         invoke_da.assert_awaited_once()
         assert invoke_da.await_args.kwargs["agent_id"] == "agent-x"
+        assert invoke_da.await_args.kwargs["owner_sub"] == "task-owner-sub"
         assert invoke_da.await_args.kwargs["context"] == {
             "event": "message.created",
             "roomId": "room-123",
@@ -416,6 +422,48 @@ class TestChatHistoryPublisher:
         persisted = (await store.list_all())[0]
         assert persisted.conversation_id == run.conversation_id
 
+    @pytest.mark.parametrize(
+        "trigger",
+        [CronTrigger(schedule="0 9 * * *"), IntervalTrigger(minutes=30)],
+        ids=["cron", "interval"],
+    )
+    async def test_scheduled_runs_share_visible_chat_but_not_execution_context(
+        self,
+        store: _DictRunStore,
+        publisher: _RecordingPublisher,
+        trigger,
+    ):
+        """Each scheduled fire starts clean while results stay in one task chat."""
+        scheduled_task = TaskDefinition(
+            id="isolated-scheduled-task",
+            name="Isolated scheduled task",
+            dynamic_agent_id="agent-x",
+            prompt="check status",
+            trigger=trigger,
+        )
+        invoke = AsyncMock(return_value=("ok", []))
+        with patch(
+            "autonomous_agents.services.task_runner.invoke_dynamic_agent_streaming",
+            new=invoke,
+        ):
+            first = await execute_task(scheduled_task, run_id="scheduled-run-1")
+            second = await execute_task(scheduled_task, run_id="scheduled-run-2")
+
+        visible_chat_id = conversation_id_for_task(scheduled_task.id)
+        assert first.conversation_id == visible_chat_id
+        assert second.conversation_id == visible_chat_id
+        assert first.execution_context_id == execution_context_id_for_task_run(
+            scheduled_task.id, "scheduled-run-1"
+        )
+        assert second.execution_context_id == execution_context_id_for_task_run(
+            scheduled_task.id, "scheduled-run-2"
+        )
+        assert first.execution_context_id != second.execution_context_id
+        assert [call.kwargs["conversation_id"] for call in invoke.await_args_list] == [
+            first.execution_context_id,
+            second.execution_context_id,
+        ]
+
     async def test_webhook_context_is_redacted_in_published_prompt_by_default(
         self, store: _DictRunStore, publisher: _RecordingPublisher, cron_task: TaskDefinition,
     ):
@@ -527,20 +575,22 @@ class TestChatHistoryPublisher:
         assert run.status == TaskStatus.SUCCESS
         assert run.conversation_id is None
 
-    async def test_disabled_publisher_keeps_internal_dynamic_agent_conversation_id(
+    async def test_disabled_publisher_keeps_per_run_execution_context(
         self, store: _DictRunStore, cron_task: TaskDefinition,
     ):
-        """The runtime context id remains stable even when no UI chat is published."""
+        """A fresh runtime context remains available when UI publishing is off."""
         invoke = AsyncMock(return_value=("ok", []))
         with patch(
             "autonomous_agents.services.task_runner.invoke_dynamic_agent_streaming",
             new=invoke,
         ):
-            await execute_task(cron_task)
+            run = await execute_task(cron_task, run_id="unpublished-run")
 
-        assert invoke.await_args.kwargs["conversation_id"] == conversation_id_for_task(
-            cron_task.id
+        assert run.conversation_id is None
+        assert run.execution_context_id == execution_context_id_for_task_run(
+            cron_task.id, "unpublished-run"
         )
+        assert invoke.await_args.kwargs["conversation_id"] == run.execution_context_id
 
 
 class TestFollowUp:
@@ -743,6 +793,35 @@ class TestFollowUp:
             parent.execution_context_id
         )
 
+    async def test_scheduled_followup_reuses_only_selected_run_context(
+        self, store: _DictRunStore, cron_task: TaskDefinition
+    ):
+        """Cron follow-ups inherit the selected run, not the latest task run."""
+        invoke = AsyncMock(return_value=("ok", []))
+        with patch(
+            "autonomous_agents.services.task_runner.invoke_dynamic_agent_streaming",
+            new=invoke,
+        ):
+            selected = await execute_task(cron_task, run_id="scheduled-selected")
+            latest = await execute_task(cron_task, run_id="scheduled-latest")
+            follow_up = await execute_task(
+                cron_task,
+                follow_up=FollowUpContext(
+                    parent_run_id=selected.run_id,
+                    user_text="continue the earlier result",
+                    transport="webui",
+                ),
+                run_id="scheduled-follow-up",
+            )
+
+        assert selected.execution_context_id != latest.execution_context_id
+        assert follow_up.parent_run_id == selected.run_id
+        assert follow_up.root_run_id == selected.run_id
+        assert follow_up.execution_context_id == selected.execution_context_id
+        assert invoke.await_args_list[2].kwargs["conversation_id"] == (
+            selected.execution_context_id
+        )
+
 
 def _job_task(
     task_id: str = "t1",
@@ -784,6 +863,26 @@ class TestHotReload:
 
         jobs = get_scheduler().get_jobs()
         assert [j.id for j in jobs] == ["cron-1"]
+
+    @pytest.mark.asyncio
+    async def test_cron_job_uses_configured_timezone(self, _fresh_scheduler):
+        register_scheduler_task(
+            _job_task(
+                "london",
+                trigger=CronTrigger(
+                    schedule="0 9 * * *", timezone="Europe/London"
+                ),
+            )
+        )
+
+        job = get_scheduler().get_job("london")
+        assert str(job.trigger.timezone) == "Europe/London"
+        summer_fire = job.trigger.get_next_fire_time(
+            None, datetime(2026, 7, 1, tzinfo=timezone.utc)
+        )
+        assert summer_fire is not None
+        assert summer_fire.hour == 9
+        assert summer_fire.astimezone(timezone.utc).hour == 8
 
     @pytest.mark.asyncio
     async def test_register_scheduler_task_adds_interval_job(self, _fresh_scheduler):
@@ -920,8 +1019,9 @@ class TestHotReload:
 class TestAutoPauseOnAuthorizationRevoke:
     """A run denied after entitlement/access revocation auto-pauses the task."""
 
+    @pytest.mark.parametrize("override", [None, "One-off-only prompt"])
     async def test_authorization_revoked_disables_task_and_fails_run(
-        self, store: _DictRunStore, task: TaskDefinition
+        self, store: _DictRunStore, task: TaskDefinition, override
     ):
         from autonomous_agents.services.dynamic_agents_client import (
             DynamicAgentsAuthorizationRevokedError,
@@ -949,10 +1049,57 @@ class TestAutoPauseOnAuthorizationRevoke:
                 return_value=_FakeTaskStore(),
             ),
         ):
-            run = await execute_task(task)
+            run = await execute_task(task, prompt_override=override)
 
         assert run.status == TaskStatus.FAILED
         assert "revoked" in (run.error or "").lower()
         # Auto-paused: the task was persisted with enabled=False.
         assert updated["task_id"] == task.id
         assert updated["task"].enabled is False
+        assert updated["task"].prompt == task.prompt
+        assert run.request_prompt == (override if override is not None else task.prompt)
+
+
+@pytest.mark.parametrize("retryable", [True, False])
+async def test_run_preserves_only_proven_pre_execution_retry_flag(store, task, retryable):
+    with patch("autonomous_agents.services.task_runner.invoke_dynamic_agent_streaming", new=AsyncMock(side_effect=DynamicAgentsClientError("dispatch failed", retryable=retryable))):
+        run = await execute_task(task)
+    assert run.status == TaskStatus.FAILED
+    assert run.retryable is retryable
+
+
+async def test_cancelled_execution_records_terminal_failure(store, task):
+    with patch("autonomous_agents.services.task_runner.invoke_dynamic_agent_streaming", new=AsyncMock(side_effect=asyncio.CancelledError())):
+        with pytest.raises(asyncio.CancelledError):
+            await execute_task(task)
+    run = (await store.list_all())[0]
+    assert run.status == TaskStatus.FAILED and run.finished_at is not None
+    assert not run.retryable
+
+
+async def test_cancellation_after_initial_run_write_records_terminal_state(store, task):
+    persisted = asyncio.Event()
+    statuses = []
+
+    class InterruptedStore(_DictRunStore):
+        async def record(self, run):
+            statuses.append(run.status)
+            await super().record(run.model_copy(deep=True))
+            if run.status == TaskStatus.RUNNING:
+                persisted.set()
+                await asyncio.Event().wait()
+
+    interrupted = InterruptedStore()
+    set_run_store(interrupted)
+    invoke = AsyncMock()
+    with patch("autonomous_agents.services.task_runner.invoke_dynamic_agent_streaming", new=invoke):
+        running = asyncio.create_task(execute_task(task))
+        await asyncio.wait_for(persisted.wait(), timeout=2)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+    invoke.assert_not_awaited()
+    assert statuses == [TaskStatus.RUNNING, TaskStatus.FAILED]
+    run = (await interrupted.list_all())[0]
+    assert run.status == TaskStatus.FAILED and run.finished_at is not None
+    assert not run.retryable

@@ -1,3 +1,4 @@
+import { githubHubOptions } from "@/lib/github-hub-options";
 import {
 ApiError,
 getAuthFromBearerOrSession,
@@ -35,8 +36,10 @@ interface SkillHubDoc {
   labels: string[];
   /** Team ids or slugs granted can_use on every skill crawled from this hub. */
   shared_with_teams?: string[];
-  /** Optional path-prefix allow-list for hub crawl (FR-020). */
+  /** Optional path-prefix allow-list for hub crawl. */
   include_paths?: string[];
+  revision?: string;
+  entry_paths?: string[];
   /**
    * GitLab only: per-hub override of the recursive-tree page cap.
    * Mirrors the canonical ``SkillHubDoc.max_tree_pages`` in
@@ -172,10 +175,7 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
       );
     }
 
-    // Normalize full URLs to canonical form. GitHub stays flat owner/repo;
-    // GitLab preserves every subgroup segment so e.g.
-    // https://gitlab.com/mycorp/devops/platform → mycorp/devops/platform
-    // (FR-022 / SC-010).
+    // Preserve all subgroup segments when normalizing a GitLab URL.
     const normalizedLocation = normalizeHubLocation(location, type);
 
     const labels: string[] = Array.isArray(body.labels)
@@ -210,6 +210,7 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
 
     const now = new Date().toISOString();
     const hubDoc: SkillHubDoc = {
+      ...(type === "github" ? githubHubOptions(body) : {}),
       id: new ObjectId().toHexString(),
       type,
       location: normalizedLocation,

@@ -11,6 +11,12 @@ global:
     tag: ""
 
   rag:
+    writesPaused: false
+    redisMigration:
+      enabled: false
+      # Set for an authenticated or differently named legacy Redis source.
+      existingSecret: ""
+      uriKey: "RAG_LEGACY_REDIS_URL"
     enableGraphRag: true
     openfga:
       httpUrl: ""
@@ -40,12 +46,13 @@ global:
       port: 7687 # This is hardcoded in the neo4j chart: https://github.com/neo4j/helm-charts/blob/2025.7.1/neo4j/templates/neo4j-svc.yaml#L155-L158
       username: neo4j
       password: dummy_password
-    redis:
-      host: "rag-redis"
-      port: 6379
-      # DB index (0-15). Use a dedicated index when sharing Redis with other
-      # workloads.
-      db: 0
+    mongodb:
+      existingSecret: ""
+      uriKey: "MONGODB_URI"
+      database: "caipe"
+      caConfigMap: ""
+      caKey: "global-bundle.pem"
+
 
   # Secrets configuration for LLM providers
   # When used as a subchart, global values can override these values
@@ -231,12 +238,25 @@ neo4j:
 
   volumes:
     data:
+      # Keep the existing gp2-backed dynamic volume as the default so upgrades
+      # preserve the current StorageClass selection. Set mode to
+      # "defaultStorageClass" to use the cluster's default StorageClass.
       mode: "dynamic"
       dynamic:
         storageClassName: gp2
+        accessModes:
+          - ReadWriteOnce
+        requests:
+          storage: 100Gi
+      defaultStorageClass:
+        accessModes:
+          - ReadWriteOnce
+        requests:
+          storage: 100Gi
 
 # RAG Redis configuration
 rag-redis:
+  # Disable only after the staged backup/retention migration in the RAG runbook.
   enabled: true
   fullnameOverride: "rag-redis"
   image:
@@ -384,6 +404,13 @@ milvus:
       # minAvailable: 2  # Ensure at least 2 out of 3 pods are available (maintains quorum)
 
   minio:
+    # MinIO no longer publishes public images; use the Milvus-maintained mirror.
+    image:
+      repository: milvusdb/minio
+      tag: RELEASE.2024-12-18T13-15-44Z
+    mcImage:
+      repository: milvusdb/minio
+      tag: RELEASE.2024-12-18T13-15-44Z
     podAnnotations: {}
     # PodDisruptionBudget configuration for MinIO
     # Recommended for production to prevent multiple MinIO pods from being disrupted simultaneously

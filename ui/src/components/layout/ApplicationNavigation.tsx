@@ -15,6 +15,7 @@ import {
 import { GuardedNavigationLink } from "@/components/layout/GuardedNavigationLink";
 import {
   CollapsedNavigationFlyout,
+  WorkspaceNavigationList,
   WorkspaceRailToggle,
 } from "@/components/layout/WorkspaceNavigation";
 import { useWorkspaceRail } from "@/components/layout/WorkspaceRailContext";
@@ -42,18 +43,24 @@ import { useAutonomousCapability } from "@/hooks/use-autonomous-capability";
 import { useHydrated } from "@/hooks/use-hydrated";
 import { useKbTabGates } from "@/hooks/use-kb-tab-gates";
 import { useAdminTabGates } from "@/hooks/useAdminTabGates";
+import { usePlatformFeatures } from "@/hooks/use-platform-features";
 import { KNOWLEDGE_NAV_ITEMS } from "@/components/rag/KnowledgeSidebar";
 import { PERSONAL_SETTINGS_ROUTES } from "@/components/settings/settings-routes";
-import { config,getLogoFilterClass } from "@/lib/config";
+import { SeasonalMark } from "@/components/season/SeasonalTheme";
+import { BrandLogo } from "@/components/brand/BrandLogo";
+import { config } from "@/lib/config";
+import type { AgenticAppNavigationSection,PublicAgenticApp } from "@/types/agentic-app";
 import { cn } from "@/lib/utils";
 import { resolveChatNavigationPath,useChatStore } from "@/store/chat-store";
 import { motion,useReducedMotion } from "framer-motion";
 import {
   Bot,
+  BookOpen,
   CalendarClock,
   ChevronDown,
   Database,
   FolderKanban,
+  Grip,
   Home,
   KeyRound,
   LayoutGrid,
@@ -68,8 +75,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useSession } from "next-auth/react";
-import Image from "next/image";
-import { usePathname } from "next/navigation";
+import { usePathname,useSearchParams } from "next/navigation";
 import React from "react";
 
 interface ApplicationNavigationItem {
@@ -80,11 +86,22 @@ interface ApplicationNavigationItem {
   key: string;
   label: string;
   utility?: boolean;
+  sections?: AgenticAppNavigationSection[];
 }
 
-function activeAreaForPath(pathname: string | null): string | null {
+const APP_NAVIGATION_ICONS: Record<string, LucideIcon> = {
+  "book-open": BookOpen,
+  "folder-kanban": FolderKanban,
+  "layout-grid": LayoutGrid,
+};
+
+function activeAreaForPath(pathname: string | null, apps: PublicAgenticApp[]): string | null {
   if (pathname === "/") return "home";
   if (pathname?.startsWith("/chat")) return "chat";
+  const app = pathname ? apps.find(app =>
+    [...(app.hostPaths ?? []), `/apps/${app.appId}`].some(root => pathname === root || pathname.startsWith(`${root}/`)),
+  ) : undefined;
+  if (app) return `app-${app.appId}`;
   if (pathname?.startsWith("/projects")) return "projects";
   if (pathname?.startsWith("/knowledge-bases")) return "knowledge";
   if (pathname?.startsWith("/credentials")) return "credentials";
@@ -144,6 +161,29 @@ function ChatActivityBadge({
   );
 }
 
+function AppSectionNavigation({ label,sections,icon }: {
+  label: string;
+  sections: AgenticAppNavigationSection[];
+  icon: LucideIcon;
+}): React.ReactElement {
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const currentPathSections = sections.filter(({ href }) => href.split("?", 1)[0] === pathname);
+  const activeSection = currentPathSections.find(({ href }) => {
+    const queryStart = href.indexOf("?");
+    return queryStart !== -1 && Array.from(new URLSearchParams(href.slice(queryStart + 1)))
+      .every(([key, value]) => searchParams?.get(key) === value);
+  }) ?? currentPathSections.find(({ href }) => !href.includes("?"));
+
+  return (
+    <WorkspaceNavigationList
+      activeItemId={activeSection?.href ?? ""}
+      ariaLabel={`${label} sections`}
+      groups={[{ id: "sections", items: sections.map(section => ({ ...section, id: section.href, icon })) }]}
+    />
+  );
+}
+
 function ApplicationNavigationContents({
   collapsed,
   layoutScope,
@@ -161,9 +201,15 @@ function ApplicationNavigationContents({
   const pathname = usePathname();
   const hydrated = useHydrated();
   const shouldReduceMotion = useReducedMotion();
-  const { data: session } = useSession();
+  const { data: session, status: sessionStatus } = useSession();
+  const identity = session?.user?.email
+    ? JSON.stringify([session.sub ?? session.user.email, session.org ?? "", session.role ?? ""])
+    : undefined;
+  const [navigationCatalog, setNavigationCatalog] = React.useState<{ identity: string; apps: PublicAgenticApp[]; hostPaths: string[] } | null>(null);
+  const navigationApps = sessionStatus === "authenticated" && navigationCatalog?.identity === identity ? navigationCatalog.apps : [];
   const { isAdmin } = useAdminRole();
   const { canUseAutonomous } = useAutonomousCapability();
+  const platformFeatures = usePlatformFeatures();
   const { gates: adminGates,loading: adminGatesLoading } = useAdminTabGates();
   const {
     gates: knowledgeGates,
@@ -171,6 +217,23 @@ function ApplicationNavigationContents({
     orgAdminBypass: knowledgeAdminBypass,
   } = useKbTabGates();
   const applicationNavigation = useApplicationNavigation();
+
+  React.useEffect(() => {
+    if (sessionStatus !== "authenticated" || !identity) {
+      setNavigationCatalog(null);
+      return;
+    }
+    const controller = new AbortController();
+    fetch("/api/agentic-apps?surface=navigation", { signal: controller.signal, cache: "no-store" })
+      .then(async response => {
+        if (!response.ok) throw new Error("Could not load application navigation");
+        const payload: { items: PublicAgenticApp[]; hostPaths?: string[] } = await response.json();
+        if (!Array.isArray(payload.items)) throw new Error("Invalid application navigation");
+        if (!controller.signal.aborted) setNavigationCatalog({ identity, apps: payload.items.filter(app => app.canLaunch && app.navigation), hostPaths: payload.hostPaths ?? [] });
+      })
+      .catch(() => { if (!controller.signal.aborted) setNavigationCatalog(null); });
+    return () => controller.abort();
+  }, [sessionStatus, identity, pathname]);
   const {
     activeConversationId,
     conversations,
@@ -192,7 +255,16 @@ function ApplicationNavigationContents({
     !knowledgeAdminBypass &&
     knowledgeGates.has_any_kb === false &&
     !knowledgeHasExplicitCapability;
-  const activeArea = activeAreaForPath(pathname);
+  const activeArea = activeAreaForPath(pathname, navigationApps);
+  const appNavigationItems: ApplicationNavigationItem[] = navigationApps.map(app => ({
+    key: `app-${app.appId}`,
+    href: app.navigation!.href,
+    label: app.navigation!.label,
+    icon: APP_NAVIGATION_ICONS[app.navigation!.icon ?? "layout-grid"] ?? LayoutGrid,
+    sections: app.navigation!.sections,
+  }));
+  const projectsClaimedByExtension = sessionStatus === "authenticated" && navigationCatalog?.identity === identity &&
+    navigationCatalog.hostPaths.some(path => path === "/projects");
   const registeredContextualNavigation =
     applicationNavigation?.registration?.areaKey === activeArea
       ? applicationNavigation.registration.content
@@ -224,14 +296,15 @@ function ApplicationNavigationContents({
   const items = [
     { key: "home",href: "/",label: "Home",icon: Home },
     { key: "chat",href: chatHref,label: "Chat",icon: MessageCircle },
-    config.projectsEnabled && {
+    ...appNavigationItems,
+    config.projectsEnabled && !projectsClaimedByExtension && {
       key: "projects",
       href: "/projects",
       label: "Projects",
       icon: FolderKanban,
     },
     { key: "skills",href: "/skills",label: "Skills",icon: Zap },
-    config.workflowsEnabled && {
+    platformFeatures.workflows.enabled && {
       key: "workflows",
       href: "/workflows",
       label: "Workflows",
@@ -252,21 +325,21 @@ function ApplicationNavigationContents({
       label: "Agents",
       icon: Bot,
     },
-    config.autonomousAgentsEnabled && canUseAutonomous && {
+    platformFeatures.autonomous_agents.enabled && canUseAutonomous && {
       key: "autonomous",
       href: "/autonomous",
       label: "Autonomous",
       icon: Sparkles,
     },
-    config.agenticAppsEnabled && {
+    platformFeatures.apps.enabled && {
       key: "apps",
       href: "/apps",
       label: "Apps",
-      icon: LayoutGrid,
+      icon: Grip,
     },
     storageMode === "mongodb"
       && config.dynamicAgentsEnabled
-      && config.schedulerEnabled
+      && platformFeatures.schedules.enabled
       && (!config.schedulerAdminOnly || isAdmin) && {
         key: "schedules",
         href: "/schedules",
@@ -404,7 +477,12 @@ function ApplicationNavigationContents({
           // Admin pages cross server-component route boundaries. Keep the
           // shell-owned navigation mounted so those transitions cannot replay
           // the disclosure animation while page registration is replaced.
-          const contextualNavigation = item.key === "admin"
+          const appSections = item.sections?.length ? item.sections : undefined;
+          const contextualNavigation = appSections ? (
+            <React.Suspense fallback={null}>
+              <AppSectionNavigation icon={Icon} label={item.label} sections={appSections} />
+            </React.Suspense>
+          ) : item.key === "admin"
             ? builtInSectionNavigation
             : registeredContextualNavigation && active
               ? registeredContextualNavigation
@@ -412,7 +490,10 @@ function ApplicationNavigationContents({
           const hasSectionNavigation =
             !item.disabled && Boolean(contextualNavigation);
           const contextExpanded =
-            hasSectionNavigation && expandedArea === item.key;
+            hasSectionNavigation && (appSections
+              ? !applicationNavigation?.closedAppSections.has(item.key)
+              : expandedArea === item.key);
+          const sectionNavigationId = `${contextualNavigationId}-${item.key}`;
           const chatBadge = item.key === "chat" ? (
             <ChatActivityBadge
               inputRequired={inputRequiredConversations.size}
@@ -458,15 +539,17 @@ function ApplicationNavigationContents({
               {!collapsed ? chatBadge : null}
             </>
           );
+          const focusRing = "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
+          const interactiveColors = active
+            ? "bg-muted/60 font-medium text-foreground"
+            : "text-muted-foreground hover:bg-muted/60 hover:text-foreground";
           const className = cn(
             "group flex min-h-11 w-full items-center gap-3 rounded-xl px-2 py-2 text-left outline-none transition-colors",
-            "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+            focusRing,
             collapsed && "justify-center",
             item.disabled
               ? "cursor-help text-muted-foreground opacity-55"
-              : active
-                ? "bg-muted/60 font-medium text-foreground"
-                : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+              : interactiveColors,
           );
 
           if (collapsed && hasSectionNavigation) {
@@ -477,6 +560,7 @@ function ApplicationNavigationContents({
               >
                 <CollapsedNavigationFlyout
                   active={active}
+                  data-tour={item.key === "knowledge" ? "knowledge-bases" : undefined}
                   icon={Icon}
                   label={item.label}
                 >
@@ -501,12 +585,38 @@ function ApplicationNavigationContents({
           }
 
           const toggleContext = () => {
+            if (appSections) {
+              applicationNavigation?.setAppSectionCollapsed(item.key, contextExpanded);
+              return;
+            }
             setExpansionPreference({
               activeArea,
               expandedArea: contextExpanded ? null : item.key,
               userInitiated: true,
             });
           };
+          const sectionChevron = (
+            <ChevronDown
+              aria-hidden="true"
+              className={cn(
+                "h-4 w-4 shrink-0 transition-transform motion-reduce:transition-none",
+                contextExpanded && "rotate-180",
+              )}
+            />
+          );
+          const applicationLink = (
+            <GuardedNavigationLink
+              aria-current={active && !appSections ? "page" : undefined}
+              aria-label={collapsed ? item.label : undefined}
+              className={cn(className, appSections && "min-w-0 w-auto flex-1 rounded-r-none")}
+              data-tour={item.key === "schedules" ? "schedules" : undefined}
+              href={item.href}
+              onClick={closeMobileNavigation}
+              prefetch
+            >
+              {contents}
+            </GuardedNavigationLink>
+          );
           const control = item.disabled ? (
             <Popover className={cn("w-full", collapsed && "justify-center")}>
               <PopoverTrigger asChild>
@@ -543,36 +653,38 @@ function ApplicationNavigationContents({
                 </Button>
               </PopoverContent>
             </Popover>
+          ) : appSections ? (
+            <div className="flex">
+              {applicationLink}
+              <button
+                aria-controls={sectionNavigationId}
+                aria-expanded={contextExpanded}
+                aria-label={`${contextExpanded ? "Collapse" : "Expand"} ${item.label} sections`}
+                className={cn(
+                  "flex w-11 shrink-0 items-center justify-center rounded-r-xl outline-none transition-colors focus-visible:z-10",
+                  focusRing,
+                  interactiveColors,
+                )}
+                onClick={toggleContext}
+                type="button"
+              >
+                {sectionChevron}
+              </button>
+            </div>
           ) : hasSectionNavigation && !collapsed ? (
             <button
-              aria-controls={`${contextualNavigationId}-${item.key}`}
+              aria-controls={sectionNavigationId}
               aria-current={active ? "page" : undefined}
               aria-expanded={contextExpanded}
+              data-tour={item.key === "knowledge" ? "knowledge-bases" : undefined}
               className={className}
               onClick={toggleContext}
               type="button"
             >
               {contents}
-              <ChevronDown
-                aria-hidden="true"
-                className={cn(
-                  "ml-auto h-4 w-4 shrink-0 transition-transform",
-                  contextExpanded && "rotate-180",
-                )}
-              />
+              <span className="ml-auto">{sectionChevron}</span>
             </button>
-          ) : (
-            <GuardedNavigationLink
-              aria-current={active ? "page" : undefined}
-              aria-label={collapsed ? item.label : undefined}
-              className={className}
-              href={item.href}
-              onClick={closeMobileNavigation}
-              prefetch
-            >
-              {contents}
-            </GuardedNavigationLink>
-          );
+          ) : applicationLink;
 
           return (
             <div
@@ -601,13 +713,13 @@ function ApplicationNavigationContents({
                   aria-hidden={!contextExpanded}
                   className={cn(
                     "grid",
-                    hasUserExpansionPreference
+                    (appSections || hasUserExpansionPreference)
                       && "transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none",
                     contextExpanded
                       ? "grid-rows-[1fr] opacity-100"
                       : "pointer-events-none grid-rows-[0fr] opacity-0",
                   )}
-                  id={`${contextualNavigationId}-${item.key}`}
+                  id={sectionNavigationId}
                   inert={!contextExpanded}
                 >
                   <div className="min-h-0 overflow-hidden">
@@ -643,15 +755,15 @@ function ApplicationBrand({
       href="/"
       onClick={applicationNavigation?.closeMobileNavigation}
     >
-      <Image
-        alt=""
-        aria-hidden="true"
-        className={cn("h-12 w-auto",getLogoFilterClass(config.logoStyle))}
-        height={48}
-        src={config.logoUrl}
-        unoptimized
-        width={48}
-      />
+      <SeasonalMark>
+        <BrandLogo
+          className="h-12 w-auto"
+          logoStyle={config.logoStyle}
+          size={48}
+          themed={config.logoThemed}
+          src={config.logoUrl}
+        />
+      </SeasonalMark>
       {!collapsed ? (
         <span className="brand-lockup relative min-w-0">
           <span
@@ -732,6 +844,7 @@ export function ApplicationNavigationMenuButton(): React.ReactElement | null {
   return (
     <button
       aria-label="Open navigation"
+      data-tour="application-navigation-menu"
       className="flex h-9 w-9 items-center justify-center rounded-lg text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring xl:hidden"
       onClick={applicationNavigation.openMobileNavigation}
       type="button"
@@ -748,15 +861,15 @@ export function MobileApplicationBrand(): React.ReactElement {
       className="brand-link flex min-w-0 items-center gap-2 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring xl:hidden"
       href="/"
     >
-      <Image
-        alt=""
-        aria-hidden="true"
-        className={cn("h-9 w-auto",getLogoFilterClass(config.logoStyle))}
-        height={36}
-        src={config.logoUrl}
-        unoptimized
-        width={36}
-      />
+      <SeasonalMark>
+        <BrandLogo
+          className="h-9 w-auto"
+          logoStyle={config.logoStyle}
+          size={36}
+          themed={config.logoThemed}
+          src={config.logoUrl}
+        />
+      </SeasonalMark>
       <span className="brand-lockup relative hidden min-w-0 sm:inline-block">
         <span className="gradient-text truncate text-lg font-bold">
           {config.appName}

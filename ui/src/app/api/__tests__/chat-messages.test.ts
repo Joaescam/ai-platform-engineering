@@ -254,6 +254,24 @@ describe('GET /api/chat/conversations/[id]/messages', () => {
 describe('POST /api/chat/conversations/[id]/messages', () => {
   beforeEach(resetMocks);
 
+  it('rejects messages appended directly to automated history', async () => {
+    mockGetServerSession.mockResolvedValue(authenticatedSession());
+    const conversations = createMockCollection();
+    conversations.findOne.mockResolvedValue({
+      _id: testConversationId, owner_id: 'user@example.com', source: 'autonomous',
+    });
+    mockCollections['conversations'] = conversations;
+    const messages = createMockCollection();
+    mockCollections['messages'] = messages;
+    const req = makeRequest(`/api/chat/conversations/${testConversationId}/messages`, {
+      method: 'POST', body: JSON.stringify({ role: 'user', content: 'Reply' }),
+    });
+    const res = await POST(req, { params: Promise.resolve({ id: testConversationId }) });
+    expect(res.status).toBe(409);
+    expect(messages.updateOne).not.toHaveBeenCalled();
+    expect(conversations.updateOne).not.toHaveBeenCalled();
+  });
+
   it('returns 401 when not authenticated', async () => {
     mockGetServerSession.mockResolvedValue(null);
     const req = makeRequest(`/api/chat/conversations/${testConversationId}/messages`, {
@@ -262,6 +280,35 @@ describe('POST /api/chat/conversations/[id]/messages', () => {
     });
     const res = await POST(req, { params: Promise.resolve({ id: testConversationId }) });
     expect(res.status).toBe(401);
+  });
+
+  it('returns the concurrent winner without replaying writes or incrementing twice', async () => {
+    mockGetServerSession.mockResolvedValue(authenticatedSession());
+    const conversations = createMockCollection();
+    conversations.findOne.mockResolvedValue({ _id: testConversationId, owner_id: 'user@example.com' });
+    mockCollections['conversations'] = conversations;
+    mockCollections['users'] = createMockCollection();
+    mockCollections['sharing_access'] = createMockCollection();
+    const messages = createMockCollection();
+    mockCollections['messages'] = messages;
+    const duplicate = Object.assign(new Error('duplicate key'), {
+      code: 11000, keyPattern: { conversation_id: 1, message_id: 1 },
+    });
+    messages.updateOne.mockRejectedValue(duplicate);
+    messages.findOne.mockResolvedValue({ message_id: 'reply', role: 'assistant' });
+    const respond = () => POST(makeRequest(`/api/chat/conversations/${testConversationId}/messages`, {
+      method: 'POST', body: JSON.stringify({ role: 'assistant', message_id: 'reply', content: 'example' }),
+    }), { params: Promise.resolve({ id: testConversationId }) });
+    expect((await respond()).status).toBe(200);
+    expect(messages.updateOne).toHaveBeenCalledTimes(1);
+    expect(messages.updateOne.mock.calls[0][1].$setOnInsert).toMatchObject({ client_save: true });
+    expect(messages.updateOne.mock.calls[0][1].$setOnInsert).not.toHaveProperty('_id');
+    expect(messages.findOne).toHaveBeenCalledWith({ conversation_id: testConversationId, message_id: 'reply', client_save: true });
+    expect(conversations.updateOne).not.toHaveBeenCalled();
+    messages.findOne.mockResolvedValue(null);
+    expect((await respond()).status).toBe(409);
+    expect(messages.updateOne).toHaveBeenCalledTimes(2);
+    expect(conversations.updateOne).not.toHaveBeenCalled();
   });
 
   it('saves a user message with client-generated message_id', async () => {

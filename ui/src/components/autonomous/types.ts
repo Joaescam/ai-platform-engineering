@@ -9,28 +9,48 @@
  * lockstep -- the FastAPI service is the source of truth.
  */
 
-export type TriggerType = 'cron' | 'interval' | 'webhook';
+export type TriggerType = "cron" | "interval" | "webhook";
 
-export type TaskStatus = 'pending' | 'running' | 'success' | 'failed' | 'skipped';
+export type TaskStatus =
+  "pending" | "running" | "success" | "failed" | "skipped";
 
 export interface AutonomousRuntimeSettings {
   minimum_schedule_interval_seconds: number;
+  enabled_webhook_providers: WebhookProvider[];
 }
 
+export type WebhookProvider = "github" | "jira" | "slack" | "pagerduty";
+
 export interface CronTrigger {
-  type: 'cron';
+  type: "cron";
   schedule: string;
+  semantics?: "apscheduler" | "unix";
+  /** IANA time zone; absent legacy tasks are interpreted as UTC. */
+  timezone?: string;
 }
 
 export interface IntervalTrigger {
-  type: 'interval';
+  type: "interval";
   seconds?: number | null;
   minutes?: number | null;
   hours?: number | null;
 }
 
+export interface WebhookFilterCondition {
+  source: "payload" | "header";
+  /** Dot path for payload fields, or an HTTP header name. */
+  field: string;
+  /** Exact accepted values; any one value satisfies this condition. */
+  values: string[];
+}
+
+export interface WebhookDeliveryFilter {
+  /** Every condition must match before a delivery is queued. */
+  conditions: WebhookFilterCondition[];
+}
+
 export interface WebhookTrigger {
-  type: 'webhook';
+  type: "webhook";
   /**
    * Backend adapter id from autonomous_agents/webhook_providers.yaml.
    * Defaults to "github" server-side for older tasks, but writes should
@@ -55,6 +75,8 @@ export interface WebhookTrigger {
    * value.
    */
   has_secret?: boolean;
+  /** Optional provider-independent filter evaluated before a run is queued. */
+  filter?: WebhookDeliveryFilter | null;
 }
 
 export type Trigger = CronTrigger | IntervalTrigger | WebhookTrigger;
@@ -65,11 +87,11 @@ export type Trigger = CronTrigger | IntervalTrigger | WebhookTrigger;
  * ``Acknowledgement`` model in
  * ``ai_platform_engineering/autonomous_agents/src/autonomous_agents/services/preflight.py``.
  *
- * Spec #099 FR-001..005 / AD-003. The UI surfaces this as a per-row
+ * The UI surfaces this as a per-row
  * status badge ("Ack OK / Ack failed / Ack pending") with the
  * ``ack_detail`` and ``dry_run_summary`` rendered in a tooltip.
  */
-export type AcknowledgementStatus = 'ok' | 'warn' | 'failed' | 'pending';
+export type AcknowledgementStatus = "ok" | "warn" | "failed" | "pending";
 
 export interface Acknowledgement {
   ack_status: AcknowledgementStatus;
@@ -85,6 +107,8 @@ export interface Acknowledgement {
 
 export interface AutonomousTask {
   id: string;
+  /** Echo the last read revision to reject concurrent edits. */
+  revision?: number;
   name: string;
   description?: string | null;
   agent: string | null;
@@ -103,19 +127,19 @@ export interface AutonomousTask {
   llm_provider?: string | null;
   trigger: Trigger;
   enabled: boolean;
-  /** ISO-8601 string from APScheduler; null for webhook/disabled. */
+  /** ISO-8601 next recurring occurrence; null for webhook/disabled. */
   next_run?: string | null;
   /**
    * Most recent supervisor pre-flight acknowledgement for this task.
    * Null until the first preflight attempt has completed (e.g. the
    * brief window between POST /tasks responding and the background
-   * preflight resolving). Spec #099 FR-002.
+   * preflight resolving).
    */
   last_ack?: Acknowledgement | null;
   /**
    * Deterministic UUIDv5 chat conversation id for this task. Stable
    * across restarts so the UI can deep-link to ``/chat/<id>`` from
-   * anywhere. Spec #099 FR-006.
+   * anywhere.
    */
   chat_conversation_id?: string | null;
   /**
@@ -133,6 +157,37 @@ export interface AutonomousTask {
    * was exposed on the wire.
    */
   owner_sub?: string | null;
+  active_one_off_count?: number;
+  metadata?: Record<string, unknown>;
+  version?: number;
+  misfire_grace_seconds?: number;
+  retry_limit?: number;
+  versions?: Array<{
+    version: number;
+    superseded_at: string;
+    changed_fields: string[];
+    definition: Partial<AutonomousTask>;
+  }>;
+  created_at?: string;
+  updated_at?: string;
+  last_run?: {
+    run_id?: string;
+    status?: TaskStatus;
+    started_at: string;
+    finished_at?: string;
+    error?: string;
+  } | null;
+}
+
+export interface DelayedRun {
+  one_off_run_id: string;
+  run_at: string;
+  status: string;
+  reason?: string | null;
+  message_template?: string | null;
+  metadata?: Record<string, unknown>;
+  error?: string | null;
+  completed_at?: string | null;
 }
 
 /** A mutation result kept separate so one-time secrets never enter task state. */
@@ -142,13 +197,16 @@ export interface TaskSaveResult {
   webhookSetupSecret?: string;
 }
 
-export interface TaskRun {
+export interface TaskRunSummary {
   run_id: string;
   task_id: string;
-  task_name: string;
   status: TaskStatus;
   started_at: string;
   finished_at?: string | null;
+}
+
+export interface TaskRun extends TaskRunSummary {
+  task_name: string;
   response_preview?: string | null;
   error?: string | null;
   /**
@@ -196,13 +254,6 @@ export interface TaskRun {
   events?: Record<string, unknown>[];
 }
 
-export interface TaskRunFollowUpResult {
-  status: "accepted";
-  task_id: string;
-  run_id: string;
-  parent_run_id: string;
-}
-
 /**
  * Form-level shape used by `TaskFormDialog`. Distinct from
  * `AutonomousTask` because the form needs free-text inputs
@@ -233,10 +284,18 @@ export interface TaskFormState {
   enabled: boolean;
   triggerType: TriggerType;
   cronSchedule: string;
+  cronTimezone: string;
   intervalSeconds: string;
   intervalMinutes: string;
   intervalHours: string;
   webhookProvider: string;
   /** Used only to rotate provider-issued Slack/PagerDuty secrets on edit. */
   webhookSecret: string;
+  webhookFilterEnabled: boolean;
+  webhookFilterConditions: Array<{
+    source: "payload" | "header";
+    field: string;
+    /** Comma-separated exact accepted values. */
+    values: string;
+  }>;
 }

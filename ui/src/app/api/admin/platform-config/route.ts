@@ -1,10 +1,15 @@
+import { isSeasonalSnowStyle, isSeasonalTheme, readSeasonalSnowStyle, readSeasonalTheme } from "@/lib/seasonal-theme";
+import { isCaipeTourEnabled, normalizeEnabledTours } from "@/lib/caipe-tour-policy";
+import { createHash } from "crypto";
+import { normalizeReleaseNotesOverride, validateReleaseNotesOverride, type ReleaseNotesOverride } from "@/lib/release-notes-override";
 // GET /api/admin/platform-config — read platform-wide config (any authenticated user)
 // PATCH /api/admin/platform-config — update platform config (admin only)
 
-// assisted-by claude code claude-sonnet-4-6
 
 import { ApiError,requireRbacPermission,withAuth,withErrorHandler } from '@/lib/api-middleware';
 import { getCollection } from '@/lib/mongodb';
+import { isValidReleaseNotesRef, parseReleaseNotesRepository } from '@/lib/release-notes-ref';
+import { approvedReleaseNotesRepository, getReleaseNotesAllowedRepositories } from '@/lib/release-notes-config';
 import {
 normalizePlatformDefaultAgentId,
 PLATFORM_AGENT_ID_PATTERN,
@@ -29,6 +34,12 @@ normalizeRagDefaultSearchTeamSlug,
 RAG_TEAM_SLUG_PATTERN,
 } from '@/lib/rag-settings';
 import { normalizeRagIngestorLimits } from '@/lib/rag-ingestor-limits';
+import { platformMcpOAuth,platformMcpOrigin } from '@/lib/platform-mcp/config';
+import {
+  isPlatformHelperRetentionDays,
+  normalizePlatformHelperRetentionDays,
+  platformHelperEnabled,
+} from '@/lib/platform-mcp/helper-settings.server';
 import { NextRequest,NextResponse } from 'next/server';
 
 const platformConfigCache = createJsonResponseCacheStore();
@@ -43,6 +54,12 @@ interface PlatformConfigDoc extends PlatformDefaultAgentDocument {
   rag_default_search_team_slug?: unknown;
   rag_ingestor_limits?: unknown;
   platform_llm?: unknown;
+  seasonal_theme?: unknown;
+  seasonal_theme_default_on?: unknown;
+  seasonal_snow_style?: unknown;
+  platform_helper_enabled?: unknown;
+  platform_helper_retention_days?: unknown;
+  caipe_tour?: { enabled?: unknown; enabled_tours?: unknown };
 }
 
 interface TeamConfigDoc {
@@ -202,14 +219,84 @@ async function reconcileDefaultAgentGrant(previousAgentId: string | null, nextAg
   await writeOpenFgaTuples({ writes, deletes });
 }
 
-// Release notes is a single platform-wide on/off switch. The announcement
-// always targets the currently deployed version, and dismissal is permanent
-// per-version, so there is no version/revision/toast/CTA config to store.
-function normalizeReleaseNotesConfig(input: unknown = {}) {
+export interface ReleaseNotesNotificationConfig {
+  override: ReleaseNotesOverride;
+  override_revision: string;
+  enabled: boolean;
+  repository_url: string | null;
+  previous_commit: string | null;
+  latest_commit: string | null;
+}
+
+function optionalTrimmedString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function releaseNotesOverrideRevision(override: ReleaseNotesOverride): string {
+  const active = override.source === 'manual'
+    ? { source: override.source, release_version: override.release_version, markdown: override.markdown, changelog_url: override.changelog_url }
+    : override.source === 'repository'
+      ? { source: override.source, release_version: override.release_version, markdown_repository: override.markdown_repository, markdown_ref: override.markdown_ref, markdown_path: override.markdown_path }
+      : { source: override.source };
+  return createHash('sha256').update(JSON.stringify(active)).digest('hex').slice(0, 24);
+}
+
+function normalizeReleaseNotesConfig(input: unknown = {}): ReleaseNotesNotificationConfig {
   const source = isRecord(input) ? input : {};
   return {
+    override: normalizeReleaseNotesOverride(source.override),
+    override_revision: releaseNotesOverrideRevision(normalizeReleaseNotesOverride(source.override)),
     enabled: source.enabled !== false,
+    repository_url: optionalTrimmedString(source.repository_url),
+    previous_commit: optionalTrimmedString(source.previous_commit),
+    latest_commit: optionalTrimmedString(source.latest_commit),
   };
+}
+
+function validateReleaseNotesConfig(config: ReleaseNotesNotificationConfig): void {
+  const rangeValues = [config.repository_url, config.previous_commit, config.latest_commit];
+  const configuredValues = rangeValues.filter(Boolean).length;
+  if (configuredValues !== 0 && configuredValues !== rangeValues.length) {
+    throw new ApiError(
+      'repository_url, previous_commit, and latest_commit must all be set or all be empty',
+      400,
+      'INCOMPLETE_RELEASE_NOTES_COMPARE',
+    );
+  }
+  if (configuredValues === 0) return;
+
+  if (!parseReleaseNotesRepository(config.repository_url as string)) {
+    throw new ApiError(
+      'release notes repository_url must be an https://github.com/<owner>/<repository> URL',
+      400,
+      'INVALID_RELEASE_NOTES_REPOSITORY',
+    );
+  }
+
+  const repository = approvedReleaseNotesRepository(config.repository_url as string);
+  if (!repository) {
+    throw new ApiError(
+      'Choose a release notes repository approved by the deployment configuration',
+      400,
+      'RELEASE_NOTES_REPOSITORY_NOT_ALLOWED',
+    );
+  }
+  config.repository_url = repository;
+
+  if (!isValidReleaseNotesRef(config.previous_commit as string)) {
+    throw new ApiError(
+      'release notes previous_commit must be a valid Git ref',
+      400,
+      'INVALID_RELEASE_NOTES_PREVIOUS_COMMIT',
+    );
+  }
+  if (!isValidReleaseNotesRef(config.latest_commit as string)) {
+    throw new ApiError(
+      'release notes latest_commit must be a valid Git ref',
+      400,
+      'INVALID_RELEASE_NOTES_LATEST_COMMIT',
+    );
+  }
 }
 
 export const GET = withErrorHandler(async (request: NextRequest) => {
@@ -249,6 +336,8 @@ async function getPlatformConfig(request: NextRequest) {
     const victoropsEnvFallback = process.env.SLACK_INTEGRATION_VICTOROPS_AGENT_ID || null;
     const ragIngestorLimits = normalizeRagIngestorLimits(doc?.rag_ingestor_limits);
     const platformLlm = normalizePlatformLlm(doc?.platform_llm);
+    const seasonalTheme = readSeasonalTheme(doc?.seasonal_theme);
+
 
     return NextResponse.json({
       success: true,
@@ -261,14 +350,23 @@ async function getPlatformConfig(request: NextRequest) {
           : (scheduleEditorEnvFallback ? 'env' : 'fallback'),
         platform_llm: platformLlm,
         platform_llm_source: platformLlm ? 'db' : 'fallback',
+        platform_helper_available: Boolean(platformMcpOrigin()),
+        platform_helper_enabled: platformHelperEnabled(doc?.platform_helper_enabled),
+        platform_helper_retention_days: normalizePlatformHelperRetentionDays(doc?.platform_helper_retention_days),
+        platform_mcp_external_available: Boolean(platformMcpOAuth()),
         slack_victorops_escalation_agent_id: victoropsAgentId ?? victoropsEnvFallback,
         slack_victorops_escalation_agent_source: victoropsAgentId ? 'db' : (victoropsEnvFallback ? 'env' : 'fallback'),
         release_notes: normalizeReleaseNotesConfig(doc?.release_notes),
+        seasonal_theme: seasonalTheme,
+        seasonal_theme_default_on: seasonalTheme === "holidays" && doc?.seasonal_theme_default_on === true,
+        seasonal_snow_style: readSeasonalSnowStyle(doc?.seasonal_snow_style),
+        caipe_tour: { enabled: isCaipeTourEnabled(doc?.caipe_tour?.enabled), enabled_tours: normalizeEnabledTours(doc?.caipe_tour?.enabled_tours) },
+        release_notes_allowed_repositories: getReleaseNotesAllowedRepositories(),
         slack_discovery_cache_ttl_minutes: slackDiscoveryTtlMinutes,
         webex_discovery_cache_ttl_minutes: webexDiscoveryTtlMinutes,
-        // Default (no config saved yet) is "disable all" — operators opt in
-        // per provider rather than every built-in showing up unconfigured.
-        remote_mcp_catalog: normalizeRemoteMCPCatalog(doc?.remote_mcp_catalog, []),
+        // Default (no config saved yet) is "enable all" so built-in providers
+        // appear in the Add Server catalog without requiring admin setup.
+        remote_mcp_catalog: normalizeRemoteMCPCatalog(doc?.remote_mcp_catalog),
         rag_default_search_team_slug:
           ragIngestorLimits.shared.max_search_teams > 0
             ? normalizeRagDefaultSearchTeamSlug(doc?.rag_default_search_team_slug)
@@ -294,6 +392,7 @@ export const PATCH = withErrorHandler(async (request: NextRequest) => {
       updated_at: new Date(),
       updated_by: user.email,
     };
+    let releaseNotesUpdate: Partial<ReleaseNotesNotificationConfig> | undefined;
 
     const hasDefaultAgentUpdate = Object.prototype.hasOwnProperty.call(body, 'default_agent_id');
     const nextDefaultAgentId = hasDefaultAgentUpdate ? normalizePlatformDefaultAgentId(body.default_agent_id) : null;
@@ -318,6 +417,24 @@ export const PATCH = withErrorHandler(async (request: NextRequest) => {
       : null;
     if (hasPlatformLlmUpdate) update.platform_llm = nextPlatformLlm;
 
+    if (Object.prototype.hasOwnProperty.call(body, 'platform_helper_enabled')) {
+      if (typeof body.platform_helper_enabled !== 'boolean') {
+        throw new ApiError('platform_helper_enabled must be a boolean', 400, 'INVALID_PLATFORM_HELPER_SETTING');
+      }
+      if (body.platform_helper_enabled && !platformMcpOrigin()) {
+        throw new ApiError('Enable Platform MCP in the deployment configuration first.', 409, 'PLATFORM_MCP_UNAVAILABLE');
+      }
+      update.platform_helper_enabled = body.platform_helper_enabled;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(body, 'platform_helper_retention_days')) {
+      const days = body.platform_helper_retention_days;
+      if (!isPlatformHelperRetentionDays(days)) {
+        throw new ApiError('Enter a positive whole number of days.', 400, 'INVALID_PLATFORM_HELPER_SETTING');
+      }
+      update.platform_helper_retention_days = days;
+    }
+
     // Slack VictorOps escalation agent (Admin → Integrations → Slack →
     // Advanced). Unlike the platform default this does NOT grant any user
     // access — it is only the agent the Slack bot queries for on-call
@@ -328,8 +445,75 @@ export const PATCH = withErrorHandler(async (request: NextRequest) => {
       : null;
     if (hasVictoropsUpdate) update.slack_victorops_escalation_agent_id = nextVictoropsAgentId;
 
-    if (body.release_notes) {
-      update.release_notes = normalizeReleaseNotesConfig(body.release_notes);
+    if (Object.prototype.hasOwnProperty.call(body, 'release_notes')) {
+      if (!isRecord(body.release_notes)) throw new ApiError('release_notes must be an object', 400);
+      const input = body.release_notes;
+      releaseNotesUpdate = {};
+      if (Object.prototype.hasOwnProperty.call(input, 'enabled')) {
+        if (typeof input.enabled !== 'boolean') throw new ApiError('release_notes.enabled must be a boolean', 400);
+        releaseNotesUpdate.enabled = input.enabled;
+      }
+      const rangeKeys = ['repository_url', 'previous_commit', 'latest_commit'] as const;
+      if (rangeKeys.some((key) => Object.prototype.hasOwnProperty.call(input, key))) {
+        if (rangeKeys.some((key) => input[key] !== null && typeof input[key] !== 'string')) {
+          throw new ApiError('Set all compare fields to strings or null', 400, 'INCOMPLETE_RELEASE_NOTES_COMPARE');
+        }
+        const config = normalizeReleaseNotesConfig(input);
+        validateReleaseNotesConfig(config);
+        for (const key of rangeKeys) releaseNotesUpdate[key] = config[key];
+      }
+      if (Object.prototype.hasOwnProperty.call(input, 'override')) {
+        if (!isRecord(input.override) || !['automatic', 'manual', 'repository'].includes(input.override.source as string) ||
+            Object.entries(input.override).some(([key, value]) => key !== 'source' && typeof value !== 'string')) {
+          throw new ApiError('Invalid release notes override fields', 400);
+        }
+        const override = normalizeReleaseNotesOverride(input.override);
+        const error = validateReleaseNotesOverride(override);
+        if (error) throw new ApiError(error, 400);
+        if (override.source === 'repository') {
+          const repository = approvedReleaseNotesRepository(override.markdown_repository);
+          if (!repository) throw new ApiError('Choose an approved release notes repository', 400);
+          override.markdown_repository = repository;
+        }
+        releaseNotesUpdate.override = override;
+      }
+      // Independent toggle/range writes cannot overwrite each other's values.
+      for (const [key, value] of Object.entries(releaseNotesUpdate)) {
+        update[`release_notes.${key}`] = value;
+      }
+    }
+
+    if ('seasonal_theme' in body) {
+      if (!isSeasonalTheme(body.seasonal_theme)) throw new ApiError('Unknown seasonal theme', 400);
+      update.seasonal_theme = body.seasonal_theme;
+    }
+    if ('seasonal_theme_default_on' in body) {
+      if (typeof body.seasonal_theme_default_on !== 'boolean') {
+        throw new ApiError('seasonal_theme_default_on must be a boolean', 400);
+      }
+      update.seasonal_theme_default_on = body.seasonal_theme_default_on;
+    }
+    if (Object.prototype.hasOwnProperty.call(body, 'seasonal_snow_style')) {
+      if (!isSeasonalSnowStyle(body.seasonal_snow_style)) throw new ApiError('Unknown seasonal snow style', 400);
+      update.seasonal_snow_style = body.seasonal_snow_style;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(body, 'caipe_tour')) {
+      if (!isRecord(body.caipe_tour)) throw new ApiError('caipe_tour must be an object', 400);
+      const hasEnabled = Object.prototype.hasOwnProperty.call(body.caipe_tour, 'enabled');
+      const hasSelection = Object.prototype.hasOwnProperty.call(body.caipe_tour, 'enabled_tours');
+      if (!hasEnabled && !hasSelection) throw new ApiError('Provide enabled or enabled_tours', 400, 'INVALID_TOUR_POLICY');
+      if (hasEnabled) {
+        if (typeof body.caipe_tour.enabled !== 'boolean') throw new ApiError('enabled must be a boolean', 400, 'INVALID_TOUR_POLICY');
+        update['caipe_tour.enabled'] = body.caipe_tour.enabled;
+      }
+      if (hasSelection) {
+        try {
+          update['caipe_tour.enabled_tours'] = normalizeEnabledTours(body.caipe_tour.enabled_tours, true);
+        } catch (error) {
+          throw new ApiError(error instanceof Error ? error.message : 'Invalid tour selection', 400, 'INVALID_TOUR_POLICY');
+        }
+      }
     }
 
     // Slack and Webex discovery caches are configured independently.
@@ -486,7 +670,21 @@ export const PATCH = withErrorHandler(async (request: NextRequest) => {
         ...(Object.prototype.hasOwnProperty.call(update, 'slack_victorops_escalation_agent_id')
           ? { slack_victorops_escalation_agent_id: update.slack_victorops_escalation_agent_id }
           : {}),
-        ...(update.release_notes ? { release_notes: update.release_notes } : {}),
+        ...('seasonal_theme' in update ? { seasonal_theme: update.seasonal_theme } : {}),
+        ...('seasonal_theme_default_on' in update ? { seasonal_theme_default_on: update.seasonal_theme_default_on } : {}),
+        ...('seasonal_snow_style' in update ? { seasonal_snow_style: update.seasonal_snow_style } : {}),
+        ...(Object.prototype.hasOwnProperty.call(update, 'platform_helper_enabled')
+          ? { platform_helper_enabled: platformHelperEnabled(update.platform_helper_enabled) }
+          : {}),
+        ...(Object.prototype.hasOwnProperty.call(update, 'platform_helper_retention_days')
+          ? { platform_helper_retention_days: update.platform_helper_retention_days }
+          : {}),
+        ...((Object.prototype.hasOwnProperty.call(update, 'caipe_tour.enabled') || Object.prototype.hasOwnProperty.call(update, 'caipe_tour.enabled_tours'))
+          ? { caipe_tour: {
+              ...(Object.prototype.hasOwnProperty.call(update, 'caipe_tour.enabled') ? { enabled: update['caipe_tour.enabled'] } : {}),
+              ...(Object.prototype.hasOwnProperty.call(update, 'caipe_tour.enabled_tours') ? { enabled_tours: update['caipe_tour.enabled_tours'] } : {}),
+            } } : {}),
+        ...(releaseNotesUpdate ? { release_notes: { ...releaseNotesUpdate, ...(releaseNotesUpdate.override ? { override_revision: releaseNotesOverrideRevision(releaseNotesUpdate.override) } : {}) } } : {}),
         ...(Object.prototype.hasOwnProperty.call(update, 'slack_discovery_cache_ttl_minutes')
           ? { slack_discovery_cache_ttl_minutes: update.slack_discovery_cache_ttl_minutes }
           : {}),

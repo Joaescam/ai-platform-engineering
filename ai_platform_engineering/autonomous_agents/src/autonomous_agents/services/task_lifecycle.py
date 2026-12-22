@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 
 from autonomous_agents.config import get_settings
 from autonomous_agents.models import (
@@ -35,12 +36,13 @@ from autonomous_agents.models import (
 )
 from autonomous_agents.services.dynamic_agents_client import preflight_dynamic_agent
 from autonomous_agents.services.mongo import (
+    TaskConflictError,
     TaskNotFoundError,
     TaskStore,
 )
+from autonomous_agents.services.schedule_triggers import build_trigger, new_cursor
 from autonomous_agents.services.schedule_validation import validate_trigger_frequency
 from autonomous_agents.services.scheduler import (
-    get_scheduler,
     register_scheduler_task,
     unregister_scheduler_task,
 )
@@ -104,6 +106,10 @@ def validate_task_for_runtime(task: TaskDefinition) -> None:
     This is intentionally side-effect free so update routes can reject malformed
     trigger edits before replacing the stored task definition.
     """
+    # Paused tasks still need a valid cron expression so one-off execution and
+    # later activation do not leave an invalid saved recurring definition.
+    if isinstance(task.trigger, CronTrigger):
+        build_trigger(task)
     if not task.enabled:
         return
     if isinstance(task.trigger, (CronTrigger, IntervalTrigger)):
@@ -111,6 +117,9 @@ def validate_task_for_runtime(task: TaskDefinition) -> None:
             task.trigger,
             get_settings().minimum_schedule_interval_seconds,
         )
+        cursor = new_cursor(task, datetime.now(timezone.utc))
+        if cursor is None or cursor["due_at"] is None:
+            raise ValueError("Schedule does not produce any run times")
 
 
 def detach_task_from_runtime(task_id: str) -> None:
@@ -127,7 +136,7 @@ def detach_task_from_runtime(task_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Pre-flight orchestration (spec #099, FR-001..005)
+# Pre-flight orchestration
 # ---------------------------------------------------------------------------
 
 def ack_relevant_changed(old: TaskDefinition | None, new: TaskDefinition) -> bool:
@@ -180,22 +189,23 @@ async def _run_preflight_and_persist(task_id: str) -> None:
         logger.exception("[%s] Preflight raised unexpectedly", task_id)
         return
 
-    # TOCTOU defence: re-read the task after the (potentially slow)
-    # preflight call. The user may have deleted or replaced the task
-    # while we were waiting on the supervisor / dynamic-agents
-    # service. Do NOT collapse the two ``store.get`` calls into one
-    # cached read -- the race window matters.
-    refreshed = await store.get(task_id)
-    if refreshed is None:
-        return
-    # Mutating + re-saving keeps the in-memory and Mongo backends in
-    # sync; the TaskStore.update path is the same one the CRUD routes
-    # use so trigger registration is unaffected.
-    refreshed_with_ack = refreshed.model_copy(update={"last_ack": ack})
-    try:
-        await store.update(task_id, refreshed_with_ack)
-    except TaskNotFoundError:
-        # Race with delete; ignore.
+    # Re-read after preflight and after each conflicting write. Unrelated
+    # edits can keep the acknowledgement; a changed prompt or agent cannot.
+    for _ in range(3):
+        refreshed = await store.get(task_id)
+        if refreshed is None or ack_relevant_changed(task, refreshed):
+            return
+        try:
+            refreshed_with_ack = await store.update(
+                task_id, refreshed.model_copy(update={"last_ack": ack})
+            )
+        except TaskNotFoundError:
+            return
+        except TaskConflictError:
+            continue
+        break
+    else:
+        logger.warning("[%s] Preflight acknowledgement not saved after repeated concurrent edits", task_id)
         return
     logger.info(
         "[%s] Preflight ack persisted: status=%s routed_to=%s",
@@ -223,8 +233,7 @@ def schedule_preflight(task_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Chat-history publishing helpers (spec #099 FR-007 — creation_intent +
-# preflight_ack messages on the per-task chat thread)
+# Publish creation_intent and preflight_ack to the task chat thread.
 # ---------------------------------------------------------------------------
 
 async def publish_creation_intent_safely(task: TaskDefinition) -> None:
@@ -251,13 +260,12 @@ async def _safe_publish_preflight_ack(task: TaskDefinition, ack: Acknowledgement
         logger.exception("[%s] publish_preflight_ack failed", task.id)
 
 
-def next_run_iso_for(task_id: str) -> str | None:
-    """Look up the next scheduled fire time for ``task_id``.
+def next_run_iso_for(task: TaskDefinition) -> str | None:
+    """Return the persisted due time, independent of scheduler wakeups.
 
-    Returns ``None`` for webhook-only / disabled / unknown tasks so the
-    UI can render "no upcoming run" without a separate code path.
+    Mongo projects the durable cursor into the non-persisted next_run_at
+    field, so list responses need no additional per-task database query.
     """
-    job = get_scheduler().get_job(task_id)
-    if job is None or job.next_run_time is None:
+    if not task.enabled or isinstance(task.trigger, WebhookTrigger) or task.next_run_at is None:
         return None
-    return job.next_run_time.isoformat()
+    return task.next_run_at.isoformat()

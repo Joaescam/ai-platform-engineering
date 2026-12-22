@@ -114,6 +114,7 @@ helm show values oci://ghcr.io/caipe-io/charts/ai-platform-engineering --version
 | caipe-ui.config.KEYCLOAK_RESOURCE_SERVER_ID | string | `"caipe-platform"` |  |
 | caipe-ui.config.KEYCLOAK_URL | string | `""` |  |
 | caipe-ui.config.LOGO_STYLE | string | `"default"` |  |
+| caipe-ui.config.LOGO_THEMED | string | `""` |  |
 | caipe-ui.config.LOGO_URL | string | `"/logo.svg"` |  |
 | caipe-ui.config.MONGODB_DATABASE | string | `"caipe"` |  |
 | caipe-ui.config.NEXTAUTH_URL | string | `"http://localhost:3000"` |  |
@@ -201,6 +202,11 @@ helm show values oci://ghcr.io/caipe-io/charts/ai-platform-engineering --version
 | caipe-ui.volumes[1].configMap.name | string | `"skills-live-skills"` |  |
 | caipe-ui.volumes[1].configMap.optional | bool | `true` |  |
 | caipe-ui.volumes[1].name | string | `"skills-live-skills"` |  |
+| caipeDatabase.backend | string | `"mongodb"` | Shared URI backend: mongodb or documentdb (AWS DocumentDB). See docs/docs/installation/persistence.md. |
+| caipeDatabase.documentdb.host | string | `""` | DocumentDB hostname used by UI health checks. |
+| caipeDatabase.documentdb.remoteKey | string | `""` | Secret-store key containing the DocumentDB MONGODB_URI property. |
+| caipeDatabase.manageExternalSecret | bool | `false` | Let the parent chart manage the shared UI database ExternalSecret. |
+| caipeDatabase.secretName | string | `""` | Target Secret name; must match caipe-ui.existingSecret. |
 | dynamic-agents.agentContext.existingSecret.key | string | `"CAIPE_AGENT_CONTEXT_HMAC_SECRET"` |  |
 | dynamic-agents.agentContext.existingSecret.name | string | `""` |  |
 | dynamic-agents.config.AGENT_GATEWAY_MCP_SERVER_IDS | string | `"all"` |  |
@@ -269,7 +275,7 @@ helm show values oci://ghcr.io/caipe-io/charts/ai-platform-engineering --version
 | global.agentgateway.static.jwtAuth.issuer | string | `""` |  |
 | global.agentgateway.static.jwtAuth.jwksUrl | string | `""` |  |
 | global.createLlmSecret | bool | `false` |  |
-| global.externalSecrets.apiVersion | string | `"v1beta1"` |  |
+| global.externalSecrets.apiVersion | string | `""` | ExternalSecret API version: v1 or v1beta1. Empty uses global.llmSecrets.externalSecrets.apiVersion, then v1beta1. A nonempty value takes precedence over the legacy setting. |
 | global.externalSecrets.enabled | bool | `false` |  |
 | global.image | object | `{"tag":""}` | Global image tag override. When set, overrides the default appVersion-based image tag for ALL subcharts (MCP servers, dynamic agents, UI, etc.) in a single place. Individual subchart `image.tag` values still take highest precedence. |
 | global.llmSecrets.create | bool | `false` |  |
@@ -326,7 +332,7 @@ helm show values oci://ghcr.io/caipe-io/charts/ai-platform-engineering --version
 | keycloak.idp.secretRef | string | `""` |  |
 | keycloak.image.pullPolicy | string | `"IfNotPresent"` |  |
 | keycloak.image.repository | string | `"quay.io/keycloak/keycloak"` |  |
-| keycloak.image.tag | string | `"26.3"` |  |
+| keycloak.image.tag | string | `"26.8.2"` |  |
 | keycloak.platformClient.secretRef | string | `"caipe-platform-secret"` |  |
 | keycloak.realm.name | string | `"caipe"` |  |
 | keycloak.realm.sslRequired | string | `"external"` |  |
@@ -396,16 +402,16 @@ helm show values oci://ghcr.io/caipe-io/charts/ai-platform-engineering --version
 | mcp-argocd.mcp.mode | string | `"http"` |  |
 | mcp-argocd.mcp.port | int | `8000` |  |
 | mcp-argocd.nameOverride | string | `"mcp-argocd"` |  |
-| mcp-aws.env.RESTRICT_KUBECTL_ATTACH | string | `"false"` | Block kubectl attach (attach to a running process inside a pod). Defaults to false (off). |
-| mcp-aws.env.RESTRICT_KUBECTL_CP | string | `"false"` | Block kubectl cp (copy files out of pods). Defaults to false (off). |
-| mcp-aws.env.RESTRICT_KUBECTL_EXEC | string | `"false"` | Block kubectl exec (shell access inside pods). Defaults to false (off); enable for stricter environments. |
-| mcp-aws.env.RESTRICT_KUBECTL_PORT_FORWARD | string | `"false"` | Block kubectl port-forward (tunnel internal services). Defaults to false (off). |
-| mcp-aws.env.RESTRICT_KUBECTL_PROXY | string | `"true"` | Block kubectl proxy, which exposes the entire Kubernetes API server. Defaults to true (on). |
-| mcp-aws.env.RESTRICT_KUBECTL_SECRETS | string | `"true"` | Block kubectl get/describe secret(s) and redact Secret data from output. Defaults to true (on). |
 | mcp-aws.image.pullPolicy | string | `"IfNotPresent"` |  |
 | mcp-aws.image.repository | string | `"ghcr.io/cnoe-io/agent-aws"` |  |
 | mcp-aws.mcp.agentgateway.enabled | bool | `false` |  |
 | mcp-aws.mcp.agentgateway.protocol | string | `"StreamableHTTP"` |  |
+| mcp-aws.mcp.env.RESTRICT_KUBECTL_ATTACH | string | `"true"` | Block kubectl attach (attach to a running process inside a pod). Defaults to true (on); set "false" to opt in. |
+| mcp-aws.mcp.env.RESTRICT_KUBECTL_CP | string | `"true"` | Block kubectl cp (copy files out of pods). Defaults to true (on); set "false" to opt in. |
+| mcp-aws.mcp.env.RESTRICT_KUBECTL_EXEC | string | `"true"` | Block kubectl exec (shell access inside pods). Defaults to true (on); set "false" to opt in. |
+| mcp-aws.mcp.env.RESTRICT_KUBECTL_PORT_FORWARD | string | `"true"` | Block kubectl port-forward (tunnel internal services). Defaults to true (on); set "false" to opt in. |
+| mcp-aws.mcp.env.RESTRICT_KUBECTL_PROXY | string | `"true"` | Block kubectl proxy, which exposes the entire Kubernetes API server. Defaults to true (on). |
+| mcp-aws.mcp.env.RESTRICT_KUBECTL_SECRETS | string | `"true"` | Block kubectl get/describe secret(s) and redact Secret data from output. Defaults to true (on). |
 | mcp-aws.mcp.image.pullPolicy | string | `"IfNotPresent"` |  |
 | mcp-aws.mcp.image.repository | string | `"ghcr.io/caipe-io/mcp-aws"` |  |
 | mcp-aws.mcp.image.tag | string | `""` |  |
@@ -504,6 +510,20 @@ helm show values oci://ghcr.io/caipe-io/charts/ai-platform-engineering --version
 | mcp-pagerduty.mcp.mode | string | `"http"` |  |
 | mcp-pagerduty.mcp.port | int | `8000` |  |
 | mcp-pagerduty.nameOverride | string | `"mcp-pagerduty"` |  |
+| mcp-sharepoint.mcp.agentgateway.enabled | bool | `true` |  |
+| mcp-sharepoint.mcp.agentgateway.id | string | `"sharepoint"` |  |
+| mcp-sharepoint.mcp.agentgateway.pathPrefix | string | `"/mcp/sharepoint"` |  |
+| mcp-sharepoint.mcp.agentgateway.protocol | string | `"StreamableHTTP"` |  |
+| mcp-sharepoint.mcp.env.MCP_AUTH_MODE | string | `"none"` |  |
+| mcp-sharepoint.mcp.image.pullPolicy | string | `"IfNotPresent"` |  |
+| mcp-sharepoint.mcp.image.repository | string | `"ghcr.io/caipe-io/mcp-sharepoint"` |  |
+| mcp-sharepoint.mcp.image.tag | string | `""` |  |
+| mcp-sharepoint.mcp.mode | string | `"http"` |  |
+| mcp-sharepoint.mcp.port | int | `8000` |  |
+| mcp-sharepoint.mcpSecrets.create | bool | `false` |  |
+| mcp-sharepoint.mcpSecrets.requiresSecret | bool | `true` |  |
+| mcp-sharepoint.mcpSecrets.secretName | string | `"mcp-sharepoint-secret"` |  |
+| mcp-sharepoint.nameOverride | string | `"mcp-sharepoint"` |  |
 | mcp-slack.image.pullPolicy | string | `"IfNotPresent"` |  |
 | mcp-slack.image.repository | string | `"ghcr.io/cnoe-io/agent-slack"` |  |
 | mcp-slack.mcp.agentgateway.enabled | bool | `false` |  |
@@ -716,6 +736,7 @@ helm show values oci://ghcr.io/caipe-io/charts/ai-platform-engineering --version
 | tags.mcp-komodor | bool | `false` |  |
 | tags.mcp-netutils | bool | `false` |  |
 | tags.mcp-pagerduty | bool | `false` |  |
+| tags.mcp-sharepoint | bool | `false` |  |
 | tags.mcp-slack | bool | `false` |  |
 | tags.mcp-splunk | bool | `false` |  |
 | tags.mcp-victorops | bool | `false` |  |
@@ -773,6 +794,7 @@ helm show values oci://ghcr.io/caipe-io/charts/ai-platform-engineering --version
 | mcp-jira (mcp-server) | `1.1.1` | tags: mcp-jira, complete |
 | mcp-komodor (mcp-server) | `1.1.1` | tags: mcp-komodor, complete |
 | mcp-pagerduty (mcp-server) | `1.1.1` | tags: mcp-pagerduty, complete |
+| mcp-sharepoint (mcp-server) | `1.1.1` | tags: mcp-sharepoint |
 | mcp-slack (mcp-server) | `1.1.1` | tags: mcp-slack, complete |
 | mcp-splunk (mcp-server) | `1.1.1` | tags: mcp-splunk, complete |
 | mcp-victorops (mcp-server) | `1.1.1` | tags: mcp-victorops |

@@ -3,16 +3,28 @@
  * Tests OIDC configuration, token refresh, and group authorization
  */
 
-// Mock the token store so tests don't require a MongoDB/ESM environment.
-// Provides a simple in-memory Map that behaves identically to the real L1 path.
+// Callback tests use a shared-record double; isolated replica races are covered
+// with the real store in auth-token-store.test.ts.
 const _mockTokenStore = new Map<string, import('../auth-token-store').StoredTokens>()
-jest.mock('../auth-token-store', () => ({
-  getStoredTokens: jest.fn(async (sub: string | undefined) => _mockTokenStore.get(sub ?? '') ?? undefined),
-  storeTokens: jest.fn(async (sub: string | undefined, tokens: import('../auth-token-store').StoredTokens) => {
-    if (sub) _mockTokenStore.set(sub, tokens)
-  }),
-  resetTokenStore: jest.fn(() => { _mockTokenStore.clear() }),
-}))
+jest.mock('../auth-token-store', () => {
+  class SessionExpiredError extends Error {}
+  return {
+    SESSION_FORMAT: 2, SESSION_MAX_AGE: 86400,
+    SessionExpiredError,
+    RefreshRejectedError: class extends SessionExpiredError {},
+    SessionUnavailableError: class extends Error {},
+    RefreshRetryableError: class extends Error {},
+    createSession: jest.fn(async (_sub: string, tokens: import('../auth-token-store').StoredTokens) => {
+      _mockTokenStore.set('test-session', tokens)
+      return { ...tokens, sessionId: 'test-session', sessionVersion: 1 }
+    }),
+    getStoredSession: jest.fn(async (id: string) => ({ ..._mockTokenStore.get(id), sessionId: id, sessionVersion: 1 })),
+    refreshSession: jest.fn(async (id: string, _sub: string, _version: number, exchange: (t: import('../auth-token-store').StoredTokens) => Promise<import('../auth-token-store').StoredTokens>) => ({
+      ...await exchange(_mockTokenStore.get(id)!), sessionId: id, sessionVersion: 2,
+    })),
+    revokeSession: jest.fn(),
+  }
+})
 
 // Mock jose so we can control decodeJwt in group re-evaluation tests
 jest.mock('jose', () => ({
@@ -24,22 +36,37 @@ jest.mock('next-auth/jwt', () => ({
   decode: jest.fn(async () => ({})),
 }))
 
+const mockBackfillMissingUserNamesFromClaims = jest.fn()
+jest.mock('@/lib/rbac/keycloak-admin', () => ({
+  backfillMissingUserNamesFromClaims: (...args: unknown[]) => mockBackfillMissingUserNamesFromClaims(...args),
+}))
+
 const mockReconcileOidcClaimGroupsForUser = jest.fn()
 jest.mock('@/lib/rbac/oidc-claim-reconciler', () => ({
   reconcileOidcClaimGroupsForUser: (...args: unknown[]) => mockReconcileOidcClaimGroupsForUser(...args),
+}))
+
+const mockReconcileLoginOpenFgaAccess = jest.fn()
+jest.mock('@/lib/rbac/login-openfga-bootstrap', () => ({
+  reconcileLoginOpenFgaAccess: (...args: unknown[]) => mockReconcileLoginOpenFgaAccess(...args),
 }))
 
 import {
   isAdminUser,
   canViewAdminDashboard,
   authOptions,
-  _resetInflightRefreshes,
   _resetServerTokenStore,
   extractGroups,
   cacheOidcClaimGroups,
   getCachedOidcClaimGroups,
   resolveLoginProviderId,
 } from '../auth-config'
+
+async function runJwt(params: { token: import('next-auth/jwt').JWT; [key: string]: unknown }) {
+  const token = { sub: 'test-user', sessionId: 'test-session', sessionVersion: 1, ...params.token }
+  _mockTokenStore.set(token.sessionId, token as import('../auth-token-store').StoredTokens)
+  return (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<import('next-auth/jwt').JWT>)({ ...params, token })
+}
 
 function withRequiredGroup<T>(requiredGroup: string | undefined, cb: (mod: typeof import('../auth-config')) => T): T {
   const previous = process.env.OIDC_REQUIRED_GROUP
@@ -119,6 +146,8 @@ function makeRefreshFetchMock(opts: {
 describe('auth-config', () => {
   beforeEach(() => {
     mockReconcileOidcClaimGroupsForUser.mockReset()
+    mockReconcileLoginOpenFgaAccess.mockReset()
+    mockReconcileLoginOpenFgaAccess.mockResolvedValue({ status: 'completed', tuple_write_count: 0 })
     _resetServerTokenStore()
   })
 
@@ -137,7 +166,6 @@ describe('auth-config', () => {
       const groups = ['caipe-users', 'other-group']
       expect(withRequiredGroup('caipe-users', ({ hasRequiredGroup }) => hasRequiredGroup(groups))).toBe(true)
     })
-
 
     it('should return false when user does not have required group', () => {
       const groups = ['other-group', 'another-group']
@@ -195,47 +223,11 @@ describe('auth-config', () => {
     })
   })
 
-  describe('Token refresh configuration', () => {
+  describe('Token refresh and OIDC scopes', () => {
     const originalEnv = process.env
 
     beforeEach(() => {
-      // Note: jest.resetModules() deliberately omitted here.
-      // Each test uses jest.isolateModules() to get an isolated module load.
-      // Calling jest.resetModules() here would invalidate the top-level
-      // jose mock reference captured by the already-loaded authOptions module.
-      process.env = { ...originalEnv }
-    })
-
-    afterAll(() => {
-      process.env = originalEnv
-    })
-
-    it('ENABLE_REFRESH_TOKEN defaults to true', () => {
-      delete process.env.OIDC_ENABLE_REFRESH_TOKEN
-
-      jest.isolateModules(() => {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { ENABLE_REFRESH_TOKEN } = require('../auth-config')
-        expect(ENABLE_REFRESH_TOKEN).toBe(true)
-      })
-    })
-
-    it('ENABLE_REFRESH_TOKEN is false when OIDC_ENABLE_REFRESH_TOKEN=false', () => {
-      process.env.OIDC_ENABLE_REFRESH_TOKEN = 'false'
-
-      jest.isolateModules(() => {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { ENABLE_REFRESH_TOKEN } = require('../auth-config')
-        expect(ENABLE_REFRESH_TOKEN).toBe(false)
-      })
-    })
-  })
-
-  describe('OIDC Scope Configuration', () => {
-    const originalEnv = process.env
-
-    beforeEach(() => {
-      // See note in 'Token refresh configuration' — jest.resetModules() omitted intentionally.
+      // isolateModules preserves the jose mock captured by authOptions.
       process.env = { ...originalEnv }
     })
 
@@ -294,6 +286,44 @@ describe('auth-config', () => {
         expect(scope).toContain('email')
         expect(scope).toContain('profile')
         expect(scope).toContain('groups')
+      })
+    })
+  })
+
+  describe('split OIDC endpoints', () => {
+    const originalEnv = process.env
+
+    beforeEach(() => {
+      process.env = { ...originalEnv }
+    })
+
+    afterAll(() => {
+      process.env = originalEnv
+    })
+
+    it('uses the browser issuer for authorization and the server issuer for token/profile calls', () => {
+      process.env.OIDC_ISSUER = 'http://localhost:7080/realms/caipe'
+      process.env.OIDC_DISCOVERY_URL = 'http://caipe-keycloak:8080/realms/caipe'
+
+      jest.isolateModules(() => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { authOptions } = require('../auth-config')
+        const provider = authOptions.providers[0]
+
+        expect(provider.authorization.url).toBe(
+          'http://localhost:7080/realms/caipe/protocol/openid-connect/auth',
+        )
+        expect(provider.issuer).toBe('http://localhost:7080/realms/caipe')
+        expect(provider.wellKnown).toBeUndefined()
+        expect(provider.jwks_endpoint).toBe(
+          'http://caipe-keycloak:8080/realms/caipe/protocol/openid-connect/certs',
+        )
+        expect(provider.token).toEqual({
+          url: 'http://caipe-keycloak:8080/realms/caipe/protocol/openid-connect/token',
+        })
+        expect(provider.userinfo).toEqual({
+          url: 'http://caipe-keycloak:8080/realms/caipe/protocol/openid-connect/userinfo',
+        })
       })
     })
   })
@@ -399,7 +429,7 @@ describe('auth-config', () => {
     it('should store all tokens on initial sign-in', async () => {
       const now = Math.floor(Date.now() / 1000)
 
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      const result = await runJwt({
         token: {},
         account: {
           access_token: 'at',
@@ -428,7 +458,7 @@ describe('auth-config', () => {
       const result = await withRequiredGroup('caipe-users', async ({ authOptions }) => (
         authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>
       )({
-        token: {},
+        token: { sub: 'test-user' },
         account: {
           access_token: 'at',
           id_token: 'idt',
@@ -449,7 +479,7 @@ describe('auth-config', () => {
       const result = await withRequiredGroup('', async ({ authOptions }) => (
         authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>
       )({
-        token: {},
+        token: { sub: 'test-user' },
         account: {
           access_token: 'at',
           id_token: 'idt',
@@ -469,7 +499,7 @@ describe('auth-config', () => {
     it('reconciles login claim groups by default without storing them in the session token', async () => {
       delete process.env.IDENTITY_SYNC_LOGIN_CLAIMS_ENABLED
       delete process.env.IDENTITY_SYNC_OIDC_CLAIM_PROVIDER_ID
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      const result = await runJwt({
         token: {},
         account: {
           access_token: 'at',
@@ -502,7 +532,7 @@ describe('auth-config', () => {
     it('skips login claim reconciliation when explicitly disabled', async () => {
       process.env.IDENTITY_SYNC_LOGIN_CLAIMS_ENABLED = 'false'
       try {
-        await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+        await runJwt({
           token: {},
           account: {
             access_token: 'at',
@@ -527,7 +557,7 @@ describe('auth-config', () => {
     it('forwards allowTeamCreation=true when IDENTITY_SYNC_LOGIN_AUTO_CREATE_TEAMS is set', async () => {
       process.env.IDENTITY_SYNC_LOGIN_AUTO_CREATE_TEAMS = 'true'
       try {
-        await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+        await runJwt({
           token: {},
           account: {
             access_token: 'at',
@@ -555,7 +585,7 @@ describe('auth-config', () => {
     it('treats any non-"true" IDENTITY_SYNC_LOGIN_AUTO_CREATE_TEAMS value as false (strict opt-in)', async () => {
       process.env.IDENTITY_SYNC_LOGIN_AUTO_CREATE_TEAMS = '1'
       try {
-        await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+        await runJwt({
           token: {},
           account: {
             access_token: 'at',
@@ -583,7 +613,7 @@ describe('auth-config', () => {
     it('should NOT refresh token when expiry is more than 5 minutes away', async () => {
       const now = Math.floor(Date.now() / 1000)
 
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      const result = await runJwt({
         token: {
           accessToken: 'old-at',
           refreshToken: 'rt',
@@ -599,7 +629,7 @@ describe('auth-config', () => {
     it('should attempt token refresh when within 5 minutes of expiry', async () => {
       const now = Math.floor(Date.now() / 1000)
 
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      const result = await runJwt({
         token: {
           accessToken: 'old-at',
           idToken: 'old-idt',
@@ -617,7 +647,7 @@ describe('auth-config', () => {
     it('refreshes stale access tokens when a refresh token is still available', async () => {
       const now = Math.floor(Date.now() / 1000)
 
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      const result = await runJwt({
         token: {
           accessToken: 'at',
           refreshToken: 'rt',
@@ -634,20 +664,20 @@ describe('auth-config', () => {
     it('should skip refresh attempt when token already has an error', async () => {
       const now = Math.floor(Date.now() / 1000)
 
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      const result = await runJwt({
         token: {
           accessToken: 'at',
           refreshToken: 'rt',
           expiresAt: now + 60,
-          error: 'RefreshTokenExpired',
+          error: 'SessionExpired',
         },
       })
 
-      expect(result.error).toBe('RefreshTokenExpired')
+      expect(result.error).toBe('SessionExpired')
       expect(fetchSpy).not.toHaveBeenCalled()
     })
 
-    it('should return RefreshTokenExpired when token exchange returns non-JSON', async () => {
+    it('reports unavailability for an ambiguous non-JSON exchange', async () => {
       fetchSpy.mockRestore()
       fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(
         makeRefreshFetchMock({ nonJsonResponse: true }),
@@ -655,7 +685,7 @@ describe('auth-config', () => {
 
       const now = Math.floor(Date.now() / 1000)
 
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      const result = await runJwt({
         token: {
           accessToken: 'at',
           refreshToken: 'rt',
@@ -663,7 +693,7 @@ describe('auth-config', () => {
         },
       })
 
-      expect(result.error).toBe('RefreshTokenExpired')
+      expect(result.error).toBe('SessionUnavailable')
     })
 
     it('should return RefreshTokenExpired when token exchange fails', async () => {
@@ -676,7 +706,7 @@ describe('auth-config', () => {
 
       // Access token already expired (-10s): if refresh token also gives invalid_grant
       // this is a real failure (not a concurrent race), so the user must re-authenticate.
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      const result = await runJwt({
         token: {
           accessToken: 'at',
           refreshToken: 'rt',
@@ -684,7 +714,7 @@ describe('auth-config', () => {
         },
       })
 
-      expect(result.error).toBe('RefreshTokenExpired')
+      expect(result.error).toBe('SessionExpired')
     })
 
     it('should fall back to Keycloak-style token endpoint when OIDC discovery fails', async () => {
@@ -696,7 +726,7 @@ describe('auth-config', () => {
       const now = Math.floor(Date.now() / 1000)
 
       // Should still attempt the refresh using Keycloak fallback path
-      await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      await runJwt({
         token: {
           accessToken: 'at',
           refreshToken: 'rt',
@@ -718,7 +748,7 @@ describe('auth-config', () => {
 
       const now = Math.floor(Date.now() / 1000)
 
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      const result = await runJwt({
         token: {
           accessToken: 'at',
           refreshToken: 'original-rt',
@@ -766,7 +796,7 @@ describe('auth-config', () => {
         groups: ['caipe-users'],
       })
 
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      const result = await runJwt({
         token: {
           accessToken: 'at',
           idToken: 'old-idt',
@@ -790,12 +820,46 @@ describe('auth-config', () => {
       // in beforeEach arrive too late. Role promotion is covered in isAdminUser unit tests.
     })
 
+    it('should demote a stale admin role and reconcile durable grants from refreshed claims', async () => {
+      const now = Math.floor(Date.now() / 1000)
+
+      mockDecodeJwt.mockReturnValue({
+        sub: 'sub-former-admin',
+        email: 'former-admin@example.com',
+        groups: ['caipe-users'],
+      })
+
+      const result = await runJwt({
+        token: {
+          sub: 'sub-former-admin',
+          email: 'former-admin@example.com',
+          accessToken: 'at',
+          idToken: 'old-idt',
+          refreshToken: 'rt',
+          expiresAt: now + 60,
+          groupsCheckedAt: now - 5 * 60 * 60,
+          isAuthorized: true,
+          role: 'admin',
+        },
+      })
+
+      expect(result.role).toBe('user')
+      expect(mockReconcileLoginOpenFgaAccess).toHaveBeenCalledWith(expect.objectContaining({
+        subject: 'sub-former-admin',
+        email: 'former-admin@example.com',
+        isAuthorized: true,
+        isAdmin: false,
+        isBootstrapAdmin: false,
+        isOidcAdmin: false,
+      }))
+    })
+
     it('should NOT re-evaluate groups when less than 4 hours have passed', async () => {
       const now = Math.floor(Date.now() / 1000)
 
       mockDecodeJwt.mockReturnValue({ groups: ['caipe-users'] })
 
-      await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      await runJwt({
         token: {
           accessToken: 'at',
           idToken: 'old-idt',
@@ -823,7 +887,7 @@ describe('auth-config', () => {
 
       // Access token already expired: this is a real refresh failure (not a race),
       // so the token gets error:'RefreshTokenExpired' and group re-eval is skipped.
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      const result = await runJwt({
         token: {
           accessToken: 'at',
           idToken: 'old-idt',
@@ -837,7 +901,7 @@ describe('auth-config', () => {
 
       // Token refresh failed → shouldRecheckGroups is false → decodeJwt not called
       expect(mockDecodeJwt).not.toHaveBeenCalled()
-      expect(result.error).toBe('RefreshTokenExpired')
+      expect(result.error).toBe('SessionExpired')
     })
 
     it('should fall back gracefully when decodeJwt throws during group re-check', async () => {
@@ -849,7 +913,7 @@ describe('auth-config', () => {
 
       const consoleSpy = jest.spyOn(console, 'warn').mockImplementation()
 
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
+      const result = await runJwt({
         token: {
           accessToken: 'at',
           idToken: 'old-idt',
@@ -905,14 +969,14 @@ describe('auth-config', () => {
         token: {
           accessToken: 'at',
           idToken: 'idt',
-          error: 'RefreshTokenExpired',
+          error: 'SessionExpired',
           isAuthorized: true,
           role: 'user',
         },
       })
 
       expect(result.accessToken).toBeUndefined()
-      expect(result.error).toBe('RefreshTokenExpired')
+      expect(result.error).toBe('SessionExpired')
     })
 
     it('should mark SSO sessions invalid when the server-side access token cache is missing', async () => {
@@ -927,7 +991,7 @@ describe('auth-config', () => {
       })
 
       expect(result.accessToken).toBeUndefined()
-      expect(result.error).toBe('AccessTokenMissing')
+      expect(result.error).toBe('SessionExpired')
     })
 
     it('should propagate isAuthorized=false into the browser session', async () => {
@@ -935,6 +999,7 @@ describe('auth-config', () => {
         session: { user: { name: 'Blocked', email: 'blocked@example.com' } },
         token: {
           accessToken: 'at',
+          expiresAt: 9999999999,
           isAuthorized: false,
           role: 'user',
         },
@@ -963,7 +1028,7 @@ describe('auth-config', () => {
       const result = await (authOptions.callbacks!.session! as (...args: unknown[]) => Promise<unknown>)({
         session: { user: {} },
         token: {
-          // no role set
+          accessToken: 'at', expiresAt: 9999999999, // no role set
         },
       })
 
@@ -1253,175 +1318,54 @@ describe('auth-config', () => {
   })
 
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // Concurrent refresh race safety nets
-  // ─────────────────────────────────────────────────────────────────────────
+})
 
-  describe('Concurrent refresh race safety nets', () => {
-    const originalEnv = process.env
-    let fetchSpy: jest.SpyInstance
 
-    beforeEach(() => {
-      process.env = {
-        ...originalEnv,
-        OIDC_ISSUER: 'https://sso.example.com',
-        OIDC_CLIENT_ID: 'test-client-id',
-        OIDC_CLIENT_SECRET: 'test-client-secret',
-        OIDC_ENABLE_REFRESH_TOKEN: 'true',
-      }
-      _resetInflightRefreshes()
-    })
+describe('login profile name repair', () => {
+  beforeEach(() => mockBackfillMissingUserNamesFromClaims.mockReset())
 
-    afterEach(() => {
-      process.env = originalEnv
-      fetchSpy?.mockRestore()
-    })
-
-    it('Safety net 1: concurrent callers share one HTTP exchange', async () => {
-      // Two JWT callbacks with the same refresh token fire simultaneously.
-      // Only one fetch should happen (the in-flight dedup kicks in for the second).
-      let resolveExchange!: (v: Response) => void
-      const exchangeHeld = new Promise<Response>((res) => { resolveExchange = res })
-
-      let fetchCallCount = 0
-      fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
-        fetchCallCount++
-        const urlStr = url.toString()
-        if (urlStr.includes('.well-known')) {
-          return {
-            ok: true,
-            json: async () => ({ token_endpoint: 'https://sso.example.com/token' }),
-          } as Response
-        }
-        // Hold the exchange until we're ready
-        return exchangeHeld
-      })
-
-      const now = Math.floor(Date.now() / 1000)
-      const baseToken = {
-        accessToken: 'at',
-        idToken: 'old-idt',
-        refreshToken: 'shared-rt',
-        expiresAt: now + 60,
-      }
-
-      // Fire two concurrent calls
-      const call1 = (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({ token: { ...baseToken } })
-      const call2 = (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({ token: { ...baseToken } })
-
-      // Resolve the held exchange with a successful response
-      resolveExchange({
-        ok: true,
-        headers: { get: () => 'application/json' },
-        json: async () => ({
-          access_token: 'new-at',
-          id_token: 'new-idt',
-          refresh_token: 'new-rt',
-          expires_in: 3600,
-        }),
-      } as unknown)
-
-      const [result1, result2] = await Promise.all([call1, call2])
-
-      // Both should get new tokens
-      expect(result1.accessToken).toBe('new-at')
-      expect(result2.accessToken).toBe('new-at')
-
-      // Only 2 fetches total: 1 discovery + 1 exchange (not 2 exchanges)
-      // (The second caller joined the in-flight Promise)
-      expect(fetchCallCount).toBe(2)
-    })
-
-    it('Safety net 2: invalid_grant with valid access token keeps session (no logout)', async () => {
-      const now = Math.floor(Date.now() / 1000)
-
-      fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(makeRefreshFetchMock({
-        tokenFails: false,
-        // Override to return invalid_grant specifically
-      }))
-      // Override with invalid_grant scenario
-      fetchSpy.mockRestore()
-      fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
-        const urlStr = url.toString()
-        if (urlStr.includes('.well-known')) {
-          return {
-            ok: true,
-            json: async () => ({ token_endpoint: 'https://sso.example.com/token' }),
-          } as Response
-        }
-        // Token exchange: return invalid_grant
-        return {
-          ok: false,
-          headers: { get: () => 'application/json' },
-          json: async () => ({ error: 'invalid_grant', error_description: 'Token already used' }),
-        } as unknown
-      })
-
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
-        token: {
-          accessToken: 'still-valid-at',
-          refreshToken: 'consumed-rt',
-          expiresAt: now + 200, // access token still valid but within 5-min refresh window
-        },
-      })
-
-      // Should NOT be logged out — access token is still valid
-      expect(result.error).toBeUndefined()
-      expect(result.accessToken).toBe('still-valid-at')
-      // Should suppress further refresh attempts until token expires
-      expect(result.refreshSuppressedUntil).toBe(now + 200)
-    })
-
-    it('Safety net 3: suppressed refresh prevents further refresh attempts', async () => {
-      const now = Math.floor(Date.now() / 1000)
-
-      fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(makeRefreshFetchMock())
-
-      // Token has refreshSuppressedUntil set (from a prior graceful invalid_grant)
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
-        token: {
-          accessToken: 'still-valid-at',
-          refreshToken: 'consumed-rt',
-          expiresAt: now + 200,
-          refreshSuppressedUntil: now + 200, // suppressed until token expires
-        },
-      })
-
-      // Should return the token as-is without attempting refresh
-      expect(result.accessToken).toBe('still-valid-at')
-      expect(result.error).toBeUndefined()
-      // No fetch calls — refresh was suppressed
-      expect(fetchSpy).not.toHaveBeenCalled()
-    })
-
-    it('Safety net 2: invalid_grant with expired access token still logs out', async () => {
-      const now = Math.floor(Date.now() / 1000)
-
-      fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
-        const urlStr = url.toString()
-        if (urlStr.includes('.well-known')) {
-          return {
-            ok: true,
-            json: async () => ({ token_endpoint: 'https://sso.example.com/token' }),
-          } as Response
-        }
-        return {
-          ok: false,
-          headers: { get: () => 'application/json' },
-          json: async () => ({ error: 'invalid_grant', error_description: 'Token already used' }),
-        } as unknown
-      })
-
-      const result = await (authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>)({
-        token: {
-          accessToken: 'expired-at',
-          refreshToken: 'consumed-rt',
-          expiresAt: now - 300, // access token has already expired
-        },
-      })
-
-      // Access token is expired too — user must re-authenticate
-      expect(result.error).toBe('RefreshTokenExpired')
-    })
+  it('uses the authenticated subject and updates the session display name after repair', async () => {
+    mockBackfillMissingUserNamesFromClaims.mockResolvedValue('Test Person')
+    const profile = { sub: 'test-user', email: 'test-user@example.test', given_name: 'Test', family_name: 'Person' }
+    const token = await runJwt({ token: { name: 'test-user@example.test' }, profile })
+    expect(mockBackfillMissingUserNamesFromClaims).toHaveBeenCalledWith('test-user', profile)
+    expect(token.name).toBe('Test Person')
   })
+
+  it.each(['Error', 'TimeoutError'])('keeps sign-in successful if profile repair fails with %s', async (name) => {
+    const error = new Error('profile unavailable')
+    error.name = name
+    mockBackfillMissingUserNamesFromClaims.mockRejectedValue(error)
+    const token = await runJwt({ token: { name: 'Existing' }, profile: { sub: 'test-user', email: 'test-user@example.test' } })
+    expect(mockBackfillMissingUserNamesFromClaims).toHaveBeenCalled()
+    expect(token.name).toBe('Existing')
+    expect(token.isAuthorized).toBe(true)
+  })
+})
+
+it('repairs bootstrap-admin profiles even when group admission is false', async () => {
+  const previous = process.env.BOOTSTRAP_ADMIN_EMAILS
+  process.env.BOOTSTRAP_ADMIN_EMAILS = 'bootstrap@example.test'
+  mockBackfillMissingUserNamesFromClaims.mockReset().mockResolvedValue('Test Person')
+  try {
+    await withRequiredGroup('required-group', async ({ authOptions }) => (
+      authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>
+    )({ token: { sub: 'bootstrap-subject', sessionId: 'test-session' }, profile: {
+      sub: 'bootstrap-subject', email: 'bootstrap@example.test', given_name: 'Test', groups: [],
+    } }))
+    expect(mockBackfillMissingUserNamesFromClaims).toHaveBeenCalledWith('bootstrap-subject', expect.any(Object))
+  } finally {
+    if (previous === undefined) delete process.env.BOOTSTRAP_ADMIN_EMAILS
+    else process.env.BOOTSTRAP_ADMIN_EMAILS = previous
+  }
+})
+
+it('does not repair a profile for a denied non-bootstrap login', async () => {
+  mockBackfillMissingUserNamesFromClaims.mockReset()
+  await withRequiredGroup('required-group', async ({ authOptions }) => (
+    authOptions.callbacks!.jwt! as (...args: unknown[]) => Promise<unknown>
+  )({ token: { sub: 'denied-subject', sessionId: 'test-session' }, profile: {
+    sub: 'denied-subject', email: 'denied@example.test', given_name: 'Test', groups: [],
+  } }))
+  expect(mockBackfillMissingUserNamesFromClaims).not.toHaveBeenCalled()
 })

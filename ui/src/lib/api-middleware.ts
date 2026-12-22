@@ -1,11 +1,10 @@
 // API middleware for Next.js API routes
 // Provides authentication, error handling, and validation
 
-import { createHash } from 'crypto';
 import type { Collection, Document } from 'mongodb';
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
-import { authOptions, isBootstrapAdmin } from '@/lib/auth-config';
+import { authOptions, hasRequiredBearerGroup, isBootstrapAdmin } from '@/lib/auth-config';
 import { getConfig } from '@/lib/config';
 import { reconcileConversationOwnerIdentity } from '@/lib/conversation-owner-identity';
 import { getCollection } from '@/lib/mongodb';
@@ -17,6 +16,7 @@ import {
   validateLocalSkillsJWT,
 } from '@/lib/jwt-validation';
 import { verifyCatalogApiKey } from '@/lib/catalog-api-keys';
+import { platformMcpRequestIdentity } from '@/lib/platform-mcp/request-identity.server';
 import { ApiError } from '@/lib/api-error';
 import type { AuthFailureAction, AuthFailureReason } from '@/lib/auth-error';
 import { CredentialError } from '@/lib/credentials/errors';
@@ -152,6 +152,8 @@ type SessionAuthSession = {
   canViewAdmin?: boolean;
   isAuthorized?: boolean;
   isServiceAccount?: boolean;
+  serviceAccountClientId?: string;
+  authorizedParty?: string;
   org?: string;
   principalType?: 'oidc_user' | 'service_account' | 'catalog_api_key' | 'skills_api_key';
   /**
@@ -172,133 +174,26 @@ type SessionAuthSession = {
 };
 
 type SessionAuthPayload = {
-  user: {
-    email: string;
-    name: string;
-    role: string;
-  };
+  user: { email: string; name: string; role: string };
   session: SessionAuthSession;
 };
-
-type SessionAuthCacheEntry = SessionAuthPayload & {
-  expiresAt: number;
-};
-
-const DEFAULT_SESSION_AUTH_CACHE_TTL_MS = 10_000;
-const MAX_SESSION_AUTH_CACHE_ENTRIES = 500;
-const sessionAuthCache = new Map<string, SessionAuthCacheEntry>();
-
-function getSessionAuthCacheTtlMs(): number {
-  const raw = process.env.CAIPE_SESSION_AUTH_CACHE_TTL_MS;
-  if (!raw) {
-    return DEFAULT_SESSION_AUTH_CACHE_TTL_MS;
-  }
-
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed < 0) {
-    return DEFAULT_SESSION_AUTH_CACHE_TTL_MS;
-  }
-
-  return Math.min(parsed, 60_000);
-}
-
-function getSessionAuthCacheKey(request: NextRequest): string | null {
-  const cookie = request.headers.get('cookie')?.trim();
-  if (!cookie) {
-    return null;
-  }
-
-  return createHash('sha256').update(cookie).digest('hex');
-}
 
 function cloneSessionAuthPayload(value: SessionAuthPayload): SessionAuthPayload {
   const sessionUser = value.session.user;
   return {
     user: { ...value.user },
-    session: {
-      ...value.session,
-      user: sessionUser ? { ...sessionUser } : sessionUser,
-    },
+    session: { ...value.session, user: sessionUser ? { ...sessionUser } : sessionUser },
   };
 }
 
-// assisted-by Codex Codex-sonnet-4-6
-function readCachedSessionAuth(request: NextRequest): SessionAuthPayload | null {
-  const key = getSessionAuthCacheKey(request);
-  if (!key) {
-    return null;
-  }
+/** Authentication is resolved per request; retained for existing test callers. */
+export function clearSessionAuthCacheForTests(): void {}
 
-  const entry = sessionAuthCache.get(key);
-  if (!entry) {
-    return null;
-  }
-
-  if (entry.expiresAt <= Date.now()) {
-    sessionAuthCache.delete(key);
-    return null;
-  }
-
-  sessionAuthCache.delete(key);
-  sessionAuthCache.set(key, entry);
-  return cloneSessionAuthPayload(entry);
-}
-
-function writeCachedSessionAuth(request: NextRequest, value: SessionAuthPayload): void {
-  const ttlMs = getSessionAuthCacheTtlMs();
-  if (ttlMs === 0) {
-    return;
-  }
-
-  const key = getSessionAuthCacheKey(request);
-  if (!key) {
-    return;
-  }
-
-  while (sessionAuthCache.size >= MAX_SESSION_AUTH_CACHE_ENTRIES) {
-    const oldestKey = sessionAuthCache.keys().next().value;
-    if (!oldestKey) {
-      break;
-    }
-    sessionAuthCache.delete(oldestKey);
-  }
-
-  sessionAuthCache.set(key, {
-    ...cloneSessionAuthPayload(value),
-    expiresAt: Date.now() + ttlMs,
-  });
-}
-
-export function clearSessionAuthCacheForTests(): void {
-  sessionAuthCache.clear();
-}
-
-// Keycloak subject mapping + conversation-owner-identity reconciliation is
-// idempotent bookkeeping, not per-request state, so it doesn't need to run on
-// every call. The cookie-session path already gets this for free via
-// `sessionAuthCache` (10s TTL keyed by cookie), but the Bearer-token path
-// (service accounts: smoke tests, Slack bot, etc.) authenticates the same
-// static token on every request with no equivalent cache, so it re-ran the
-// full write path — including the `conversations.updateMany` in
-// `reconcileConversationOwnerIdentity` — on every single call. Under bursty
-// concurrent traffic from one service-account identity, that produced
-// `MongoServerError 40333 (Concurrent operations on the same resource)`.
-//
-// Dedup by keycloak sub, independent of auth path: concurrent callers for the
-// same subject join the one in-flight write instead of racing, and callers
-// within the TTL after it settles reuse the same resolved promise instead of
-// re-writing. The in-flight join mirrors `_inflightRefreshes` in
-// `auth-config.ts`, but unlike that map (which deletes its entry as soon as
-// the exchange settles) this one deliberately keeps entries around for the
-// TTL to also debounce non-concurrent repeat calls, so it needs its own
-// bound — mirrors `sessionAuthCache`'s LRU eviction above instead.
-//
-// This is a per-pod in-memory cache: it fully covers today's deployment
-// (`replicaCount: 1` in both dev and prod values), but a burst spread across
-// multiple replicas would only be deduped per-replica if that's ever raised.
+// Deduplicate identity bookkeeping, not authentication or credentials. Every
+// cookie request still resolves its authoritative session record independently.
 const KEYCLOAK_SUB_MAPPING_DEDUP_TTL_MS = 10_000;
 const MAX_KEYCLOAK_SUB_MAPPING_CACHE_ENTRIES = 500;
-const keycloakSubMappingCache = new Map<string, { promise: Promise<void>; expiresAt: number }>();
+const keycloakSubMappingCache = new Map<string, { promise: Promise<void>; expiresAt: number; role: string }>();
 
 /** Reset the Keycloak subject mapping dedup cache (for testing only). */
 export function _resetKeycloakSubMappingCacheForTests(): void {
@@ -331,7 +226,7 @@ async function persistKeycloakSubMapping(
 
   const cacheKey = `${keycloakSub}:${user.email}`;
   const cached = keycloakSubMappingCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
+  if (cached && cached.role === user.role && cached.expiresAt > Date.now()) {
     return cached.promise;
   }
 
@@ -345,6 +240,7 @@ async function persistKeycloakSubMapping(
   }
   keycloakSubMappingCache.set(cacheKey, {
     promise,
+    role: user.role,
     expiresAt: Date.now() + KEYCLOAK_SUB_MAPPING_DEDUP_TTL_MS,
   });
   return promise;
@@ -365,6 +261,7 @@ async function runKeycloakSubMappingWrites(
             $set: {
               keycloak_sub: keycloakSub,
               'metadata.keycloak_sub': keycloakSub,
+              'metadata.role': user.role === 'admin' ? 'admin' : 'user',
               updated_at: now,
             },
             $setOnInsert: {
@@ -374,7 +271,6 @@ async function runKeycloakSubMappingWrites(
               last_login: now,
               'metadata.sso_provider': 'keycloak',
               'metadata.sso_id': keycloakSub,
-              'metadata.role': user.role === 'admin' ? 'admin' : 'user',
             },
           },
           { upsert: true }
@@ -412,13 +308,19 @@ async function runKeycloakSubMappingWrites(
 export async function getAuthenticatedUser(
   request: NextRequest,
   options: GetAuthenticatedUserOptions = {}
-) {
-  const cached = readCachedSessionAuth(request);
-  if (cached) {
-    return cached;
-  }
+): Promise<SessionAuthPayload> {
+  void request;
 
   const session = await getServerSession(authOptions);
+
+  if (session?.error === 'SessionUnavailable') {
+    throw new ApiError('Sign-in services are temporarily unavailable. Please retry.',
+      503, 'SESSION_UNAVAILABLE', 'session_unavailable', 'retry');
+  }
+  if (session?.error) {
+    throw new ApiError('Your session has expired. Please sign in again.',
+      401, 'SESSION_EXPIRED', 'session_expired', 'sign_in');
+  }
 
   if (!session || !session.user?.email) {
     const { allowAnonymous = false } = options;
@@ -435,6 +337,11 @@ export async function getAuthenticatedUser(
       'not_signed_in',
       'sign_in'
     );
+  }
+
+  if (typeof session.expiresAt === 'number' && session.expiresAt <= Date.now() / 1000) {
+    throw new ApiError('Your session has expired. Please sign in again.',
+      401, 'SESSION_EXPIRED', 'session_expired', 'sign_in');
   }
 
   if (getConfig('ssoEnabled') && session.isAuthorized === false) {
@@ -464,7 +371,6 @@ export async function getAuthenticatedUser(
     user,
     session: { ...session, role, principalType: 'oidc_user' as const },
   };
-  writeCachedSessionAuth(request, authenticated);
   return cloneSessionAuthPayload(authenticated);
 }
 
@@ -479,18 +385,9 @@ interface RouteRbacPolicy {
   scope: RbacScope;
 }
 
-// LEGACY: this function maps every `/api/*` URL that goes through
-// `withAuth(...)` (i.e. doesn't call a fine-grained `require*Permission`
-// helper itself) to a `{ resource, scope }` PDP pair. Keep adding explicit
-// capability mappings here while older routes are migrated off the wrapper.
-// Unknown routes fail toward admin UI capabilities so audit rows stay explicit.
-//
-// See `docs/docs/specs/2026-05-27-fine-grained-rbac-for-withauth-routes/plan.md`
-// for the migration plan that replaces this resolver with a per-route
-// capability map and adds dedicated OpenFGA relations
-// (`self_profile#read`, `chat#invoke`, `feedback#submit`, etc.).
-// New routes should call the appropriate `require*Permission` helper
-// directly rather than relying on this legacy gate.
+// Legacy `withAuth` routes need an explicit resource and scope for auditing.
+// Unmapped routes default to admin UI permissions. New routes should call
+// the appropriate `require*Permission` helper directly.
 function resolveLegacyWithAuthRbacPolicy(request: NextRequest): RouteRbacPolicy {
   const pathname = new URL(request.url).pathname;
   const method = request.method.toUpperCase();
@@ -498,13 +395,11 @@ function resolveLegacyWithAuthRbacPolicy(request: NextRequest): RouteRbacPolicy 
   if (pathname.startsWith('/api/users/debug')) {
     return { resource: 'admin_ui', scope: 'view' };
   }
-  // Read-only admin endpoints that any signed-in user is allowed to read
-  // (so the Settings panel can render the configured default agent for
-  // read-only viewers). Each route still enforces its own fine-grained
-  // resource permission in the handler — e.g. platform-config requires
-  // `system_config:platform_settings#read` and PATCH still requires
-  // `admin_ui#manage` plus `system_config#admin`.
-  if (pathname === '/api/admin/platform-config' && method === 'GET') {
+  // Organization members need the sanitized shell policy. Platform config
+  // still checks the settings object itself, and writes keep their admin gate.
+  if (method === 'GET' && (
+    pathname === '/api/admin/platform-config' || pathname === '/api/platform/features'
+  )) {
     return { resource: 'system_config', scope: 'read' };
   }
   if (pathname.startsWith('/api/admin')) {
@@ -650,7 +545,15 @@ export async function withAuth<T>(
  */
 export async function getAuthFromBearerOrSession(
   request: NextRequest,
+  options: {
+    strictOidcBearer?: boolean;
+    requireDirectOidcUser?: boolean;
+    linkedBot?: { audience: string; client: string };
+    oidcResource?: { audience: string; scope: string };
+  } = {},
 ): Promise<{ user: { email: string; name: string; role: string }; session: SessionAuthSession }> {
+  const platformIdentity = platformMcpRequestIdentity(request);
+  if (platformIdentity) return platformIdentity;
   const authHeader = request.headers.get('Authorization');
   const catalogKey = request.headers.get('X-Caipe-Catalog-Key');
 
@@ -740,8 +643,16 @@ export async function getAuthFromBearerOrSession(
     // instead of a generic 500 / "Unauthorized" with no actionable hint.
     let identity: Awaited<ReturnType<typeof validateBearerJWT>>;
     try {
-      identity = await validateBearerJWT(token);
+      identity = options.strictOidcBearer || options.requireDirectOidcUser || options.oidcResource || options.linkedBot
+        ? await validateBearerJWT(token, {
+          primaryOnly: true,
+          ...(options.requireDirectOidcUser && { requireDirectOidcUser: true }),
+          ...(options.oidcResource && { resource: options.oidcResource }),
+          ...(options.linkedBot && { linkedBot: options.linkedBot }),
+        })
+        : await validateBearerJWT(token);
     } catch (err) {
+      if (err instanceof ApiError) throw err;
       throw classifyBearerError(err);
     }
     // Bearer users get 'user' role by default; admin escalation is session-only.
@@ -754,6 +665,9 @@ export async function getAuthFromBearerOrSession(
     const user = { email: identity.email, name: identity.name, role: 'user' };
     const bearerSession = {
       role: 'user',
+      ...(options.strictOidcBearer ? {
+        isAuthorized: identity.isServiceAccount !== true && await hasRequiredBearerGroup(token, identity.sub, identity.verifiedClaims),
+      } : {}),
       accessToken: token,
       sub: identity.sub,
       org: identity.org,
@@ -761,11 +675,13 @@ export async function getAuthFromBearerOrSession(
       // first-party service callers (e.g. the Slack bot) as
       // `service_account:<sub>` rather than `user:<sub>`.
       isServiceAccount: identity.isServiceAccount === true,
+      serviceAccountClientId: identity.serviceAccountClientId,
+      authorizedParty: identity.authorizedParty,
       principalType: identity.isServiceAccount === true ? 'service_account' as const : 'oidc_user' as const,
       authMethod: 'bearer' as const,
       user: { email: identity.email, name: identity.name },
     };
-    if (process.env.NODE_ENV !== 'test') {
+    if (bearerSession.isAuthorized !== false && process.env.NODE_ENV !== 'test') {
       await persistKeycloakSubMapping(bearerSession, user);
     }
     return {
@@ -795,22 +711,8 @@ export async function withRbacAuth<T>(
 }
 
 /**
- * @deprecated Spec 102 / FR-001 — use {@link requireRbacPermission} instead.
- *
- * `requireAdmin` is the legacy OIDC-group-based gate. Under the
- * 098-enterprise-rbac spec, every Web UI backend route is gated by Keycloak Authorization
- * Services (via `requireRbacPermission(session, '<resource>', '<scope>')`).
- *
- * Existing call sites are tracked in `tests/rbac/rbac-matrix.yaml` with
- * `migration_status: pending`. As each route migrates (Phase 3 — T040–T049
- * in `docs/docs/specs/102-comprehensive-rbac-tests-and-completion/tasks.md`)
- * the matrix entry flips to `migration_status: migrated` and the matrix-driver
- * test goes live.
- *
- * `scripts/check-no-new-requireAdmin.sh` runs in CI (T051) and fails the build
- * if a new call site is added in a route file that isn't already pending.
- *
- * Throws 403 if user is not an OpenFGA organization admin.
+ * @deprecated Use {@link requireRbacPermission} with the route’s resource and scope.
+ * This wrapper checks `admin_ui/manage` and preserves the legacy error format.
  */
 export async function requireAdmin(
   session: { accessToken?: string; sub?: string; org?: string; user?: { email?: string } }
@@ -832,13 +734,8 @@ export async function requireAdmin(
 }
 
 /**
- * @deprecated Spec 102 / FR-001 — use {@link requireRbacPermission} instead.
- *
- * Same migration story as {@link requireAdmin}. Read-only admin endpoints
- * should call `requireRbacPermission(session, '<resource>', 'view')` (or
- * `'audit.view'` for audit surfaces).
- *
- * Throws 403 if user lacks the required group.
+ * @deprecated Use {@link requireRbacPermission} with `view` or `audit.view`.
+ * This legacy gate checks the session’s admin role or `canViewAdmin` flag.
  */
 export function requireAdminView(session: { role?: string; canViewAdmin?: boolean }): void {
   if (session.role === 'admin') return;
@@ -855,7 +752,7 @@ export function requireAdminView(session: { role?: string; canViewAdmin?: boolea
 
 
 // ============================================================================
-// Enterprise RBAC (098) — Keycloak Authorization Services
+// Route permissions and OpenFGA relations
 // ============================================================================
 
 import { logAuthzDecision } from '@/lib/rbac/audit';
@@ -1299,7 +1196,12 @@ export function handleApiError(error: unknown): NextResponse {
         reason: apiError.reason,
         action: apiError.action,
       },
-      { status: apiError.statusCode }
+      {
+        status: apiError.statusCode,
+        ...(Number.isFinite(apiError.retryAfterSeconds) && apiError.retryAfterSeconds! >= 0
+          ? { headers: { 'Retry-After': String(Math.ceil(apiError.retryAfterSeconds!)) } }
+          : {}),
+      }
     );
   }
 
@@ -1545,7 +1447,6 @@ export async function getUserTeamIds(userEmail: string): Promise<string[]> {
   if (!normalizedEmail) return [];
 
   try {
-    // assisted-by Codex Codex-sonnet-4-6
     // Chat team shares must follow the canonical membership store, not stale embedded team members.
     const sources = await getRbacCollection<TeamMembershipSource>('teamMembershipSources');
     const rows = await sources
@@ -1637,7 +1538,6 @@ export async function requireConversationAccess(
 
   // Check if user is owner. Newer conversations may carry owner_subject; older
   // records rely on owner_id email and should be compared case-insensitively.
-  // assisted-by Codex Codex-sonnet-4-6
   if (isConversationOwnerForAccess(conversation, userId, session)) {
     return { conversation, access_level: 'owner' };
   }

@@ -70,6 +70,7 @@ helm show values oci://ghcr.io/caipe-io/charts/keycloak --version 1.1.0
 | admin.secretRef | string | `""` |  |
 | admin.username | string | `"admin"` |  |
 | affinity | object | `{}` |  |
+| authReconcile.adminApiClients | list | `["caipe-platform"]` | Admin API service clients that need the built-in kc-admin-api default scope. |
 | authReconcile.enabled | bool | `true` |  |
 | authReconcile.hook.argocdHook | string | `"PreSync"` |  |
 | authReconcile.hook.argocdHookDeletePolicy | string | `"BeforeHookCreation,HookSucceeded"` |  |
@@ -135,8 +136,8 @@ helm show values oci://ghcr.io/caipe-io/charts/keycloak --version 1.1.0
 | idp.secretRef | string | `""` |  |
 | image.pullPolicy | string | `"IfNotPresent"` |  |
 | image.repository | string | `"quay.io/keycloak/keycloak"` |  |
-| image.tag | string | `"26.3"` |  |
-| ingress.annotations | object | `{}` |  |
+| image.tag | string | `"26.8.2"` |  |
+| ingress.annotations | object | `{}` | With F5 NGINX Ingress Controller, set `nginx.org/use-cluster-ip: "true"` if OIDC discovery or signing-key requests return HTTP 502 while the Keycloak Service is healthy. This routes requests through the Service's ClusterIP. For the parent chart, set this under `keycloak.ingress.annotations`. |
 | ingress.className | string | `""` |  |
 | ingress.enabled | bool | `false` |  |
 | ingress.hosts[0].host | string | `"idp.local"` |  |
@@ -161,6 +162,17 @@ helm show values oci://ghcr.io/caipe-io/charts/keycloak --version 1.1.0
 | jobSecurityContext.runAsNonRoot | bool | `true` |  |
 | jobSecurityContext.runAsUser | int | `65532` |  |
 | jobSecurityContext.seccompProfile.type | string | `"RuntimeDefault"` |  |
+| mcpDcr.enabled | bool | `false` |  |
+| mcpDcr.platformClientIds[0] | string | `"caipe-ui"` |  |
+| mcpDcr.platformClientIds[1] | string | `"caipe-cli"` |  |
+| mcpDcr.platformClientIds[2] | string | `"caipe-platform"` |  |
+| mcpDcr.platformClientIds[3] | string | `"caipe-slack-bot"` |  |
+| mcpDcr.platformClientIds[4] | string | `"caipe-webex-bot"` |  |
+| mcpDcr.platformClientIds[5] | string | `"caipe-scheduler-runner"` |  |
+| mcpDcr.platformClientIds[6] | string | `"caipe-webex-bot-admin"` |  |
+| mcpDcr.platformClientIds[7] | string | `"caipe-rag-ingestor"` |  |
+| mcpDcr.resourceClientId | string | `"caipe-mcp-dcr"` |  |
+| mcpDcr.resourceUrl | string | `""` |  |
 | nameOverride | string | `""` |  |
 | nodeSelector | object | `{}` |  |
 | platformClient.externalSecret.enabled | bool | `false` |  |
@@ -172,6 +184,9 @@ helm show values oci://ghcr.io/caipe-io/charts/keycloak --version 1.1.0
 | platformClient.secretKey | string | `"OIDC_CLIENT_SECRET"` |  |
 | platformClient.secretRef | string | `""` |  |
 | podAnnotations | object | `{}` |  |
+| podDisruptionBudget.annotations | object | `{}` |  |
+| podDisruptionBudget.enabled | bool | `false` |  |
+| podDisruptionBudget.maxUnavailable | int | `1` |  |
 | podSecurityContext.runAsNonRoot | bool | `true` |  |
 | realm.accessTokenLifespan | int | `3600` |  |
 | realm.accessTokenLifespanForImplicitFlow | int | `900` |  |

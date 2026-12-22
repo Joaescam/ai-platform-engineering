@@ -1,3 +1,5 @@
+import { deleteAppAssistantCompletions } from "@/lib/agentic-apps/assistant-completion";
+import { getPinnedHarnessGatewayTarget, getHarnessGatewayNativeThread, invokeHarnessGatewayRun } from "@/lib/harness-gateway";
 import { createAuthzTraceContext } from "@/lib/rbac/authz-tracing";
 import {
   successResponse,
@@ -12,7 +14,7 @@ import { getCollection } from "@/lib/mongodb";
 import { requireAgentUsePermission } from "@/lib/rbac/openfga-agent-authz";
 import type { Conversation, Message, Turn } from "@/types/mongodb";
 import { NextRequest, NextResponse } from "next/server";
-import { requireConversationWriteAccess } from "@/app/api/v1/chat/_conversation-authz";
+import { authorizeConversationWriteAccess } from "@/app/api/v1/chat/_conversation-authz";
 
 interface RewindRequest {
   agent_id?: string;
@@ -62,11 +64,12 @@ export async function POST(
   });
   if (agentAuthzResponse) return agentAuthzResponse;
 
-  const conversationAuthzResponse = await requireConversationWriteAccess(
+  const conversationAuthz = await authorizeConversationWriteAccess(
     authResult,
     conversationId,
+    body.agent_id,
   );
-  if (conversationAuthzResponse) return conversationAuthzResponse;
+  if (conversationAuthz.denial) return conversationAuthz.denial;
 
   const conversations = await getCollection<Conversation>("conversations");
   const conversation = await conversations.findOne({ _id: conversationId });
@@ -164,7 +167,15 @@ export async function POST(
 
   let backendResponse: Response;
   try {
-    backendResponse = await fetch(backendUrl, {
+    const pinned = authResult.subject ? await getPinnedHarnessGatewayTarget(body.agent_id, authResult.subject, conversationId) : null;
+    if (pinned instanceof NextResponse) return pinned;
+    if (pinned?.kind === "dynamic_agents" && authResult.subject) {
+      backendUrl.pathname = `/api/v1/conversations/${await getHarnessGatewayNativeThread(body.agent_id, authResult.subject, conversationId)}/rewind`;
+    }
+    backendResponse = pinned?.kind === "harness_engine" ? await invokeHarnessGatewayRun({
+      command: "rewind", agent_id: body.agent_id, conversation_id: conversationId, turn_id: turnId,
+      rewind_data: { message_content: targetMessage.content, content_occurrence: contentOccurrence },
+    }, authResult) : await fetch(backendUrl, {
       method: "POST",
       headers: buildBackendHeaders("application/json", authResult),
       body: JSON.stringify({
@@ -206,6 +217,7 @@ export async function POST(
     });
   }
   if (removedMessageIds.length > 0) {
+    await deleteAppAssistantCompletions(conversationId, removedMessageIds);
     const feedback = await getCollection("feedback");
     const bookmarks = await getCollection("conversation_bookmarks");
     await feedback.deleteMany({

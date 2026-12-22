@@ -14,6 +14,7 @@
   "mcp_agents": [
     "argocd",
     "aws",
+    "autonomous",
     "backstage",
     "confluence",
     "jira",
@@ -22,10 +23,12 @@
     "netutils",
     "pagerduty",
     "scheduler",
+    "sharepoint",
     "splunk",
     "victorops",
     "webex",
-    "webex-meetings"
+    "webex-meetings",
+    "cloudability"
   ],
   "rag_components": [
     "agent-ontology",

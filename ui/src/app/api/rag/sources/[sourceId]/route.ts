@@ -1,6 +1,6 @@
 /**
  * `/api/rag/sources/[sourceId]` — GET/PATCH/DELETE on a single ingestion
- * source config record (spec 2026-07-21-rag-source-config-db).
+ * source config record.
  *
  * GET: 403 (not 404) for an existing-but-unreadable record — matches
  * `ui/src/app/api/rag/kbs/[id]/sharing/route.ts`'s GET, which lets
@@ -49,6 +49,7 @@ import {
   changedApprovalGatedSourceUpdate,
   prepareRagPublication,
   ragPublicationRevision,
+  ragPublicationRevisionBasis,
 } from "@/lib/rag-publication-approval.server";
 import {
   deleteAllDataSourceRelationshipTuples,
@@ -1145,6 +1146,7 @@ export const PATCH = withErrorHandler(
       publicationRequest = await createPublicationRequest({
         resource: publication.resource,
         resourceRevision: ragPublicationRevision(updated, effectiveSearch),
+        revisionBasis: ragPublicationRevisionBasis(updated, effectiveSearch),
         requestedState: publication.requestedState as unknown as Record<string, unknown>,
         effectiveState: effectiveSearch as unknown as Record<string, unknown>,
         riskFacts: publication.plan.risk_facts,
@@ -1163,6 +1165,7 @@ export const PATCH = withErrorHandler(
       await recordAutoApprovedPublication({
         resource: publication.resource,
         resourceRevision: ragPublicationRevision(updated, effectiveSearch),
+        revisionBasis: ragPublicationRevisionBasis(updated, effectiveSearch),
         requestedState: publication.requestedState as unknown as Record<string, unknown>,
         effectiveState: effectiveSearch as unknown as Record<string, unknown>,
         riskFacts: publication.plan.risk_facts,

@@ -1,7 +1,5 @@
 "use client";
 
-// assisted-by Codex Codex-sonnet-4-6
-
 import { Eye, EyeOff, Info, RefreshCw, Share2, Trash2, X } from "lucide-react";
 import React from "react";
 
@@ -222,7 +220,7 @@ export function SecretsManager() {
   };
 
   return (
-    <section className="space-y-6">
+    <section data-tour="saved-secrets" className="space-y-6">
       <WorkspacePageActions>
         <Button type="button" onClick={() => setCreateOpen(true)}>
           Add Secret

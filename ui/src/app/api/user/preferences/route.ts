@@ -8,7 +8,7 @@
  *
  * The PUT path enforces that the user has `can_use` on each chosen agent via
  * the BFF PDP (`evaluateAgentAccess`). The bot re-verifies again at dispatch
- * time (spec FR-024).
+ * time.
  *
  * Webex has no single default: a user may be reachable by more than one
  * Webex bot, so its default agent is bot-scoped and lives in
@@ -149,7 +149,10 @@ export const GET = withErrorHandler(async (request: NextRequest) => {
   }
   const tenantId = resolveTenant(session);
   const integrations = getIntegrationAvailability();
-  const webexSettings = integrations.webex
+  // Chat entry points only need Web defaults. Keep the optional bot lookup out
+  // of that critical path when the Webex service is slow or unavailable.
+  const includeWebex = request.nextUrl.searchParams.get("include_webex") !== "false";
+  const webexSettings = includeWebex && integrations.webex
     ? buildOptionalWebexBotSettings(subject)
     : Promise.resolve([]);
   const [preference, platformDefaultAgentId, webexBots] = await Promise.all([

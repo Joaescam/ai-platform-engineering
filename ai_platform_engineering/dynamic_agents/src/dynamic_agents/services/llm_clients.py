@@ -17,7 +17,9 @@ from functools import lru_cache
 from threading import Lock
 from typing import Any
 
+import httpx
 from langchain_core.language_models import BaseChatModel
+from llm_wrapper.build import LLMConfigError as WrapperConfigError
 
 from dynamic_agents.models import ReasoningEffort
 from dynamic_agents.services.model_capabilities import supports_reasoning_effort
@@ -56,8 +58,6 @@ def _cached_bedrock_clients(region: str) -> tuple[Any, Any]:
 
 
 def _create_httpx_client(endpoint: str) -> Any:
-    import httpx
-
     client = httpx.Client(timeout=httpx.Timeout(300.0, connect=60.0))
     logger.info("Created httpx client (endpoint=%s, shared=%s)", endpoint, SHARE_CLIENTS)
     return client
@@ -137,7 +137,7 @@ def _azure_responses_environment(enabled: bool) -> Iterator[None]:
 class LLMConfigError(ValueError):
     """Raised when an agent has no usable LLM configuration.
 
-    Distinct from `LLMFactory`'s generic `ValueError` so callers (and the
+    Distinct from the wrapper's generic `ValueError` so callers (and the
     chat SSE wrapper) can map it to a user-actionable message instead of
     the misleading "Something went wrong - some tools or subagents may
     have timed out" fallback.
@@ -155,12 +155,12 @@ def _resolve_llm_defaults(provider: str | None, model_id: str | None) -> tuple[s
 
     Resolution order:
     - `provider`: agent value → `LLM_PROVIDER` env var
-    - `model_id`: agent value → `None` (LLMFactory then reads the
+    - `model_id`: agent value → `None` (`build_chat_model` then reads the
       provider-specific env var, e.g. `AWS_BEDROCK_MODEL_ID`,
       `OPENAI_MODEL_NAME`, `ANTHROPIC_MODEL_NAME`, etc.)
 
     Empty `model_id` is returned as `None` rather than `""` so the
-    downstream `model_override` check in LLMFactory falls through to
+    downstream `model_override` check in `build_chat_model` falls through to
     its env-based lookup.
     """
     resolved_provider = (provider or "").strip() or os.getenv("LLM_PROVIDER", "").strip()
@@ -179,6 +179,9 @@ def get_llm(
     provider: str,
     model_id: str,
     reasoning_effort: ReasoningEffort | None = None,
+    *,
+    streaming: bool | None = None,
+    provider_options: dict[str, Any] | None = None,
 ) -> BaseChatModel:
     """Get a LangChain chat model for the given provider and model.
 
@@ -192,14 +195,17 @@ def get_llm(
     defaults (`LLM_PROVIDER` and provider-specific model vars). Raises
     `LLMConfigError` with an actionable message if neither agent nor env
     define a usable provider.
+
+    An explicit ``streaming`` choice overrides the LLM_STREAMING deployment
+    default. None inherits that default through the shared model factory.
     """
-    from cnoe_agent_utils import LLMFactory
+    from llm_wrapper.build import build_chat_model
 
     resolved_provider, resolved_model = _resolve_llm_defaults(provider, model_id)
 
-    kwargs: dict[str, Any] = {}
-    if resolved_model is not None:
-        kwargs["model"] = resolved_model
+    kwargs: dict[str, Any] = dict(provider_options or {})
+    if streaming is not None:
+        kwargs["disable_streaming"] = not streaming
     model_supports_effort = (
         reasoning_effort is not None
         and supports_reasoning_effort(resolved_model, reasoning_effort)
@@ -221,34 +227,49 @@ def get_llm(
         # Anthropic accepts only its default temperature while thinking is enabled.
         kwargs["temperature"] = 1.0
 
+    owned_transports = None
+    if provider_options and any(key in provider_options for key in ("base_url", "azure_endpoint", "api_key")):
+        # SDK defaults may follow redirects. Credential-bearing custom endpoints must not.
+        kwargs["http_client"] = httpx.Client(follow_redirects=False, timeout=30.0)
+        kwargs["http_async_client"] = httpx.AsyncClient(follow_redirects=False, timeout=30.0)
+        owned_transports = (kwargs["http_client"], kwargs["http_async_client"])
+
     if SHARE_CLIENTS:
         p = resolved_provider.lower().replace("-", "_")
-        if "bedrock" in p or "aws" in p:
+        if ("bedrock" in p or "aws" in p) and not provider_options:
             rt, ctrl = _get_bedrock_clients()
             kwargs["client"] = rt
             kwargs["bedrock_client"] = ctrl
-        elif "azure" in p:
+        elif "azure" in p and "http_client" not in kwargs:
             endpoint = os.getenv("AZURE_OPENAI_ENDPOINT") or os.getenv("OPENAI_ENDPOINT", "https://api.openai.com/v1")
             kwargs["http_client"] = _get_httpx_client(endpoint)
-        elif "openai" in p:
+        elif "openai" in p and "http_client" not in kwargs:
             endpoint = os.getenv("OPENAI_ENDPOINT", "https://api.openai.com/v1")
             kwargs["http_client"] = _get_httpx_client(endpoint)
         # google-gemini / google-vertex-ai: no shared client needed
 
     try:
         with _azure_responses_environment(use_azure_responses):
-            factory = LLMFactory(provider=resolved_provider)
             if model_supports_effort:
                 kwargs["reasoning_effort"] = reasoning_effort
-            llm = factory.get_llm(**kwargs)
+            llm = build_chat_model(resolved_provider, resolved_model, **kwargs)
+    except WrapperConfigError as exc:
+        if provider_options:
+            raise LLMConfigError("The saved model connection could not be initialized; use Test Connection for diagnostics.") from None
+        # Re-raise as this module's LLMConfigError so the SSE chat wrapper can
+        # translate it into an actionable user message. Both are ValueError
+        # subclasses; the wrapper's is caught first because it already carries
+        # provider and model context.
+        raise LLMConfigError(str(exc)) from exc
     except ValueError as exc:
-        # LLMFactory raises ValueError for unknown providers OR missing
-        # provider-specific env vars. Re-raise as LLMConfigError so the
-        # SSE chat wrapper can translate to an actionable user message.
+        if provider_options:
+            raise LLMConfigError("The saved model connection could not be initialized; use Test Connection for diagnostics.") from None
         raise LLMConfigError(
             f"Cannot initialize LLM (provider={resolved_provider!r}, "
             f"model={resolved_model!r}): {exc}"
         ) from exc
+    if owned_transports:
+        object.__setattr__(llm, "_caipe_owned_transports", owned_transports)
     logger.info(
         "[llm] Instantiated %s (provider=%s, model=%s, shared_clients=%s)",
         type(llm).__name__,
@@ -257,6 +278,14 @@ def get_llm(
         SHARE_CLIENTS,
     )
     return llm
+
+
+async def close_model_transports(model: BaseChatModel) -> None:
+    """Release only transports owned by this model, preserving deployment pools."""
+    if transports := getattr(model, "_caipe_owned_transports", None):
+        transports[0].close()
+        await transports[1].aclose()
+        object.__setattr__(model, "_caipe_owned_transports", None)
 
 
 def close_all() -> None:

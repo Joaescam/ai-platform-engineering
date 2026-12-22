@@ -1,7 +1,7 @@
 "use client";
 
 import { useUnsavedChangesStore } from "@/store/unsaved-changes-store";
-import { NavigationProgressLink } from "@/components/layout/NavigationProgressLink";
+import { isSameTabNavigation, NavigationProgressLink } from "@/components/layout/NavigationProgressLink";
 import { usePathname } from "next/navigation";
 import React from "react";
 
@@ -38,6 +38,7 @@ interface GuardedNavigationLinkProps {
   "aria-label"?: string;
   "data-navigation-leaf"?: string;
   "data-testid"?: string;
+  "data-tour"?: string;
   children: React.ReactNode;
   className?: string;
   dataNavKey?: string;
@@ -62,13 +63,14 @@ export function GuardedNavigationLink({
   "aria-label": ariaLabel,
   "data-navigation-leaf": dataNavigationLeaf,
   "data-testid": testId,
+  "data-tour": tourTarget,
 }: GuardedNavigationLinkProps): React.ReactElement {
   const { hasUnsavedChanges,requestNavigation } = useUnsavedChangesStore();
   const pathname = usePathname();
   const onGuardedEditor = isOnGuardedEditor(pathname) && hasUnsavedChanges;
 
   const handleClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
-    if (onGuardedEditor && href !== pathname) {
+    if (isSameTabNavigation(event) && onGuardedEditor && href !== pathname) {
       event.preventDefault();
       requestNavigation(href);
     }
@@ -83,6 +85,7 @@ export function GuardedNavigationLink({
       data-navigation-leaf={dataNavigationLeaf}
       data-nav-key={dataNavKey}
       data-testid={testId}
+      data-tour={tourTarget}
       href={href}
       onClick={handleClick}
       prefetch={prefetch}

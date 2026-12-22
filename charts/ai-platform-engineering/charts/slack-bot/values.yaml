@@ -49,6 +49,8 @@ serviceAccount:
 #   SLACK_ADMIN_API_PORT:                     Internal admin API port
 #   SLACK_ADMIN_JWT_ISSUER:                   Expected issuer for UI BFF service tokens
 #   SLACK_ADMIN_JWT_AUDIENCE:                 Expected audience for UI BFF service tokens
+#   SLACK_ADMIN_DIRECTORY_SCOPE:             Directory read scope (default slack:directory:read)
+#   SLACK_DISCOVERY_CACHE_TTL_MINUTES:         Channel TTL fallback; platform settings take precedence
 #   SLACK_ADMIN_ALLOWED_CLIENT_IDS:           Comma-separated client IDs allowed to call admin API
 #   CAIPE_PLATFORM_AUDIENCE:                  OBO audience for bot → CAIPE UI BFF access checks
 #
@@ -76,6 +78,7 @@ config:
   APP_NAME: "CAIPE"
   SLACK_BOT_MODE: "socket"
   CAIPE_API_URL: ""
+  SLACK_HARNESS_GATEWAY_ENABLED: "false"
   MONGODB_DATABASE: "caipe"
   SLACK_WORKSPACE_ALIAS: "CAIPE"
   SLACK_AGENT_ROUTES_MODE: "db_prefer"
@@ -87,6 +90,8 @@ config:
   SLACK_ADMIN_API_PORT: "3001"
   SLACK_ADMIN_JWT_ISSUER: ""
   SLACK_ADMIN_JWT_AUDIENCE: "caipe-slack-bot-admin"
+  SLACK_ADMIN_DIRECTORY_SCOPE: "slack:directory:read"
+  SLACK_DISCOVERY_CACHE_TTL_MINUTES: "60"
   SLACK_ADMIN_ALLOWED_CLIENT_IDS: "caipe-ui"
   CAIPE_PLATFORM_AUDIENCE: "caipe-platform"
   SLACK_JIT_CREATE_USER: "true"
@@ -205,9 +210,13 @@ securityContext:
   seccompProfile:
     type: RuntimeDefault
 
+# PodDisruptionBudget: prevents simultaneous eviction of all replicas during voluntary disruptions.
+# Enable in production; leave disabled for local/single-node environments.
 podDisruptionBudget:
   enabled: false
   minAvailable: 1
+  # maxUnavailable: 1  # opt in to allowing a single-replica drain
+  annotations: {}
 
 nodeSelector: {}
 tolerations: []
@@ -227,3 +236,9 @@ vpa:
     cpu: 50m
     memory: 128Mi
   maxAllowed: {}
+
+cacheRedis:
+  enabled: false
+  existingSecret:
+    name: ""
+    key: CAIPE_CACHE_REDIS_URL

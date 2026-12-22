@@ -701,6 +701,50 @@ def test_seed_config_from_bootstrap_publishes_agentgateway_readable_file(tmp_pat
 SHIPPED_CONFIG_PATH = BRIDGE_PATH.parent / "config.yaml"
 
 
+@pytest.mark.parametrize("name", ["config.yaml", "config.caipe-rbac.yaml"])
+def test_seed_config_from_bootstrap_resolves_shipped_policy_merges(tmp_path: Path, name: str) -> None:
+    config_path = tmp_path / "generated" / "config.yaml"
+    bootstrap_path = SHIPPED_CONFIG_PATH.with_name(name)
+    bootstrap = bootstrap_path.read_text(encoding="utf-8")
+
+    assert bridge.seed_config_from_bootstrap(config_path, bootstrap_path) is True
+
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    assert config == yaml.safe_load(bootstrap)
+    policies = next(
+        route["policies"]
+        for bind in config["binds"]
+        for listener in bind["listeners"]
+        for route in listener.get("routes", [])
+        if bridge._route_path(route) == "/mcp/autonomous"
+    )
+    assert "<<" not in policies
+    assert policies["extAuthz"]["failureMode"] == {"denyWithStatus": 403}
+    assert policies["transformations"]["request"]["set"]["authorization"]
+
+
+@pytest.mark.parametrize("bootstrap", ["binds: [\n", "- invalid root\n"])
+def test_seed_config_from_bootstrap_rejects_invalid_input(tmp_path: Path, bootstrap: str) -> None:
+    config_path = tmp_path / "generated" / "config.yaml"
+    bootstrap_path = tmp_path / "bootstrap.yaml"
+    bootstrap_path.write_text(bootstrap, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="AgentGateway bootstrap"):
+        bridge.seed_config_from_bootstrap(config_path, bootstrap_path)
+
+    assert not config_path.exists()
+    assert not bridge._reconcile_ok_path(config_path).exists()
+
+
+def test_seed_config_from_bootstrap_keeps_existing_config(tmp_path: Path) -> None:
+    config_path = tmp_path / "generated.yaml"
+    config_path.write_text('{"binds": []}\n', encoding="utf-8")
+
+    assert bridge.seed_config_from_bootstrap(config_path, SHIPPED_CONFIG_PATH) is False
+
+    assert config_path.read_text(encoding="utf-8") == '{"binds": []}\n'
+
+
 def _builtin_route(server_id: str, host: str) -> dict:
     return {
         "matches": [{"path": {"pathPrefix": f"/mcp/{server_id}"}}],
@@ -798,7 +842,7 @@ def test_generated_config_forwards_request_body_on_every_builtin_route(config_pa
     )
     # Belt-and-suspenders: the specific servers testing-manager flagged.
     rendered_paths = {r["matches"][0]["path"]["pathPrefix"] for r in mcp_routes}
-    for sid in ("slack", "splunk", "victorops", "webex", "knowledge-base"):
+    for sid in ("sharepoint", "slack", "splunk", "victorops", "webex", "knowledge-base"):
         assert f"/mcp/{sid}" in rendered_paths, (
             f"/mcp/{sid} missing from generated config ({config_path.name})"
         )
@@ -913,6 +957,39 @@ def test_apply_agentgateway_logging_honors_env(monkeypatch) -> None:
     assert config["config"]["logging"]["level"] == "warn"
 
 
+def test_apply_agentgateway_jwt_auth_honors_deployment_overrides(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "AGENTGATEWAY_JWT_ISSUER",
+        "https://example.test/realms/caipe",
+    )
+    monkeypatch.setenv(
+        "AGENTGATEWAY_JWKS_URL",
+        "http://keycloak:7080/realms/caipe/protocol/openid-connect/certs",
+    )
+    monkeypatch.setenv("AGENTGATEWAY_JWT_AUDIENCES", "caipe-platform, agentgateway")
+    config = _baseline_config()
+
+    bridge.apply_agentgateway_jwt_auth(config)
+
+    jwt_auth = config["binds"][0]["listeners"][0]["policies"]["jwtAuth"]
+    assert jwt_auth["issuer"] == "https://example.test/realms/caipe"
+    assert jwt_auth["jwks"]["url"] == (
+        "http://keycloak:7080/realms/caipe/protocol/openid-connect/certs"
+    )
+    assert jwt_auth["audiences"] == ["caipe-platform", "agentgateway"]
+
+
+def test_apply_agentgateway_jwt_auth_leaves_unconfigured_listener_unchanged(monkeypatch) -> None:
+    monkeypatch.setenv("AGENTGATEWAY_JWT_ISSUER", "https://example.test/realms/caipe")
+    config = _baseline_config()
+    listener = config["binds"][0]["listeners"][0]
+    listener["policies"] = {"cors": {"allowOrigins": ["*"]}}
+
+    bridge.apply_agentgateway_jwt_auth(config)
+
+    assert listener["policies"] == {"cors": {"allowOrigins": ["*"]}}
+
+
 def test_reconcile_once_enforces_logging_level(tmp_path: Path, monkeypatch) -> None:
     config_path = tmp_path / "generated" / "config.yaml"
     config_path.parent.mkdir()
@@ -929,3 +1006,45 @@ def test_reconcile_once_enforces_logging_level(tmp_path: Path, monkeypatch) -> N
 
     rendered = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     assert rendered["config"]["logging"]["level"] == "info"
+
+
+def test_reconcile_once_enforces_jwt_issuer(tmp_path: Path, monkeypatch) -> None:
+    config_path = tmp_path / "generated" / "config.yaml"
+    config_path.parent.mkdir()
+    config_path.write_text("binds: []\n", encoding="utf-8")
+    monkeypatch.setenv("AGENTGATEWAY_JWT_ISSUER", "https://example.test/realms/caipe")
+    monkeypatch.setattr(bridge, "_load_targets", lambda: [])
+    monkeypatch.setattr(
+        bridge,
+        "fetch_agentgateway_config",
+        lambda _admin_config_url: _baseline_config(),
+    )
+
+    bridge.reconcile_once(config_path=config_path, admin_config_url="http://agentgateway:15000/config")
+
+    rendered = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    jwt_auth = rendered["binds"][0]["listeners"][0]["policies"]["jwtAuth"]
+    assert jwt_auth["issuer"] == "https://example.test/realms/caipe"
+
+
+def test_shared_jira_route_requires_secure_pair_and_preserves_other_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENTGATEWAY_JIRA_CA_FILE", "/trust/ca.crt")
+    upstream = "https://primary.example.test/mcp"
+    pair = tuple({"kind": "secret_ref", "target": "header", "name": name}
+                 for name in ("X-Jira-Email", "X-Jira-API-Token"))
+    oauth = ({"kind": "provider_connection", "target": "header", "name": "X-CAIPE-Provider-Token"},)
+    modes = [bridge.McpGatewayTarget("primary", upstream), bridge.McpGatewayTarget("secondary", upstream, oauth)]
+    shared = bridge.McpGatewayTarget("shared", upstream, pair)
+    config = bridge.merge_agentgateway_mcp_routes(_baseline_config(), [*modes, shared])
+    routes = {r["matches"][0]["path"]["pathPrefix"]: r for r in config["binds"][0]["listeners"][0]["routes"]}
+    assert "transformations" not in routes["/mcp/primary"]["policies"]
+    assert "x-caipe-provider-token" in routes["/mcp/secondary"]["policies"]["transformations"]["request"]["set"]
+    route = routes["/mcp/shared"]
+    assert set(route["policies"]["transformations"]["request"]["set"]) == {"x-jira-email", "x-jira-api-token"}
+    assert not any("jira" in h for h in route["policies"]["extAuthz"]["includeRequestHeaders"])
+    target = route["backends"][0]["mcp"]["targets"][0]
+    assert target["policies"] == {"backendTLS": {"root": "/trust/ca.crt"}}
+    for unsafe in (bridge.McpGatewayTarget("shared", "http://primary.example.test/mcp", pair),
+                   bridge.McpGatewayTarget("shared", upstream, pair[:1])):
+        updated = bridge.merge_agentgateway_mcp_routes(config, [*modes, unsafe])
+        assert "/mcp/shared" not in str(updated)

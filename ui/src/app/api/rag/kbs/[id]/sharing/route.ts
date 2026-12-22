@@ -30,7 +30,7 @@ import {
 } from "@/lib/rag-collections.server";
 import {
   prepareRagPublication,
-  ragPublicationRevision,
+  ragPublicationRevisionBasis,
 } from "@/lib/rag-publication-approval.server";
 import { readOpenFgaTuples } from "@/lib/rbac/openfga";
 import {
@@ -239,11 +239,9 @@ function getRagServerUrl(): string {
 }
 
 /**
- * Read the persisted owner team + creator from the datasource config (the
- * source of truth — see spec 2026-06-03, US5). A data_source is 1:1 with its
- * knowledge_base (same id), so we look up the datasource by `kbId` from the
- * RAG server's `/v1/datasources` list. Returns nulls when the config is
- * unavailable or carries no ownership (pre-migration datasources).
+ * Ownership lives in the RAG data source configuration. Each KB shares its
+ * ID with its data source. Return nulls when the configuration is missing
+ * or has no ownership fields.
  */
 interface DatasourceConfigSnapshot {
   ownerTeamSlug: string | null;
@@ -1086,15 +1084,16 @@ export async function PUT(
     const currentLocalSource = localSource
       ? await sourceCollection.findOne({ source_id: id } as never)
       : null;
-    const resourceRevision = currentLocalSource
-      ? ragPublicationRevision(currentLocalSource, effectiveSearch)
-      : publicationResourceRevision({
+    const revisionBasis = currentLocalSource
+      ? ragPublicationRevisionBasis(currentLocalSource, effectiveSearch)
+      : {
           source_id: id,
           owner_team_slug: appliedOwnerTeam,
           owner_subject: appliedPersonalOwner,
           creator_subject: creatorSubject,
           ...effectiveSearch,
-        });
+        };
+    const resourceRevision = publicationResourceRevision(revisionBasis);
     let publicationRequest: Awaited<
       ReturnType<typeof createPublicationRequest>
     > | null = null;
@@ -1102,6 +1101,7 @@ export async function PUT(
       publicationRequest = await createPublicationRequest({
         resource: publication.resource,
         resourceRevision,
+        revisionBasis,
         requestedState: publication.requestedState as unknown as Record<
           string,
           unknown
@@ -1117,6 +1117,7 @@ export async function PUT(
       await recordAutoApprovedPublication({
         resource: publication.resource,
         resourceRevision,
+        revisionBasis,
         requestedState: publication.requestedState as unknown as Record<
           string,
           unknown

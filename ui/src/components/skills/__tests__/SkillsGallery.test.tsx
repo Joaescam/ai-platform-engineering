@@ -294,25 +294,13 @@ describe("SkillsGallery — WORKFLOW_RUNNER_ENABLED=false (default)", () => {
     expect(urls).toEqual(["/api/skills?include_content=true"]);
   });
 
-  it("opens modal with Try Skill button when clicking a skill card", async () => {
+  it("offers Try Skill and Cancel without workflow actions when the runner is disabled", async () => {
     await renderGallery();
     const card = screen.getByText("Incident Correlation & Root Cause Analysis");
     await act(async () => { fireEvent.click(card); });
     expect(screen.getByRole("button", { name: /try skill/i })).toBeInTheDocument();
-  });
-
-  it("does NOT show Run Workflow or Run in Chat buttons in the modal", async () => {
-    await renderGallery();
-    const card = screen.getByText("Incident Correlation & Root Cause Analysis");
-    await act(async () => { fireEvent.click(card); });
     expect(screen.queryByRole("button", { name: /run workflow/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /run in chat/i })).not.toBeInTheDocument();
-  });
-
-  it("still renders Cancel button in the modal when the flag is off", async () => {
-    await renderGallery();
-    const card = screen.getByText("Incident Correlation & Root Cause Analysis");
-    await act(async () => { fireEvent.click(card); });
     expect(screen.getByRole("button", { name: /cancel/i })).toBeInTheDocument();
   });
 });
@@ -458,6 +446,51 @@ describe("SkillsGallery — delete", () => {
     const cancelBtn = await screen.findByRole("button", { name: /Cancel/i });
     fireEvent.click(cancelBtn);
     expect(mockDeleteConfig).not.toHaveBeenCalled();
+  });
+
+  it("removes the deleted skill's card without a reload, also from the catalog feed", async () => {
+    const mongoId = "skill-delete-p2h9h87ty";
+    _configs = [{
+      ...makeQuickStart(mongoId),
+      id: mongoId,
+      name: "to-delete",
+      description: "to-delete",
+      is_system: false,
+      owner_id: "test@example.com",
+      visibility: "private",
+    } as AgentSkill];
+    // The catalog feed projects the same Mongo skill; the server drops it from both on delete.
+    let catalog = [{
+      id: mongoId,
+      name: "to-delete",
+      description: "to-delete",
+      source: "agent_skills",
+      source_id: mongoId,
+      owner_id: "test@example.com",
+      visibility: "private",
+      metadata: { is_system: false, category: "Custom" },
+    }];
+    (global.fetch as jest.Mock).mockImplementation((url: string | URL | Request) => {
+      if (requestUrl(url).includes("/api/skills?")) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ skills: catalog }) } as Response);
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({}) } as Response);
+    });
+    mockDeleteConfig.mockImplementationOnce(async () => {
+      _configs = [];
+      catalog = [];
+    });
+
+    await renderGallery();
+    expect(screen.getByRole("heading", { name: "to-delete" })).toBeInTheDocument();
+    fireEvent.click(screen.getAllByTitle("Delete")[0]);
+    fireEvent.click(await screen.findByRole("button", { name: /^(Delete|Remove)$/ }));
+
+    // `hidden: true`: while the confirm dialog is open the gallery is aria-hidden, which would hide the card from the query.
+    await waitFor(() => {
+      expect(mockDeleteConfig).toHaveBeenCalledWith(mongoId);
+      expect(screen.queryByRole("heading", { name: "to-delete", hidden: true })).not.toBeInTheDocument();
+    });
   });
 });
 
@@ -725,13 +758,6 @@ describe("SkillsGallery — Try Skill", () => {
   });
 
   it("Try Skill stays enabled without backend sync gating", async () => {
-    await renderGallery();
-    await act(async () => { fireEvent.click(screen.getByText("Chat Skill")); });
-    const tryBtn = screen.getByRole("button", { name: /try skill/i });
-    expect(tryBtn).not.toBeDisabled();
-  });
-
-  it("Try Skill is enabled when required parameters are valid", async () => {
     await renderGallery();
     await act(async () => { fireEvent.click(screen.getByText("Chat Skill")); });
     const tryBtn = screen.getByRole("button", { name: /try skill/i });

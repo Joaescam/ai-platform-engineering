@@ -1,5 +1,11 @@
 import { decodeJwt } from "jose";
 import type { NextAuthOptions } from "next-auth";
+import type { JWT } from "next-auth/jwt";
+import { createSession, getStoredSession, refreshSession, revokeSession, SESSION_FORMAT, SESSION_MAX_AGE, SessionExpiredError } from './auth-token-store';
+import { accessTokenExpiry, exchangeRefreshToken } from './auth-token-refresh';
+import { ApiError } from "./api-error";
+import { opaqueSecretDigest } from "./auth/opaque-secret";
+import { isMongoDBConfigured } from './mongodb';
 
 /**
  * Auth configuration for OIDC SSO
@@ -10,6 +16,8 @@ import type { NextAuthOptions } from "next-auth";
  * - OIDC_ISSUER: OIDC provider issuer URL
  * - OIDC_CLIENT_ID: OIDC client ID
  * - OIDC_CLIENT_SECRET: OIDC client secret
+ * - OIDC_TOKEN_ENDPOINT: Optional server-side token endpoint override, for
+ *   example an internal endpoint when the public issuer passes through a WAF.
  * - SSO_ENABLED: "true" to enable SSO, otherwise disabled.
  *   (Also accepts NEXT_PUBLIC_SSO_ENABLED for backward compatibility.)
  *   If SSO does not appear enabled: check window.__APP_CONFIG__ in the browser.
@@ -46,7 +54,6 @@ export const ENABLE_REFRESH_TOKEN = process.env.OIDC_ENABLE_REFRESH_TOKEN !== "f
 // If not set, will auto-detect from common claim names
 export const GROUP_CLAIM = process.env.OIDC_GROUP_CLAIM || "";
 
-// assisted-by claude code claude-sonnet-4-6
 // OIDC_GROUP_INCLUDELIST: comma-separated regex patterns. When set, only groups
 // whose name matches at least one pattern are passed to the reconciler.
 // Unset means all groups are included (existing behaviour).
@@ -252,6 +259,26 @@ async function reconcileLoginGroupsFromClaims(input: {
   }
 }
 
+async function reconcileLoginAdminAccess(input: {
+  subject?: string;
+  email?: string;
+  isAuthorized: boolean;
+  isAdmin: boolean;
+  isBootstrapAdmin: boolean;
+  isOidcAdmin: boolean;
+  oidcProviderId: string;
+}): Promise<void> {
+  try {
+    const { reconcileLoginOpenFgaAccess } = await import("@/lib/rbac/login-openfga-bootstrap");
+    await reconcileLoginOpenFgaAccess({
+      ...input,
+      oidcAdminGroup: REQUIRED_ADMIN_GROUP,
+    });
+  } catch (error) {
+    console.warn("[Auth] Login OpenFGA bootstrap failed:", error);
+  }
+}
+
 function hasConfiguredGroup(groups: string[], requiredGroup: string): boolean {
   if (!requiredGroup) return false;
   const requiredLower = requiredGroup.toLowerCase();
@@ -301,45 +328,8 @@ export function canViewAdminDashboard(groups: string[]): boolean {
   });
 }
 
-/** Reset in-flight refresh map (for testing only). */
-export function _resetInflightRefreshes(): void {
-  _inflightRefreshes.clear();
-}
-
-// Safety net 1: In-flight deduplication.
-// Maps the current refresh token → the pending exchange Promise so that
-// concurrent callers (refetchInterval + TokenExpiryGuard) share one HTTP
-// request instead of racing and triggering invalid_grant with rotating tokens.
-type ExchangeResult = {
-  access_token: string;
-  id_token?: string;
-  refresh_token?: string;
-  expires_in?: number;
-} | null; // null = graceful race (see safety net 2)
-
-type OidcExchangeResponse = Exclude<ExchangeResult, null> & {
-  error?: string;
-  error_description?: string;
-};
-
-const _inflightRefreshes = new Map<string, Promise<ExchangeResult>>();
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Server-side token store
-// ─────────────────────────────────────────────────────────────────────────────
-// Large OAuth tokens (accessToken, refreshToken, idToken) are offloaded from
-// the JWT cookie into a two-level store (L1 in-memory + L2 MongoDB) so the
-// encrypted cookie stays under the 4096-byte browser limit.
-//
-// L1: per-pod Map with 60s TTL — zero-latency for the common case.
-// L2: MongoDB collection `auth_token_cache` — shared across all replicas,
-//     tokens AES-256-GCM encrypted at rest (key derived from NEXTAUTH_SECRET).
-//
-// See: https://github.com/caipe-io/ai-platform-engineering/issues/1986
-import { getStoredTokens, storeTokens, resetTokenStore } from './auth-token-store';
-
-// Claim groups are only needed for in-process authorization checks and are
-// re-populated on login and every token refresh. They stay in L1 only.
+// Claim-group bookkeeping is separate from credentials. Identity-mapping
+// normalization remains a separate workstream.
 const _claimGroupsCache = new Map<string, { groups: string[]; checkedAt: number }>();
 
 export function cacheOidcClaimGroups(sub: string | undefined, groups: string[]): void {
@@ -352,187 +342,73 @@ export function getCachedOidcClaimGroups(sub: string | undefined): string[] {
   return _claimGroupsCache.get(sub)?.groups ?? [];
 }
 
-/** Reset server-side token store (for testing only). */
+/** Reset claim-group bookkeeping (for testing only). */
 export function _resetServerTokenStore(): void {
   _claimGroupsCache.clear();
-  resetTokenStore();
 }
 
-/**
- * Refresh the access token using the refresh token
- *
- * This function calls the OIDC token endpoint to exchange a refresh_token
- * for a new access_token and id_token.
- *
- * Safety nets:
- *   1. In-flight deduplication: concurrent calls with the same refresh token
- *      share a single HTTP exchange rather than racing.
- *   2. Graceful invalid_grant: if the provider rejects the token but the
- *      access token is still valid, we treat it as a race (another instance
- *      already refreshed) and return the existing token without an error.
- *
- * @param token - The JWT token containing the refresh token
- * @returns Updated token with new access_token and expiry
- */
-async function refreshAccessToken(token: {
-  accessToken?: string;
-  refreshToken?: string;
-  expiresAt?: number;
-  [key: string]: unknown;
-}) {
-  try {
-    const issuer = process.env.OIDC_ISSUER;
-    // Server-side calls (discovery + token refresh) prefer OIDC_DISCOVERY_URL so
-    // they can use the Docker-internal hostname while OIDC_ISSUER stays
-    // browser-facing. See provider config below for full rationale.
-    const serverIssuer = process.env.OIDC_DISCOVERY_URL || issuer;
-    const clientId = process.env.OIDC_CLIENT_ID;
-    const clientSecret = process.env.OIDC_CLIENT_SECRET;
-
-    if (!issuer || !clientId || !clientSecret) {
-      console.error("[Auth] Missing OIDC configuration for token refresh");
-      return {
-        ...token,
-        error: "RefreshTokenMissingConfig",
-      };
-    }
-
-    if (!token.refreshToken) {
-      console.error("[Auth] No refresh token available");
-      return {
-        ...token,
-        error: "RefreshTokenMissing",
-      };
-    }
-
-    const currentRefreshToken = token.refreshToken as string;
-
-    // Safety net 1: join an in-flight exchange for the same refresh token
-    const existing = _inflightRefreshes.get(currentRefreshToken);
-    if (existing) {
-      console.log("[Auth] Joining in-flight token exchange (concurrent refresh detected)");
-      const result = await existing;
-      if (result === null) {
-        // Another caller already handled the race; current access token is still valid
-        return { ...token, error: undefined };
-      }
-      return {
-        ...token,
-        accessToken: result.access_token,
-        idToken: result.id_token,
-        expiresAt: Math.floor(Date.now() / 1000) + (result.expires_in || 3600),
-        refreshToken: result.refresh_token ?? currentRefreshToken,
-        error: undefined,
-      };
-    }
-
-    // Inner function that performs the actual HTTP exchange.
-    // Returns the token data on success, null for graceful races, or throws on real errors.
-    const doExchange = async (): Promise<ExchangeResult> => {
-      // Discover the token endpoint from the OIDC issuer's well-known configuration.
-      // Falls back to Keycloak-style path if discovery fails.
-      let tokenEndpoint: string;
-      try {
-        const wellKnownUrl = `${serverIssuer}/.well-known/openid-configuration`;
-        const discoveryResponse = await fetch(wellKnownUrl, { next: { revalidate: 3600 } });
-        if (discoveryResponse.ok) {
-          const discoveryDoc = await discoveryResponse.json();
-          tokenEndpoint = discoveryDoc.token_endpoint;
-          console.log("[Auth] Token endpoint from OIDC discovery:", tokenEndpoint);
-        } else {
-          console.warn("[Auth] OIDC discovery failed, falling back to Keycloak-style path");
-          tokenEndpoint = `${serverIssuer}/protocol/openid-connect/token`;
-        }
-      } catch (discoveryError) {
-        console.warn("[Auth] OIDC discovery error, falling back to Keycloak-style path:", discoveryError);
-        tokenEndpoint = `${serverIssuer}/protocol/openid-connect/token`;
-      }
-
-      console.log("[Auth] Refreshing access token...");
-
-      const response = await fetch(tokenEndpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: new URLSearchParams({
-          client_id: clientId!,
-          client_secret: clientSecret!,
-          grant_type: "refresh_token",
-          refresh_token: currentRefreshToken,
-        }),
-      });
-
-      // Check content-type before parsing - OIDC providers may return HTML error pages
-      const contentType = response.headers.get("content-type") || "";
-      let data: OidcExchangeResponse;
-
-      if (contentType.includes("application/json")) {
-        data = await response.json() as OidcExchangeResponse;
-      } else {
-        const text = await response.text();
-        console.error("[Auth] Token refresh returned non-JSON response:", text.substring(0, 200));
-        throw new Error("RefreshTokenExpired");
-      }
-
-      if (!response.ok) {
-        // Safety net 2: graceful invalid_grant handling.
-        // When a peer (another Next.js instance or refetchInterval) already consumed
-        // the rotating refresh token, we get invalid_grant back. If the access token
-        // is still valid, treat this as a benign race rather than forcing a logout.
-        if (data.error === "invalid_grant") {
-          const now = Math.floor(Date.now() / 1000);
-          const expiresAt = token.expiresAt as number | undefined;
-          if (expiresAt && expiresAt > now) {
-            console.warn(
-              "[Auth] invalid_grant with valid access token — concurrent refresh race detected, keeping current token"
-            );
-            return null; // Signal: no error, keep existing token
-          }
-        }
-        console.error("[Auth] Token refresh failed:", data);
-        throw new Error("RefreshTokenExpired");
-      }
-
-      console.log("[Auth] Token refreshed successfully");
-      return data as ExchangeResult;
-    };
-
-    // Register the exchange Promise so concurrent callers can join it (safety net 1)
-    const exchangePromise = doExchange();
-    _inflightRefreshes.set(currentRefreshToken, exchangePromise);
-
-    let result: ExchangeResult;
-    try {
-      result = await exchangePromise;
-    } finally {
-      _inflightRefreshes.delete(currentRefreshToken);
-    }
-
-    if (result === null) {
-      // Graceful race: access token still valid, no logout needed
-      return { ...token, error: undefined };
-    }
-
-    return {
-      ...token,
-      accessToken: result.access_token,
-      idToken: result.id_token,
-      expiresAt: Math.floor(Date.now() / 1000) + (result.expires_in || 3600),
-      refreshToken: result.refresh_token ?? currentRefreshToken, // Use new refresh token if provided
-      error: undefined, // Clear any previous errors
-    };
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    if (errorMessage === "RefreshTokenExpired") {
-      return { ...token, error: "RefreshTokenExpired" };
-    }
-    console.error("[Auth] Error refreshing access token:", error);
-    return {
-      ...token,
-      error: "RefreshTokenError",
-    };
+async function refreshAccessToken(token: JWT): Promise<JWT> {
+  if (!token.sessionId || !token.sub || !token.sessionVersion) {
+    return { ...token, accessToken: undefined, error: 'SessionExpired' };
   }
+  try {
+    const stored = await refreshSession(token.sessionId, token.sub, token.sessionVersion, exchangeRefreshToken);
+    return { ...token, ...stored, error: undefined };
+  } catch (error) {
+    return { ...token, accessToken: undefined, refreshToken: undefined, expiresAt: undefined,
+      error: error instanceof SessionExpiredError ? 'SessionExpired' : 'SessionUnavailable' };
+  }
+}
+
+// OIDC_DISCOVERY_URL is the server-side realm URL. OIDC_ISSUER is the URL the
+// browser and issued tokens use. They differ for the --no-ingress SSH path:
+// the browser reaches localhost:7080 through SSH, while the UI pod reaches
+// caipe-keycloak:8080 inside the cluster.
+const browserOidcIssuer = process.env.OIDC_ISSUER?.replace(/\/+$/, "");
+const serverOidcIssuer = (process.env.OIDC_DISCOVERY_URL || process.env.OIDC_ISSUER)?.replace(/\/+$/, "");
+const hasSplitOidcEndpoints = Boolean(browserOidcIssuer && serverOidcIssuer && browserOidcIssuer !== serverOidcIssuer);
+const userInfoGroupGrants = new Map<string, number>();
+const USERINFO_GROUP_GRANT_MS = 15_000;
+const MAX_USERINFO_GROUP_GRANTS = 512;
+
+export async function hasRequiredBearerGroup(
+  accessToken: string,
+  subject: string | undefined,
+  verifiedClaims: Record<string, unknown> = {},
+): Promise<boolean> {
+  if (!REQUIRED_GROUP || hasRequiredGroup(extractGroups(verifiedClaims))) return true;
+  if (!subject || !serverOidcIssuer) return false;
+  const lookup = opaqueSecretDigest(JSON.stringify([subject, accessToken]));
+  if ((userInfoGroupGrants.get(lookup) ?? 0) > Date.now()) return true;
+  userInfoGroupGrants.delete(lookup);
+
+  // Bind UserInfo group claims to the subject of the already verified access token.
+  const realm = serverOidcIssuer.replace(/\/\.well-known\/openid-configuration$/, "");
+  let response: Response;
+  try {
+    response = await fetch(`${realm}/protocol/openid-connect/userinfo`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    throw new ApiError("Sign-in group information is temporarily unavailable.", 503, "AUTH_BACKEND_ERROR");
+  }
+  if (response.status === 401 || response.status === 403) return false;
+  if (!response.ok) throw new ApiError("Sign-in group information is temporarily unavailable.", 503, "AUTH_BACKEND_ERROR");
+
+  const claims: unknown = await response.json().catch(() => null);
+  if (!claims || typeof claims !== "object" || !("sub" in claims) || claims.sub !== subject) return false;
+  const allowed = hasRequiredGroup(extractGroups(claims as Record<string, unknown>));
+  if (allowed) {
+    if (userInfoGroupGrants.size >= MAX_USERINFO_GROUP_GRANTS) {
+      const oldest = userInfoGroupGrants.keys().next().value;
+      if (oldest !== undefined) userInfoGroupGrants.delete(oldest);
+    }
+    userInfoGroupGrants.set(lookup, Date.now() + USERINFO_GROUP_GRANT_MS);
+  }
+  return allowed;
 }
 
 export const authOptions: NextAuthOptions = {
@@ -541,26 +417,49 @@ export const authOptions: NextAuthOptions = {
       id: "oidc",
       name: "SSO",
       type: "oauth",
+      ...(browserOidcIssuer ? { issuer: browserOidcIssuer } : {}),
       // OIDC_DISCOVERY_URL lets server-side discovery use a Docker-internal URL
       // (e.g. http://keycloak:7080/realms/caipe) while OIDC_ISSUER stays as the
       // browser-facing URL (e.g. http://localhost:7080/realms/caipe) so the
       // "iss" claim in JWTs validates against what the browser was redirected to.
       // Falls back to OIDC_ISSUER when not set (single-URL deployments).
-      wellKnown: process.env.OIDC_DISCOVERY_URL
-        ? `${process.env.OIDC_DISCOVERY_URL}/.well-known/openid-configuration`
-        : process.env.OIDC_ISSUER
-          ? `${process.env.OIDC_ISSUER}/.well-known/openid-configuration`
-          : undefined,
+      // When the browser and server use different OIDC origins, do not feed
+      // NextAuth discovery metadata with the internal issuer. openid-client
+      // validates the metadata issuer and would reject it before redirecting
+      // the browser. The explicit endpoints below preserve the split while
+      // single-origin deployments continue to use discovery.
+      wellKnown: !hasSplitOidcEndpoints && (process.env.OIDC_DISCOVERY_URL || process.env.OIDC_ISSUER)
+        ? `${process.env.OIDC_DISCOVERY_URL || process.env.OIDC_ISSUER}/.well-known/openid-configuration`
+        : undefined,
       // Keycloak issues regular refresh tokens for confidential clients
       // without needing offline_access scope. Requesting offline_access
       // requires extra Keycloak config and causes login failures if not
       // enabled on the client/realm. Regular refresh tokens are sufficient.
       authorization: {
+        ...(browserOidcIssuer
+          ? { url: `${browserOidcIssuer}/protocol/openid-connect/auth` }
+          : {}),
         params: {
           scope: "openid email profile groups",
           ...(process.env.OIDC_IDP_HINT ? { kc_idp_hint: process.env.OIDC_IDP_HINT } : {}),
         }
       },
+      // Keep the callback's token and profile calls on the in-cluster URL when
+      // discovery is served by an internal Keycloak service. Without explicit
+      // endpoints NextAuth follows the internal URLs from discovery, which is
+      // correct for the pod but makes the browser redirect to an unresolvable
+      // Kubernetes service name in SSH port-forward mode.
+      ...(serverOidcIssuer
+        ? {
+            jwks_endpoint: `${serverOidcIssuer}/protocol/openid-connect/certs`,
+            token: {
+              url: `${serverOidcIssuer}/protocol/openid-connect/token`,
+            },
+            userinfo: {
+              url: `${serverOidcIssuer}/protocol/openid-connect/userinfo`,
+            },
+          }
+        : {}),
       idToken: true,
       checks: ["pkce", "state"],
       clientId: process.env.OIDC_CLIENT_ID,
@@ -594,12 +493,12 @@ export const authOptions: NextAuthOptions = {
     },
   ],
   callbacks: {
+    async signIn() {
+      return isMongoDBConfigured ? true : '/login?error=SessionStorageRequired';
+    },
     async jwt({ token, account, profile, trigger, session: updateData }) {
-      // Strip idToken from existing sessions — it adds ~1KB and pushes
-      // the cookie over the 4096-byte limit, causing chunking loops.
-      if (token.idToken) {
-        delete token.idToken;
-      }
+      // Infrastructure errors must not trigger refresh or masquerade as logout.
+      if (token.error && !account) return token;
 
       // Force-refresh when admin changes roles/permissions and calls
       // update({ forceRefresh: true }) from the client.
@@ -617,9 +516,11 @@ export const authOptions: NextAuthOptions = {
 
       // Initial sign in - persist the OAuth tokens (NOT id_token).
       if (account) {
+        if (!token.sub || !account.access_token) throw new SessionExpiredError();
         token.accessToken = account.access_token;
         token.refreshToken = account.refresh_token;
-        token.expiresAt = account.expires_at;
+        token.expiresAt = accessTokenExpiry(account.access_token, account.expires_at);
+        token.error = undefined;
 
         // Calculate refresh token expiry if refresh_expires_in is provided
         // Some OIDC providers (like Keycloak) include this field
@@ -647,6 +548,13 @@ export const authOptions: NextAuthOptions = {
         }
       }
 
+      if (account && token.sub && token.accessToken && token.expiresAt !== undefined) {
+        Object.assign(token, await createSession(token.sub, {
+          accessToken: token.accessToken, refreshToken: token.refreshToken,
+          expiresAt: token.expiresAt, refreshTokenExpiresAt: token.refreshTokenExpiresAt,
+        }), { sessionFormat: SESSION_FORMAT });
+      }
+
       // Extract and check groups from profile (but DON'T store them - too large!)
       if (profile) {
         // Cast profile to Record for group extraction
@@ -667,6 +575,7 @@ export const authOptions: NextAuthOptions = {
         const email = profileData.email as string | undefined;
         const adminViaBootstrap = isBootstrapAdmin(email);
         const adminViaGroup = isAdminUser(groups);
+        const providerId = resolveLoginProviderId(profileData);
         token.role = adminViaBootstrap || adminViaGroup ? 'admin' : 'user';
 
         if (adminViaBootstrap) {
@@ -676,7 +585,7 @@ export const authOptions: NextAuthOptions = {
           console.log(`[Auth JWT] ✅ Admin group detected for ${email}; OpenFGA admin bootstrap will reconcile`);
         }
 
-        // Extract org claim for multi-tenant isolation (FR-020)
+        // Extract org claim for multi-tenant isolation
         if (typeof profileData.org === "string") {
           token.org = profileData.org;
         }
@@ -693,26 +602,34 @@ export const authOptions: NextAuthOptions = {
           (profileData.name as string | undefined) ??
           (profileData.preferred_username as string | undefined);
 
-        await import("@/lib/rbac/login-openfga-bootstrap")
-          .then(({ reconcileLoginOpenFgaAccess }) =>
-            reconcileLoginOpenFgaAccess({
-              subject,
-              email,
-              isAuthorized: token.isAuthorized === true,
-              isAdmin: token.role === "admin",
-            })
-          )
-          .catch((error) => {
-            console.warn("[Auth] Login OpenFGA bootstrap failed:", error);
-          });
+        await reconcileLoginAdminAccess({
+          subject,
+          email,
+          isAuthorized: token.isAuthorized === true,
+          isAdmin: token.role === "admin",
+          isBootstrapAdmin: adminViaBootstrap,
+          isOidcAdmin: adminViaGroup,
+          oidcProviderId: providerId,
+        });
 
         await reconcileLoginGroupsFromClaims({
           subject,
           email,
           displayName,
           groups,
-          providerId: resolveLoginProviderId(profileData),
+          providerId,
         });
+
+        if (subject && (token.isAuthorized === true || adminViaBootstrap)) {
+          try {
+            const { backfillMissingUserNamesFromClaims } = await import("@/lib/rbac/keycloak-admin");
+            const repairedName = await backfillMissingUserNamesFromClaims(subject, profileData);
+            if (repairedName) token.name = repairedName;
+          } catch (error) {
+            // Profile repair must not prevent an otherwise valid sign-in.
+            console.warn("[Auth] Could not backfill missing profile names:", error instanceof Error ? error.message : "profile update failed");
+          }
+        }
       }
 
       // NOTE: When trigger === "update" (from updateSession() or refetchInterval),
@@ -737,27 +654,11 @@ export const authOptions: NextAuthOptions = {
             return token;
           }
 
-          // Don't attempt refresh if suppressed (graceful invalid_grant already handled)
-          // This prevents infinite refresh loops when the refresh token is consumed but
-          // the access token is still valid.
-          const suppressedUntil = token.refreshSuppressedUntil as number | undefined;
-          if (suppressedUntil && now < suppressedUntil) {
-            return token;
-          }
-
           console.debug(`[Auth] Token expires in ${timeUntilExpiry}s, attempting refresh...`);
 
           // Only attempt refresh if we have a refresh token
           if (token.refreshToken) {
             const refreshedToken = await refreshAccessToken(token) as typeof token;
-
-            // If refresh returned the same access token (graceful invalid_grant race),
-            // suppress further refresh attempts until the token expires to prevent
-            // an infinite refresh loop.
-            if (!refreshedToken.error && refreshedToken.accessToken === token.accessToken) {
-              console.log(`[Auth] Refresh suppressed — access token still valid for ${timeUntilExpiry}s, will not retry`);
-              return { ...refreshedToken, refreshSuppressedUntil: expiresAt };
-            }
 
             // Re-evaluate group authorization every 4 hours using claims from
             // the fresh id_token. This ensures revoked group membership takes
@@ -772,14 +673,49 @@ export const authOptions: NextAuthOptions = {
             if (shouldRecheckGroups) {
               try {
                 const claims = decodeJwt(refreshedToken.idToken as string);
-                const groups = extractGroups(claims as Record<string, unknown>);
-                cacheOidcClaimGroups(token.sub as string | undefined, groups);
+                const claimData = claims as Record<string, unknown>;
+                const groups = extractGroups(claimData);
+                const subject =
+                  (claimData.sub as string | undefined) ??
+                  (refreshedToken.sub as string | undefined) ??
+                  (token.sub as string | undefined);
+                const email =
+                  (claimData.email as string | undefined) ??
+                  (refreshedToken.email as string | undefined) ??
+                  (token.email as string | undefined);
+                const displayName =
+                  (claimData.name as string | undefined) ??
+                  (claimData.preferred_username as string | undefined);
+                const isAuthorized = hasRequiredGroup(groups);
+                const adminViaBootstrap = isBootstrapAdmin(email);
+                const adminViaGroup = isAdminUser(groups);
+                const providerId = resolveLoginProviderId(claimData);
+                cacheOidcClaimGroups(subject, groups);
                 console.log(`[Auth] Re-evaluating groups from refreshed id_token (last checked ${Math.round((now - lastGroupCheck) / 3600)}h ago), count: ${groups.length}`);
+
+                await reconcileLoginAdminAccess({
+                  subject,
+                  email,
+                  isAuthorized,
+                  isAdmin: adminViaBootstrap || adminViaGroup,
+                  isBootstrapAdmin: adminViaBootstrap,
+                  isOidcAdmin: adminViaGroup,
+                  oidcProviderId: providerId,
+                });
+                await reconcileLoginGroupsFromClaims({
+                  subject,
+                  email,
+                  displayName,
+                  groups,
+                  providerId,
+                });
+
                 return {
                   ...refreshedToken,
-                  isAuthorized: hasRequiredGroup(groups),
-                  role: refreshedToken.role === 'admin' ? 'admin' : 'user',
+                  isAuthorized,
+                  role: adminViaBootstrap || adminViaGroup ? 'admin' : 'user',
                   canViewAdmin: canViewAdminDashboard(groups),
+                  canAccessDynamicAgents: canAccessDynamicAgents(groups),
                   groupsCheckedAt: now,
                 };
               } catch (err) {
@@ -804,9 +740,13 @@ export const authOptions: NextAuthOptions = {
       // Don't store full tokens in session - they're huge (2KB+ each)
       // Only store what the client actually needs
 
-      if (!token.error && token.sub && !token.accessToken) {
-        token.error = "AccessTokenMissing";
+      if (!token.error && (!token.accessToken || !token.expiresAt || token.expiresAt <= Math.floor(Date.now() / 1000))) {
+        token.error = "SessionExpired";
       }
+      // Direct getServerSession callers must not see a usable identity on failure.
+      if (token.error) return { expires: session.expires, error: token.error };
+      if (token.sessionExpiresAt) session.expires = new Date(token.sessionExpiresAt * 1000).toISOString();
+      session.accessToken = undefined;
 
       // Only pass tokens if they're valid (not expired)
       if (!token.error) {
@@ -833,19 +773,6 @@ export const authOptions: NextAuthOptions = {
       // OpenFGA-backed BFF/resource checks, not OIDC/AD group claims.
       session.canAccessDynamicAgents = true;
 
-      // If token refresh failed or the server-side token cache was lost,
-      // mark session as invalid and DON'T include tokens.
-      if (
-        token.error === "RefreshTokenExpired" ||
-        token.error === "RefreshTokenError" ||
-        token.error === "AccessTokenMissing"
-      ) {
-        console.error(`[Auth] Session invalid due to: ${token.error}`);
-        session.error = token.error;
-        // Clear tokens from session to reduce cookie size
-        session.accessToken = undefined;
-      }
-
       // User info is already populated by NextAuth from the profile() callback
       // We don't store profile in token anymore (saves session cookie size)
       // Just pass through the sub if available
@@ -863,60 +790,43 @@ export const authOptions: NextAuthOptions = {
   },
   session: {
     strategy: "jwt",
-    maxAge: 24 * 60 * 60, // 24 hours
+    maxAge: SESSION_MAX_AGE, // Shared record also enforces absolute lifetime
   },
-  // Custom encode/decode: offload large OAuth tokens (refreshToken, idToken)
-  // to server-side memory so the encrypted cookie stays under 4096 bytes.
-  // The JWT callback and session callback are unaffected — tokens are
-  // transparently rehydrated on decode and stripped on encode.
+  // Cookies identify a login, never carry a second source of credential truth.
   jwt: {
     async encode({ token, secret, maxAge }) {
-      if (token?.sub) {
-        // Token persistence is deliberately best-effort. The L1 cache is
-        // updated synchronously by storeTokens; waiting for a remote MongoDB
-        // write here would block SSR and App Router navigations when the
-        // database is temporarily unavailable.
-        void storeTokens(token.sub, {
-          accessToken: token.accessToken as string | undefined,
-          refreshToken: token.refreshToken as string | undefined,
-          idToken: token.idToken as string | undefined,
-        }).catch((error) => {
-          console.error("[Auth] Failed to persist token metadata:", error);
-        });
-      }
-      const slimToken = { ...(token ?? {}) } as Record<string, unknown>;
-      delete slimToken.accessToken;
-      delete slimToken.refreshToken;
-      delete slimToken.idToken;
-      // Dynamic import avoids top-level ESM/CJS conflict with jose in test environments
+      const slimToken = { ...(token ?? {}) };
+      for (const key of ['accessToken', 'refreshToken', 'idToken', 'expiresAt',
+        'refreshTokenExpiresAt', 'sessionVersion', 'sessionExpiresAt', 'error']) delete slimToken[key];
       const { encode } = await import("next-auth/jwt");
       return encode({ token: slimToken, secret, maxAge });
     },
     async decode({ token, secret }) {
       const { decode } = await import("next-auth/jwt");
       const decoded = await decode({ token, secret });
-      // Test and short-lived local cookies may already carry the access token.
-      // Avoid an unnecessary MongoDB lookup in that case; production cookies
-      // created by the custom encoder omit these fields and still rehydrate
-      // from the server-side token store as before.
-      if (
-        decoded?.sub &&
-        !decoded.accessToken &&
-        !decoded.refreshToken &&
-        !decoded.idToken
-      ) {
-        const stored = await getStoredTokens(decoded.sub);
-        if (stored) {
-          if (stored.accessToken) decoded.accessToken = stored.accessToken;
-          if (stored.refreshToken) decoded.refreshToken = stored.refreshToken;
-          if (stored.idToken) decoded.idToken = stored.idToken;
-        }
+      if (!decoded) return null;
+      // Reject old cookies, including self-contained test cookies. No legacy fallback.
+      for (const key of ['accessToken', 'refreshToken', 'idToken', 'expiresAt',
+        'refreshTokenExpiresAt', 'sessionVersion', 'sessionExpiresAt', 'error']) delete decoded[key];
+      if (decoded.sessionFormat !== SESSION_FORMAT || !decoded.sessionId || !decoded.sub) {
+        return { ...decoded, error: 'SessionExpired' };
       }
-      return decoded;
+      try {
+        return { ...decoded, ...await getStoredSession(decoded.sessionId, decoded.sub) };
+      } catch (error) {
+        // Throwing here makes NextAuth clear the cookie even for a database outage.
+        return { ...decoded, error: error instanceof SessionExpiredError ? 'SessionExpired' : 'SessionUnavailable' };
+      }
     },
   },
-  // Explicitly disable session store (we use JWT only)
-  // This prevents NextAuth from trying to write SST files
+  events: {
+    async signOut({ token }) {
+      if (token?.sessionId && token.sub && token.sessionFormat === SESSION_FORMAT) {
+        await revokeSession(token.sessionId, token.sub);
+      }
+    },
+  },
+  // NextAuth manages protected cookies; our session module owns MongoDB records.
   adapter: undefined,
   cookies: {
     sessionToken: {
@@ -935,7 +845,7 @@ export const authOptions: NextAuthOptions = {
           process.env.NODE_ENV === 'production' &&
           (process.env.NEXTAUTH_URL ?? '').startsWith('https://'),
         // Reduce session cookie size by not storing everything in cookie
-        maxAge: 24 * 60 * 60, // 24 hours
+        maxAge: SESSION_MAX_AGE, // Shared record also enforces absolute lifetime
       },
     },
   },
@@ -969,7 +879,7 @@ declare module "next-auth" {
     role?: 'admin' | 'user';
     canViewAdmin?: boolean; // Whether user can view admin dashboard (read-only)
     canAccessDynamicAgents?: boolean; // Legacy context flag; OpenFGA authorizes agents
-    org?: string;           // Tenant identifier from org claim (FR-020)
+    org?: string;           // Tenant identifier from org claim
   }
 }
 
@@ -985,7 +895,10 @@ declare module "next-auth/jwt" {
     canViewAdmin?: boolean;
     canAccessDynamicAgents?: boolean; // Legacy context flag; OpenFGA authorizes agents
     groupsCheckedAt?: number; // Unix timestamp of last group re-evaluation
-    refreshSuppressedUntil?: number; // Unix timestamp — skip refresh attempts until this time (set after graceful invalid_grant)
-    org?: string;           // Tenant identifier from org claim (FR-020)
+    sessionId?: string;
+    sessionFormat?: number;
+    sessionVersion?: number;
+    sessionExpiresAt?: number;
+    org?: string;           // Tenant identifier from org claim
   }
 }

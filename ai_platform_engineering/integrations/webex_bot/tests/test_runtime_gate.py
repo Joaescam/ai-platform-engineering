@@ -9,6 +9,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+import pytest
+
 from ai_platform_engineering.integrations.webex_bot.app import (
     REASON_COMMAND_HANDLED,
     REASON_BOT_NOT_ASSIGNED,
@@ -136,6 +138,42 @@ class FakeDispatcher:
         self.calls.append(payload)
 
 
+@pytest.mark.parametrize(("text", "mentioned", "allowed", "expected_reason"), [
+    ("Example Bot correction: Use the secondary region.", True, True, "Use the secondary region."),
+    ("@Example Bot 👎 Use the secondary region.", True, True, "Use the secondary region."),
+    ("correction: Use the secondary region.", False, True, None),
+    ("Example Bot correction: Use the secondary region.", True, False, None),
+])
+def test_space_correction_requires_a_direct_bot_mention_and_current_grant(
+    text: str, mentioned: bool, allowed: bool, expected_reason: str | None,
+) -> None:
+    dispatcher = FakeDispatcher()
+    sender = FakeIdentityLinker(keycloak_user_id="example-second-participant")
+    result = asyncio.run(handle_webex_message(
+        {
+            **_event(person_id="example-second-person", text=text),
+            "botName": "Example Bot",
+            "botMentioned": True,
+            "botExplicitlyMentioned": mentioned,
+            "parentId": "example-thread-root",
+            "id": "example-correction",
+        },
+        identity_linker=sender, team_resolver=FakeTeamResolver(), obo_exchanger=FakeOboExchanger(),
+        rebac_checker=FakeRebacChecker(allowed=allowed, reason="allowed" if allowed else "missing_space_grant"),
+        route_resolver=FakeRouteResolver(), dispatcher=dispatcher,
+    ))
+    if expected_reason is None:
+        assert result.ignored
+        assert dispatcher.calls == []
+    else:
+        assert result.dispatched
+        (payload,) = dispatcher.calls
+        assert payload["keycloak_user_id"] == "example-second-participant"
+        assert payload["obo_token"] == "obo-access"
+        assert payload["feedback_reason"] == expected_reason
+        assert payload["thread_parent_id"] == "example-thread-root"
+
+
 def test_unlinked_webex_user_denies_before_dispatch() -> None:
     dispatcher = FakeDispatcher()
     result = asyncio.run(
@@ -148,7 +186,7 @@ def test_unlinked_webex_user_denies_before_dispatch() -> None:
     )
     assert result.allowed is False
     assert result.reason_code == REASON_USER_NOT_LINKED
-    assert result.linking_url == "https://ui.example/api/auth/webex-link?x=1"
+    assert result.linking_url == "https://ui.example/api/auth/webex-link?x=1&bot_id=primary"
     assert dispatcher.calls == []
     # Passive channel message (no @mention, no direct room) — must not be
     # flagged as explicit, so the responder stays silent.

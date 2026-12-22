@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter,useSearchParams } from "next/navigation";
-import { use,useEffect,useMemo,useState } from "react";
+import { use,useEffect,useMemo,useRef,useState } from "react";
 
 import { AuthGuard } from "@/components/auth-guard";
 import {
@@ -25,16 +25,9 @@ import type { AgentSkill } from "@/types/agent-skill";
 //
 // Query params:
 //   ?tab=files|overview|tools|history  — canonical tab ids
-//   ?tab=variables                     — legacy, remaps to `files`
-//                                        (Variables editor was folded
-//                                        into the Files step as a
-//                                        collapsible side-panel)
+//   ?tab=variables                     — alias for `files`
 //   ?tab=scan                          — alias for `history`
-//                                        (the step is now
-//                                        labelled "Scan skill")
-//   ?tab=test                          — legacy, remaps to
-//                                        Overview (Test tab
-//                                        was removed)
+//   ?tab=test                          — alias for `overview`
 //   ?backHref=/path                    — override Back link
 // ---------------------------------------------------------------------------
 
@@ -95,9 +88,12 @@ export default function SkillWorkspacePage({
   const [ready, setReady] = useState(isNew);
   const [notFound, setNotFound] = useState(false);
 
-  // Lazy-load the store if empty.
+  // Lazy-load the store if empty. Attempt once: catalog-only skills never
+  // appear in the store, so it can legitimately stay empty after loading.
+  const loadAttempted = useRef(false);
   useEffect(() => {
-    if (!isNew && configs.length === 0 && !isLoading) {
+    if (!isNew && configs.length === 0 && !isLoading && !loadAttempted.current) {
+      loadAttempted.current = true;
       loadSkills();
     }
   }, [isNew, configs.length, isLoading, loadSkills]);

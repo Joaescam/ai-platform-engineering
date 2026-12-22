@@ -6,6 +6,21 @@ This directory contains automated workflows for the AI Platform Engineering proj
 
 See the `.github/workflows/` directory for the full list of CI/CD workflows.
 
+### Good first issue guidance
+
+- **[Community] Post first-time contributor guidance** (`good-first-issue-guidance.yml`) posts a welcome comment on open, unlocked issues labeled `good first issue`. It also covers assigned issues. The comment links to the contributor guide and explains how to claim available work.
+- A change to this workflow on `main` backfills eligible issues and updates existing welcome comments in place when the text changes. Use **Run workflow** on `main` to repeat the backfill, including for issues labeled by automation.
+
+### MCP registry concurrency
+
+- `ci-mcp-servers.yml` and `prebuild-mcp-servers.yml` each allow at most
+  **8 image-build jobs** and **4 manifest-publishing jobs** at a time.
+- Both architectures and every selected MCP server still build; excess matrix
+  jobs queue instead of starting together. Failure reporting remains unchanged.
+- These are per-matrix limits within each workflow run. Separate runs and other
+  component workflows can publish concurrently, so this reduces bursts without
+  imposing a release-wide registry rate limit.
+
 ### PR size labels
 
 - **[Review] PR Size Label** (`pr-size-label.yml`): advisory `size/XS`–`size/XXL`
@@ -15,6 +30,11 @@ See the `.github/workflows/` directory for the full list of CI/CD workflows.
   and size-label additions/removals. Title/body edits and unrelated labels skip the job.
 - **Manual backfill after merge:** run on `main`; leave `pr_number` empty for all
   open PRs, or enter a number to refresh one PR.
+- **Permissions:** `pull-requests: write` allows PR label updates; `issues: write`
+  manages repository label definitions. Checkout needs `contents: read`.
+- **Verification:** check that each processed PR has exactly one `size/*` label.
+  A successful run can still contain warnings. Review all warnings in the labeling
+  step and verify the resulting labels before considering a backfill complete.
 - **Configuration:** `.github/pr-size/config.json` defines buckets, label metadata,
   and generated-file globs. Changes take effect from the trusted base revision.
 - **Errors:** incomplete file lists and PRs above 3,000 files keep their current
@@ -27,6 +47,34 @@ See the `.github/workflows/` directory for the full list of CI/CD workflows.
   tests without a write token. Local command: `node --test .github/pr-size/*.test.js`.
 
 ## General Information
+
+### Roadmap progress and merged work
+
+- Edit priorities, statuses, and descriptions in `docs/src/roadmap/roadmap.json`.
+  Each estimate points to the start of a window in `docs/src/pages/roadmap.tsx`.
+  Each row has one progress issue. GitHub Pages reads its closed and total
+  sub-issue counts and milestone due dates on every main publish and once a day.
+  GitHub dates take precedence over estimates. If the refresh fails, the workflow
+  leaves the last successful site deployment in place.
+- Add dated highlights to `docs/src/roadmap/recent-releases.json`, newest first,
+  with the release-notes route and feature IDs from `docs/src/features/catalog.json`.
+  The roadmap, Features page, and release notes share those links.
+- `roadmap-tracking.yml` runs after a PR merges to main. A single link in the
+  merged PR description to an open, unlocked issue in this repository gives the
+  job a target. For other work, or to check if a referenced roadmap task is
+  complete, Azure OpenAI receives the public PR title, description, changed
+  filenames, open issue titles, and excerpts from tracked epics and their
+  sub-issues. The job reuses the existing
+  `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION`
+  and `AZURE_OPENAI_API_KEY` Actions secrets. The deployment must support JSON mode.
+- Review the mode and decision in each run’s summary. `ROADMAP_TRACKING_MODE` defaults to
+  `apply`. Set the repository variable to `report` to preview decisions without
+  writing or to `off` to stop tracking.
+- In apply mode, an unambiguous match gets a PR reference on the issue. The bot can
+  close a fully delivered leaf sub-issue of an active roadmap epic or record
+  previously untracked, shipped work as a completed sub-issue. Existing GitHub
+  closing links take precedence, including links added before a retry. Reruns
+  resume a pending update from the bot’s PR comment and skip completed updates.
 
 ### Monitoring Workflows
 
@@ -117,8 +165,39 @@ jobs:
 - [GitHub Container Registry Documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
 - [act - Local GitHub Actions](https://github.com/nektos/act)
 
+
+### Release blog links
+
+`release-manual.yml` resolves the documentation link before tagging, using
+`scripts/resolve_release_blog.py`. It prefers the exact patch-release post in
+`docs/releases`, then the same minor's `.0` post, and reads the actual `slug`
+from frontmatter. Both dotted legacy slugs and current hyphenated slugs work.
+The selected version and URL pass unchanged to the draft-release job.
+
+Finalization checks the link recorded in the draft body before publication,
+retrying for about nine minutes while the independent docs deployment finishes.
+A missing, ambiguous, or unavailable link fails the step and leaves the release
+as a draft. After repairing or deploying the post, re-run the failed finalize
+job to retry publication. RC cleanup also retries when the release is already
+published. Post-release scans only follow a new publication.
+
+A stable release requires a single, non-draft post with a valid slug. An RC
+without a matching post omits the link instead of publishing a guessed URL.
+The Release Blog Links workflow runs the resolver and publication regression
+tests when their source or workflows change. Run them locally with:
+
+```bash
+uv run --no-project --with pytest==9.1.1 pytest -q tests/test_release_blog_links.py tests/test_release_finalization.py
+```
+
+
 ---
 
 **Last Updated:** October 30, 2025  
 **Maintainer:** Platform Engineering Team
 
+
+## Size-label workflow policy
+
+See the [scoped policy and administrator rollout](../actions-policies/README.md).
+The policy JSON requires administrator application; merging it does not change repository settings.

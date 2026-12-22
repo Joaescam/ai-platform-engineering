@@ -42,15 +42,27 @@ Task definitions live in MongoDB and are managed through the authenticated
 the dynamic-agents service's `/api/v1/chat/stream/start` endpoint, which runs
 it through that custom agent (its tools / system prompt / model / middleware).
 
+The picker and authenticated task writes require an enabled target with a
+Dynamic Agents model. Legacy IDs require a supported provider or a ready registered
+connection. Restore validates the historical target under the original owner's
+identity before saving. Upgrade Dynamic Agents before Autonomous Agents so the
+read-only restore check is available. If the target later
+becomes incompatible, existing history stays readable and owners can pause
+the task. The runtime checks the stored configuration after authorization
+and fails before invoking tools or a model. Choose a compatible agent for
+a replacement task. A preflight acknowledgement only confirms routing.
+
 Identity and access:
 
-- Each run carries the task owner's identity in the gateway `X-User-Context`
-  header, so the dynamic-agents service attributes the conversation to the
-  owner and enforces per-user / per-group authorization (OpenFGA) on the
-  target agent.
+- Each run uses a short-lived owner bearer obtained through RFC 8693
+  `requested_subject` token exchange and carries the same identity in
+  `X-User-Context`. Dynamic
+  Agents therefore authorizes the owner and resolves the owner's connected
+  provider credentials for MCP tools. No user access token is stored on the
+  task.
 - A missing or unauthorized agent surfaces as a failed run with a clear
   error rather than silently doing nothing.
-- Cron/interval tasks execute directly from APScheduler. Webhook deliveries
+- Cron/interval admission persists runs in MongoDB before dispatch. Webhook deliveries
   use a bounded, process-local FIFO with one active execution per task.
 - The current deployment is intentionally single-replica. See
   [Current scaling limitation](#current-scaling-limitation).
@@ -88,16 +100,18 @@ autonomous_agents/
 ## Trigger Types
 
 ### Cron
-Runs on a standard cron schedule (UTC).
+Runs on a standard cron schedule. UTC is the default; an IANA timezone can be
+selected when the schedule should follow local time and daylight-saving rules.
 
 ```yaml
 trigger:
   type: cron
-  schedule: "0 9 * * 1-5"   # 09:00 UTC, Monday-Friday
+  schedule: "0 9 * * 1-5"   # 09:00 Monday-Friday
+  timezone: "Europe/London"  # GMT in winter, BST (UTC+1) in summer
 ```
 
 ### Interval
-Runs repeatedly at a fixed time interval.
+Runs repeatedly after a fixed elapsed duration. Time zones do not apply.
 
 ```yaml
 trigger:
@@ -112,6 +126,14 @@ Runs when an external system POSTs to `/api/v1/hooks/{task_id}`.
 trigger:
   type: webhook
   provider: "github"               # UI: github, jira, slack, pagerduty
+  filter:                           # optional; works with every provider
+    conditions:                     # all conditions must match
+      - source: header
+        field: X-GitHub-Event
+        values: ["pull_request"]    # any value may match this condition
+      - source: payload
+        field: action               # bounded dot paths support nested fields
+        values: ["closed"]
   # The API requires a signing secret and securely stores it.
 ```
 
@@ -120,8 +142,23 @@ The server generates the task id and therefore the final endpoint:
 secret and returns it once after creation. Slack and PagerDuty issue their own
 secret, which the setup modal requires the user to paste back into CAIPE.
 
-The service also ships a `generic_hmac` adapter for API/configuration users,
-but it is intentionally absent from the UI task form.
+All providers using this webhook endpoint must send JSON payloads with
+`Content-Type: application/json`. Form-encoded bodies
+(`application/x-www-form-urlencoded`) cannot be parsed by the receiver, so payload
+filters do not match. A provider's successful delivery status confirms receipt, not
+execution: check the delivery's **Response** for `status: accepted` with a run id
+or `reason: filter_mismatch` with no run. After changing the content type, trigger
+a new matching event to test.
+
+For GitHub, open repository **Settings → Webhooks → your webhook** and set
+**Content type** to `application/json`.
+
+Structured filters are applied to authenticated deliveries before deduplication
+or queueing for every provider. Conditions use AND; the exact values within one
+condition use OR. Payload conditions accept bounded dot paths such as
+`event.event_type`; header conditions accept an HTTP header name. No user filter
+code or expression is executed. A non-match returns `200 ignored` and creates no
+task run, chat entry, or agent invocation.
 
 ---
 
@@ -162,12 +199,18 @@ tasks:
 | `DYNAMIC_AGENTS_TIMEOUT_SECONDS` | `300` | Deployment-wide timeout for each dynamic-agents streaming call. |
 | `DYNAMIC_AGENTS_PREFLIGHT_TIMEOUT_SECONDS` | `10` | Timeout budget for the preflight check. |
 | `DYNAMIC_AGENTS_SYSTEM_EMAIL` | `autonomous@system` | Fallback identity for tasks created before per-user ownership existed. |
+| `DYNAMIC_AGENTS_OAUTH2_TOKEN_URL` | `None` | OAuth token endpoint used for owner token exchange. |
+| `DYNAMIC_AGENTS_OAUTH2_CLIENT_ID` | `None` | Confidential client permitted to perform `requested_subject` token exchange. |
+| `DYNAMIC_AGENTS_OAUTH2_CLIENT_SECRET` | `None` | Secret for the token-exchange client. |
+| `DYNAMIC_AGENTS_OAUTH2_AUDIENCE` | `caipe-platform` | Audience requested for the minted owner bearer. |
+| `DYNAMIC_AGENTS_OAUTH2_SCOPE` | `None` | Optional scope requested during owner token exchange. |
 | `MINIMUM_SCHEDULE_INTERVAL_SECONDS` | `1800` | Minimum allowed gap between cron/interval fires. Webhook triggers are exempt. |
 | `LLM_PROVIDER` | `anthropic-claude` | Informational default; the dynamic agent's own model config governs execution. |
 | `HOST` | `0.0.0.0` | Server bind host |
 | `PORT` | `8002` | Server port |
 | `WEBHOOK_SECRET` | `None` | Global HMAC fallback for tasks without a per-task key and for the first-party follow-up bridge. New UI tasks use per-task secrets. |
-| `WEBHOOK_PROVIDERS_FILE` | bundled YAML | Optional replacement provider-adapter file. The bundled registry contains GitHub, Jira, Slack, PagerDuty, Webex, and generic HMAC. |
+| `WEBHOOK_PROVIDERS_FILE` | bundled YAML | Optional replacement adapter definitions for the supported providers. Extra adapter ids do not become task providers. |
+| `ENABLED_WEBHOOK_PROVIDERS` | `["github","jira","slack","pagerduty"]` | JSON deployment allowlist controlling which supported providers the UI offers and the service accepts. Helm sets this from `autonomous-agents.enabledWebhookProviders`. |
 | `WEBHOOK_REPLAY_WINDOW_SECONDS` | `0` | Optional replay window for adapters without a mandatory provider window. Slack always enforces its bundled 300-second window. |
 | `WEBHOOK_MAX_PAYLOAD_BYTES` | `1048576` | Maximum accepted webhook request body. Larger bodies are rejected with HTTP 413 before parsing. |
 | `WEBHOOK_MAX_PENDING_PER_TASK` | `100` | Maximum queued + running deliveries for one webhook task. Each task's FIFO still executes exactly one at a time. |
@@ -211,9 +254,10 @@ configure KMS before enabling webhook creation.
 ## Webhook Dispatch
 
 Webhook requests are HMAC-verified through the selected provider adapter,
-deduplicated through MongoDB, queued, and acknowledged with `202` plus a
+filtered, deduplicated through MongoDB, queued, and acknowledged with `202` plus a
 preallocated run id. Duplicate deliveries return `200` with the original run
-id. GitHub configuration pings are ignored without creating a run.
+id. GitHub configuration pings and filter mismatches are ignored without
+creating a run.
 
 The request body is capped at 1 MiB by default. Each task has one process-local
 FIFO consumer, so the same webhook never runs concurrently with itself.
@@ -364,7 +408,7 @@ docker run \
   --cap-drop=ALL \
   --pids-limit=256 \
   --memory=512m --cpus=1 \
-  -p 8002:8002 \
+  -p 127.0.0.1:8002:8002 \
   -e DYNAMIC_AGENTS_URL=http://host.docker.internal:8001 \
   autonomous-agents
 ```
@@ -417,6 +461,12 @@ agent. Organization admins manage team eligibility under **Admin → Security &
 Policy → Autonomous Enablement**; there is no per-agent enablement switch or
 task-oversight page.
 
+Expand an agent to compare its tasks by schedule, timezone, prompt, last run
+and status. Click a task name for its full prompt and details, or **Run history**
+for past executions in a scrollable dialog. **Edit** opens the task form;
+**Pause/Resume** controls automatic execution. **Run now** can execute a paused
+cron or interval task once while leaving its schedule paused.
+
 Each task must set a `dynamic_agent_id`; new definitions without one are
 rejected. The server generates an immutable task id. No service restart is
 required because create/update/delete operations hot-reload APScheduler or the
@@ -455,3 +505,114 @@ Follow the project-wide contribution guidelines in [AGENTS.md](../../../../AGENT
 - Branch naming: `prebuild/feat/autonomous-agents-<description>`
 - Commits: conventional commits + DCO sign-off (`git commit -s`)
 - Lint before committing: `uv run ruff check src/`
+
+### Manual runs with context
+
+`GET /api/v1/tasks/{id}` advertises `manual_run_context_version: 1`.
+Authenticated task owners and administrators can POST to
+`/api/v1/tasks/{id}/run` with `{ "request_id": "<UUID>", "context": { ... } }`.
+The task must be enabled. The raw request is limited to 32 KiB before JSON parsing.
+Context is untrusted JSON limited to 16 KiB;
+`_caipe_manual_request` is reserved for server-stamped caller provenance.
+Task instructions and tool permissions remain unchanged.
+
+The response includes `run_id`; poll the existing task run-history endpoint.
+Reuse the same request UUID after an uncertain response to get the original
+run instead of scheduling another one (within the trigger-record retention
+window). New UUIDs represent new intents. This uses the shared process-local
+FIFO, concurrency limits, backpressure and Mongo trigger claims; queued work
+is not durable across process restarts. Empty-body and `null` POSTs, `{}`, and
+JSON objects without either `request_id` or `context` preserve the legacy
+manual trigger behavior. Supplying either new field requires both. Malformed
+JSON returns 422, and the 32 KiB raw-body limit applies to every manual POST.
+
+Manual retries look up an existing claim before reserving queue capacity, so
+an already accepted request can recover its run ID even when queues are full.
+The run ID is written atomically with the manual claim; queue acceptance is
+recorded only after enqueueing succeeds. Retries return 200 only with that
+acceptance marker, a matching live FIFO entry, or a matching persisted run.
+An unconfirmed claim returns 503 with `Retry-After: 1`, even if it has a run ID.
+Clients must retain the same UUID, never accept an unconfirmed ID as success.
+
+Failed claims and failed enqueues attempt rollback without hiding the original
+error. If rollback fails, a bounded process-local cache lets the next retry
+reconcile that known-failed attempt after Mongo recovers. Recovery slots are
+reserved before claim writes; when all slots are occupied, fresh requests get
+503 before writing a claim. Failed rollback state is never evicted. New requests
+also retry the oldest rollback when capacity is full, so admission resumes when
+Mongo recovers. Unknown pending
+claims, including after a process restart, fail closed with 503 until acceptance
+can be confirmed or the claim expires; they are not speculatively executed.
+
+This API uses the existing task-management trust boundary: only the authenticated
+UI proxy may supply caller identity/admin headers. The service does not verify
+those headers independently and must remain internal; do not expose its task
+management routes directly. App bearer calls retain their existing non-admin
+role. Browser actions use the host's authenticated session proxy, preserving
+owner/admin checks rather than impersonating a task owner.
+
+The development Compose service does not publish port 8002. Use the UI's
+`/api/autonomous/...` routes for task management. For an in-container health
+check, run:
+
+```bash
+docker compose -f docker-compose.dev.yaml exec autonomous-agents \
+  python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8002/health').status)"
+```
+
+Standalone local Docker examples bind only to loopback; only trusted local
+processes may access that listener. Kubernetes ingress must stay scoped to
+webhook routes, as configured by the chart defaults.
+
+## One-off runs and saved versions
+
+1. Open **Autonomous**, expand the execution agent and select a task.
+2. In **One-off runs**, choose a date and time, optionally enter a reason or a
+   prompt for that run, then select **Schedule one-off run**. The recurring
+   schedule stays unchanged, including when it is paused.
+3. Edit a task normally. **Version history** shows the previous settings and
+   their changes. Select **Restore version** to apply saved settings as a new
+   version. Current ownership and webhook signing credentials are preserved.
+
+Agent headers show nonzero Active, Paused, Running and Failed badges. Select a
+last-run status to open its execution history.
+
+Agents with the optional Autonomous MCP can use `schedule_one_off`,
+`list_one_off_runs` and `restore_task_version`. Enable these tools through the
+existing agent editor, save, then start a new chat. Existing chats retain their
+saved agent tool selection. Each operation uses an existing `task_id` and the
+caller's authenticated identity. One-offs accept exactly one timezone-aware
+`run_at` or nonnegative `delay_minutes`, plus an optional `message_template`,
+`reason` and `metadata`.
+
+### Scheduling persistence
+
+Cron and interval occurrences are saved before dispatch in the existing
+MongoDB database's `autonomous_delayed_runs` collection, alongside explicit
+one-offs. Internal recurring entries are excluded from the one-off list and
+counts. Saved cursors recover eligible missed occurrences after restart;
+occurrences outside `misfire_grace_seconds` are not replayed. Keep one service
+replica. No additional deployment or queue service is required.
+
+Pending work survives restart. A claimed request interrupted by restart becomes
+failed for inspection, since its external actions may already have occurred.
+Automatic retries apply only to connection failures known to precede execution,
+are bounded by the task's `retry_limit`, and use exponential backoff. Pausing or
+retiming cancels obsolete pending recurring occurrences; separate one-offs stay
+queued. Deleting a task cancels its pending requests.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `MONGODB_DELAYED_RUNS_COLLECTION` | `autonomous_delayed_runs` | Persist queued occurrences and one-offs |
+| `SCHEDULE_DISPATCH_CONCURRENCY` | `5` | Bound concurrent queued executions |
+| `SCHEDULE_DISPATCH_BATCH_SIZE` | `100` | Bound requests selected on each dispatch tick |
+| `SCHEDULE_RETRY_BACKOFF_SECONDS` | `10` | Initial delay before a safe connection retry |
+
+Existing cron definitions retain APScheduler semantics. Clients may explicitly
+set `trigger.semantics="unix"` for Unix cron: weekday zero is Sunday, and
+restricted day-of-month/day-of-week fields use OR. Both dialects preserve their
+configured IANA timezone and enforce the existing minimum recurring interval.
+
+Unix cron uses wall-clock slots in the configured timezone. Nonexistent local times during a daylight-saving jump are skipped; repeated local times run once, at their first occurrence. Random cron fields are rejected so a persisted schedule has stable run times.
+
+One-off clients must generate a `request_id` UUID once per intended run and reuse it after an uncertain HTTP response. The UI does this automatically; the MCP scheduling tool requires the caller to supply it. Reusing an ID with changed settings returns a conflict. One-off prompt overrides affect the run only, including when authorization loss automatically pauses its parent task.

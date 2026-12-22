@@ -5,7 +5,8 @@ import { formatTimeUntilExpiry,getTimeUntilExpiry,getWarningTimestamp,isTokenExp
 import { getConfig } from "@/lib/config";
 import { AnimatePresence,motion } from "framer-motion";
 import { AlertCircle,LogOut } from "lucide-react";
-import { signOut,useSession } from "next-auth/react";
+import { useSession } from "next-auth/react";
+import { signOutWithFeedback } from "@/lib/sign-out";
 import { useCallback,useEffect,useRef,useState } from "react";
 
 const LOGIN_REDIRECT_COUNTDOWN_SECONDS = 5;
@@ -16,6 +17,7 @@ const SESSION_KEEPALIVE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 // AccessTokenMissing is intentionally absent here — it has its own retry-budget
 // handling above (lines 198-211) and must never fall through to immediate logout.
 const SESSION_CREDENTIAL_ERRORS = new Set([
+  "SessionExpired",
   "RefreshTokenExpired",
   "RefreshTokenError",
 ]);
@@ -60,6 +62,7 @@ export function TokenExpiryGuard() {
   const countdownIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const redirectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const keepaliveIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const signOutInProgressRef = useRef(false);
   /** Tracks user dismissal — stores the expiresAt timestamp for which the warning was dismissed.
    *  This way, if the token is refreshed (new expiresAt), the warning can show again for the new cycle. */
   const dismissedForExpiryRef = useRef<number | null>(null);
@@ -90,6 +93,8 @@ export function TokenExpiryGuard() {
   // otherwise the login page sees "authenticated" status and bounces back,
   // creating an infinite redirect loop.
   const handleRelogin = useCallback(async () => {
+    if (signOutInProgressRef.current) return;
+    signOutInProgressRef.current = true;
     clearRedirectTimers();
     setShowWarning(false);
     setShowExpired(false);
@@ -98,7 +103,13 @@ export function TokenExpiryGuard() {
     if (typeof window !== 'undefined') {
       sessionStorage.setItem('token-expiry-handling', 'true');
     }
-    await signOut({ callbackUrl: buildSessionExpiredLoginUrl() });
+    const callbackUrl = buildSessionExpiredLoginUrl();
+    if (await signOutWithFeedback({ callbackUrl, redirect: false })) {
+      window.location.assign(callbackUrl);
+    } else {
+      signOutInProgressRef.current = false;
+      setShowExpired(true);
+    }
   }, [clearRedirectTimers]);
 
   const beginLoginCountdown = useCallback((reason: "expired" | "refresh_failed") => {
@@ -180,8 +191,15 @@ export function TokenExpiryGuard() {
       return; // SSO not enabled
     }
 
-    if (status !== "authenticated" || !session) {
-      return; // Not authenticated
+    if (status !== "authenticated" || !session || signOutInProgressRef.current) return;
+
+    // A storage/provider outage is retryable, not evidence that the login died.
+    if (session.error === "SessionUnavailable") {
+      clearRedirectTimers();
+      setShowExpired(false);
+      setShowWarning(false);
+      setRefreshFailed(false);
+      return;
     }
 
     // Check if token refresh failed or the server-side token cache was lost.
@@ -317,7 +335,7 @@ export function TokenExpiryGuard() {
         sessionStorage.removeItem('token-expiry-handling');
       }
     }
-  }, [status, session, showWarning, showExpired, beginLoginCountdown, attemptSilentRefresh]);
+  }, [status, session, showWarning, showExpired, beginLoginCountdown, attemptSilentRefresh, clearRedirectTimers]);
 
   // Set up periodic token expiry checking
   useEffect(() => {
@@ -344,7 +362,12 @@ export function TokenExpiryGuard() {
   // has their refresh token invalidated server-side, causing the next expiry check
   // to fail with invalid_token and immediately log them out.
   useEffect(() => {
-    if (!getConfig('ssoEnabled') || status !== "authenticated" || !session?.hasRefreshToken) {
+    if (
+      !getConfig('ssoEnabled') ||
+      status !== "authenticated" ||
+      !session?.hasRefreshToken ||
+      !!session?.error
+    ) {
       return;
     }
 
@@ -363,7 +386,7 @@ export function TokenExpiryGuard() {
         keepaliveIntervalRef.current = null;
       }
     };
-  }, [status, session?.hasRefreshToken, updateSession]);
+  }, [status, session?.hasRefreshToken, session?.error, updateSession]);
 
   useEffect(() => clearRedirectTimers, [clearRedirectTimers]);
 

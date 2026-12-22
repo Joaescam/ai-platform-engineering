@@ -10,15 +10,19 @@
  */
 
 import React from 'react'
+import { useCaipeTourStore } from '@/store/caipe-tour-store'
+import { ALL_PRODUCT_TOUR_IDS } from '@/lib/caipe-tour-policy'
 import Link from 'next/link'
 import {
   render as testingRender,
   screen,
   fireEvent,
+  waitFor,
   within,
   type RenderOptions,
   type RenderResult,
 } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 
 // ============================================================================
 // Mocks — must be before imports
@@ -33,13 +37,18 @@ jest.mock('next-auth/react', () => ({
   useSession: jest.fn(() => mockSession),
 }))
 
+jest.mock('@/components/agentic-apps/AssistantConnectionGuidance', () => ({
+  AssistantConnectionGuidance: () => null,
+}))
+
 let mockPathname = '/chat'
+let mockSearch = ''
 // Shared spy so admin-alert popover tests can assert programmatic
 // navigation. Reset in beforeEach.
 const mockRouterPush = jest.fn()
 jest.mock('next/navigation', () => ({
   usePathname: () => mockPathname,
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => new URLSearchParams(mockSearch),
   useRouter: () => ({
     push: mockRouterPush,
     replace: jest.fn(),
@@ -102,6 +111,11 @@ jest.mock('@/hooks/use-kb-tab-gates', () => ({
 }))
 
 // Mock chat store
+// Header assertions must not initialize the chat editor or its transport stack.
+jest.mock('@/components/chat/DynamicAgentChatPanel', () => ({
+  DynamicAgentChatPanel: () => <div data-testid="chat-panel" />,
+}))
+
 let mockStreamingConversations = new Map<string, unknown>()
 let mockUnviewedConversations = new Set<string>()
 let mockInputRequiredConversations = new Set<string>()
@@ -123,6 +137,7 @@ jest.mock('@/store/chat-store', () => ({
 let mockStorageMode = 'mongodb'
 let mockRagEnabled = false
 let mockEnvBadge = ''
+let mockAgenticAppsEnabled = false
 const mockReportProblemEnabled = true
 let mockProvideFeedbackEnabled = false
 
@@ -170,6 +185,8 @@ jest.mock('@/components/notifications/NotificationBell', () => ({
   NotificationBell: () => <button aria-label="Notifications" />,
 }))
 
+jest.mock('@/components/layout/RunningChats', () => ({ RunningChats: () => null }))
+
 const mockToast = jest.fn()
 jest.mock('@/components/ui/toast', () => ({
   useToast: () => ({ toast: mockToast }),
@@ -201,11 +218,14 @@ jest.mock('@/lib/config', () => ({
     get reportProblemEnabled() { return mockReportProblemEnabled },
     get provideFeedbackEnabled() { return mockProvideFeedbackEnabled },
     get autonomousAgentsEnabled() { return mockAutonomousAgentsEnabled },
+    get agenticAppsEnabled() { return mockAgenticAppsEnabled },
   },
   getConfig: jest.fn((key: string) => {
     const configs: Record<string, unknown> = {
       appName: 'Test App',
       ssoEnabled: true,
+      get autonomousAgentsEnabled() { return mockAutonomousAgentsEnabled },
+      get agenticAppsEnabled() { return mockAgenticAppsEnabled },
       get envBadge() { return mockEnvBadge },
       get storageMode() { return mockStorageMode },
       get ragEnabled() { return mockRagEnabled },
@@ -328,6 +348,7 @@ jest.mock('@/lib/utils', () => ({
 // ============================================================================
 
 import { AppHeader } from '../AppHeader'
+import { AgenticAppShell } from '@/components/agentic-apps/AgenticAppShell'
 import { ApplicationNavigationRail } from '../ApplicationNavigation'
 import { HeaderBreadcrumbSlotProvider } from '../HeaderBreadcrumbSlot'
 import { WorkspaceHierarchicalNavigationList } from '../WorkspaceNavigation'
@@ -392,6 +413,8 @@ function applicationButton(name: string): HTMLElement {
 // ============================================================================
 
 beforeEach(() => {
+  useCaipeTourStore.setState({ loaded: true, enabled: true, platformEnabled: true, enabledTours: [...ALL_PRODUCT_TOUR_IDS], error: null })
+  mockAgenticAppsEnabled = false
   mockMigrationStatus = {
     status: null,
     isLoading: false,
@@ -410,6 +433,7 @@ describe('AppHeader — application chrome', () => {
     jest.clearAllMocks()
     mockStorageMode = 'mongodb'
     mockPathname = '/chat'
+    mockSearch = ''
     mockIsAdmin = false
     mockCanAccessDynamicAgents = false
     mockAdminTabGates = {
@@ -446,6 +470,76 @@ describe('AppHeader — application chrome', () => {
     mockReleasePrompt.releaseMarkdown = null
   })
 
+  it('hides Test App Tour for a personal opt-out or empty operator selection', () => {
+    useCaipeTourStore.setState({ enabled: false });
+    const view = render(<AppHeader />);
+    expect(screen.queryByRole('button', { name: 'Test App Tour', exact: true })).not.toBeInTheDocument();
+    view.unmount();
+    useCaipeTourStore.setState({ enabled: true, enabledTours: [] });
+    render(<AppHeader />);
+    expect(screen.queryByRole('button', { name: 'Test App Tour', exact: true })).not.toBeInTheDocument();
+  });
+
+  it('hides Test App Tour when the runtime switch is off despite saved selections', () => {
+    useCaipeTourStore.setState({ platformEnabled: false });
+    render(<AppHeader />);
+    expect(screen.queryByRole('button', { name: 'Test App Tour' })).not.toBeInTheDocument();
+  });
+
+  it('shows only operator-selected tours within the user permissions', () => {
+    useCaipeTourStore.setState({ enabledTours: ['chat'] });
+    render(<AppHeader />);
+    expect(screen.getByRole('button', { name: /Chat with an agent/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Workspace tour/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Add a model/ })).not.toBeInTheDocument();
+  });
+
+  it('opens the saved product tour from the header', () => {
+    const request = jest.fn();
+    window.addEventListener('caipe:product-tour-request', request);
+    render(<AppHeader />);
+    fireEvent.click(screen.getByRole('button', { name: /Workspace tour/ }));
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({ detail: { restart: true } }));
+    window.removeEventListener('caipe:product-tour-request', request);
+  });
+
+  it('offers guided setup to admins from Tour', () => {
+    mockIsAdmin = true;
+    render(<AppHeader />);
+    expect(screen.getByRole('button', { name: 'Test App Tour', exact: true })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Setup experience/ })).toHaveAttribute('href', '/admin/configuration/setup-wizard');
+  });
+
+  it('keeps platform setup out of the member tour choices', () => {
+    render(<AppHeader />);
+    expect(screen.queryByRole('link', { name: /Setup experience/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Workspace tour/ })).toBeInTheDocument();
+  });
+
+
+  it('offers all five task tours to an eligible admin', () => {
+    mockIsAdmin = true;
+    render(<AppHeader />);
+    for (const title of ['Add a model', 'Add an MCP server', 'Add an agent', 'Chat with an agent', 'Connect credentials']) {
+      expect(screen.getByRole('button', { name: new RegExp(title) })).toBeInTheDocument();
+    }
+  });
+
+  it('keeps agent-creation guides out of a member menu without agent workspace access', () => {
+    render(<AppHeader />);
+    expect(screen.queryByRole('button', { name: /Add a model/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Chat with an agent/ })).toBeInTheDocument();
+  });
+
+  it('requests the selected task without restarting its saved progress', () => {
+    mockCanAccessDynamicAgents = true;
+    const request = jest.fn();
+    window.addEventListener('caipe:product-tour-request', request);
+    render(<AppHeader />);
+    fireEvent.click(screen.getByRole('button', { name: /Add an MCP server/ }));
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({ detail: { restart: false, tourId: 'add-mcp' } }));
+    window.removeEventListener('caipe:product-tour-request', request);
+  });
   describe('Autonomous navigation', () => {
     it('hides Autonomous for a user without the capability', () => {
       render(<AppHeader />)
@@ -535,7 +629,116 @@ describe('AppHeader — application chrome', () => {
 
   })
 
+  it('links to the app separately from its section disclosure and preserves a manual collapse', async () => {
+    mockPathname = '/'
+    const previousFetch = global.fetch
+    global.fetch = jest.fn((input, init) =>
+      input === '/api/agentic-apps?surface=navigation'
+        ? Promise.resolve({
+          ok: true,
+          json: async () => ({ items: [{
+            appId: 'example',
+            canLaunch: true,
+            hostPaths: ['/example'],
+            navigation: {
+              href: '/example',
+              label: 'Example',
+              sections: [
+                { label: 'Browse', href: '/example' },
+                { label: 'Overview', href: '/example?tab=overview' },
+              ],
+            },
+          }, {
+            appId: 'secondary',
+            canLaunch: true,
+            hostPaths: ['/apps/secondary'],
+            navigation: {
+              href: '/apps/secondary',
+              label: 'Secondary',
+              sections: [{ label: 'Browse secondary', href: '/apps/secondary' }],
+            },
+          }] }),
+        } as Response)
+        : previousFetch(input, init),
+    )
+    try {
+      const user = userEvent.setup()
+      const view = render(<AppHeader />)
+      const sections = await screen.findByRole('navigation', { name: 'Example sections' })
+      const launch = within(applicationNavigation()).getByRole('link', { name: 'Example', exact: true })
+      const collapse = applicationButton('Collapse Example sections')
+      expect(launch).toHaveAttribute('href', '/example')
+      expect(launch).not.toHaveAttribute('aria-expanded')
+      expect(collapse).toHaveAttribute('aria-expanded', 'true')
+      expect(document.getElementById(collapse.getAttribute('aria-controls')!)).toContainElement(sections)
+      launch.focus()
+      await user.tab()
+      expect(collapse).toHaveFocus()
+      expect(within(sections).getByRole('link', { name: 'Browse' })).toHaveAttribute('href', '/example')
+
+      mockPathname = '/example'
+      mockSearch = 'tab=overview'
+      view.rerender(<AppHeader />)
+      expect(within(sections).getByRole('link', { name: 'Overview' })).toHaveAttribute('aria-current', 'page')
+      expect(within(sections).getByRole('link', { name: 'Browse' })).not.toHaveAttribute('aria-current')
+      fireEvent.click(collapse)
+      expect(applicationButton('Expand Example sections')).toHaveAttribute('aria-expanded', 'false')
+      expect(within(applicationNavigation()).getByRole('link', { name: 'Example', exact: true })).toHaveAttribute('href', '/example')
+
+      mockPathname = '/chat'
+      view.rerender(<AppHeader />)
+      expect(applicationButton('Expand Example sections')).toHaveAttribute('aria-expanded', 'false')
+
+      // Embedded app links load a new document, which remounts the whole shell.
+      view.unmount()
+      mockPathname = '/apps/secondary'
+      const reloaded = render(<AppHeader />)
+      await screen.findByRole('link', { name: 'Browse secondary' })
+      expect(applicationButton('Expand Example sections')).toHaveAttribute('aria-expanded', 'false')
+      expect(applicationButton('Collapse Secondary sections')).toHaveAttribute('aria-expanded', 'true')
+
+      applicationButton('Expand Example sections').focus()
+      await user.keyboard('{Enter}')
+      expect(screen.getByRole('navigation', { name: 'Example sections' })).toBeVisible()
+      reloaded.unmount()
+      render(<AppHeader />)
+      expect(await screen.findByRole('navigation', { name: 'Example sections' })).toBeVisible()
+    } finally {
+      global.fetch = previousFetch
+      window.sessionStorage.removeItem('caipe:closed-app-sections')
+    }
+  })
+
   describe('header breadcrumbs', () => {
+    it('renders one complete app trail in the header, using the configured name', async () => {
+      mockPathname = '/apps/example'
+      const previousFetch = global.fetch
+      global.fetch = jest.fn((input, init) =>
+        input === '/api/agentic-apps/example'
+          ? Promise.resolve({
+            ok: true,
+            json: async () => ({ item: {
+              appId: 'example', displayName: 'Example workspace', canLaunch: true,
+              uiMode: 'iframe',
+            } }),
+          } as Response)
+          : previousFetch(input, init),
+      )
+      render(
+        <HeaderBreadcrumbSlotProvider>
+          <AppHeader />
+          <AgenticAppShell appId="example" path={[]} />
+        </HeaderBreadcrumbSlotProvider>,
+      )
+      const slot = screen.getByTestId('app-header-breadcrumb-slot')
+      await waitFor(() => expect(within(slot).getByText('Example workspace')).toHaveAttribute('aria-current', 'page'))
+      expect(screen.getAllByRole('navigation', { name: 'Breadcrumb' })).toHaveLength(1)
+      expect(within(slot).getByText('Home')).toHaveAttribute('href', '/')
+      expect(within(slot).queryByText('Apps')).not.toBeInTheDocument()
+      expect(screen.getByTitle('Example workspace')).toHaveAttribute('src', '/apps/example')
+      global.fetch = previousFetch
+    })
+
     it('provides a section breadcrumb for routes without a page-specific trail', () => {
       mockPathname = '/skills/workspace/new'
 
@@ -571,6 +774,13 @@ describe('AppHeader — application chrome', () => {
       render(<AppHeader />)
       expect(screen.getByText('Skills')).toBeInTheDocument()
       expect(applicationLink('Chat')).toHaveTextContent('Chat')
+    })
+
+    it('keeps the nine-dot Apps launcher in the sidebar', () => {
+      mockAgenticAppsEnabled = true
+      render(<AppHeader />)
+      expect(applicationLink('Apps').querySelectorAll('.lucide-grip circle')).toHaveLength(9)
+      expect(applicationLink('Apps').querySelector('.lucide-app-tile')).toBeNull()
     })
 
     it('keeps global destinations in the rail and discloses active section navigation', () => {

@@ -29,6 +29,39 @@ Production installs must still supply ExternalSecrets and persistent datastore s
 
 ---
 
+## Optional secondary auth boundary
+
+- `POST /api/auth/secondary` is an explicit host-owned secondary identity resolver.
+  Ordinary platform APIs continue to accept only their existing primary credentials.
+- Secondary auth is disabled when `CAIPE_SECONDARY_OIDC_*` configuration is unset.
+  Operators configure an HTTPS issuer/JWKS, accepted audiences and stable provider ID.
+  `CAIPE_SECONDARY_AUTH_RESOURCES` maps each exact HTTPS resource URL to its allowed
+  secondary audiences; an unbound resource cannot use this trust anchor.
+- Signature, issuer, audience, expiry and subject are validated before linking.
+  First linking requires verified email by default, a unique persisted CAIPE user,
+  and a matching current enabled Keycloak account. The trusted-provider email
+  override is explicit and does not import external roles or permissions.
+- Immutable issuer/subject links use admin-only Keycloak attributes plus the
+  `secondary_auth_identity_links` MongoDB collection. Unique reservations prevent
+  concurrent reassignment of either an external identity or canonical user.
+  Admission checks profile permissions before trusting existing links.
+- The independent `secondary-auth-profile` Helm hook and Compose `rbac` service
+  protect those attributes even without an external IdP. External Keycloak operators
+  must apply the same profile migration before enabling secondary auth.
+- Applications receive canonical subject/email/name and an exact resource echo,
+  never provider roles/groups or platform tokens. Existing OpenFGA grants determine
+  resource access. A `linked:false` identity has no subject and is suitable only
+  for an explicitly restricted application bootstrap flow.
+- Applications retain resource-specific admission and token/resource-bound internal
+  forwarding proofs. They must fail closed on resolver failures. This does not issue
+  delegated JWTs or provide workload identity; distinct secondary audiences are
+  required for cryptographic isolation between resources.
+
+Configuration, migration and reservation-recovery details are maintained in
+`ui/src/lib/auth/README.md` alongside the owning implementation.
+
+---
+
 ## Component 1: Keycloak — HR & The Front Desk
 
 > **Badge analogy:** HR issues ID badges. The front desk verifies them on entry. Every other door in the building trusts the badge's chip — they don't call HR each time. When a contractor arrives via a partner agency (Duo SSO), the front desk checks with the agency once, creates an internal record, and issues a standard building badge. From that point on, the contractor uses the same badge as everyone else.
@@ -58,11 +91,11 @@ Relationships are created and assigned by:
 - The Web UI backend runs a startup Keycloak RBAC reconciliation migration (`keycloak_rbac_mapping_reconciliation_v1`) in TypeScript. MongoDB `teams` remain the source of truth; the migration repairs bot OBO token-exchange permissions for the `CAIPE_PLATFORM_AUDIENCE` target client, assigns bot service-account impersonation roles, pins the `AFFIRMATIVE` decision strategy on every scope-permission with bot client policies attached, resolves `BOOTSTRAP_ADMIN_EMAILS` to Keycloak user ids, creates passwordless verified placeholders for bootstrap emails that have not logged in yet, writes durable OpenFGA super-admin tuples, and records status in `migration_manifest`, `schema_migrations`, and `data_schema_versions`. When the BFF token cannot enable `users-management-permissions` itself, it falls back to reading the already-enabled permission created by the init hook and continues with policy repair. (Phase 3 of spec 2026-05-24-derive-team-from-channel removed the per-team and personal client-scope branches, the orphan-scope deletion step, and the audience-default selection step — team identity now flows through `channel_team_mappings`, not Keycloak.)
 - Slack/Webex bot onboarding can still repair OBO prerequisites on-demand, but the BFF startup migration is the canonical environment-wide reconciliation path after bootstrap. Its last run, counts, warnings, and errors are exposed through Admin → Security & Policy → Keycloak via `GET /api/admin/keycloak/migration-health`, plus the persistent header migration status indicator. The same endpoint also performs a read-only Keycloak inspection for the tile details modal, returning actual realm values such as the OBO token-exchange permission strategy, attached OBO policies, and bot service-account impersonation roles. When the migration is behind or failed, the Keycloak tab's **Reconcile now** button invokes the same typed migration apply path for `keycloak_rbac_mapping_reconciliation_v1` and refreshes the persisted health result. Every Keycloak scope-permission that ends up with bot-specific client policies attached — the `caipe-platform` target-audience `token-exchange` perm, each bot client's own `token-exchange` perm (`caipe-slack-bot`, `caipe-webex-bot`), **and** the realm-level `users.impersonate` perm — must use `AFFIRMATIVE` decision strategy. With Keycloak's default `UNANIMOUS` strategy, adding the second bot's per-client policy makes the first bot's OBO fail with `Client not allowed to exchange` / `Client not allowed to impersonate` because the other bot's `clients=[...]` policy votes DENY for it. The `kc_attach_policy_to_scope_permission` helper in `init-idp.sh` and the matching `attach_policy_to_scope_permission` helper in `init-token-exchange.sh` both force `AFFIRMATIVE` on every attach so this regression cannot reappear when a new bot client is onboarded. The same invariants — plus a defense-in-depth "every attached policy is `type=client` with a non-empty `client_ids` allow-list" check — are evaluated server-side by `ui/src/lib/rbac/keycloak-invariants.ts#evaluateKeycloakInvariants`, exposed through `GET /api/admin/keycloak/migration-health` as `keycloak_invariants.items`, and rendered as a named pass/fail/unknown list in the Admin → Security & Policy → Keycloak tile. The evaluator is a pure function over the existing read-only inspector output, so the same checks gate every realm regardless of whether it was bootstrapped by `init-idp.sh` or by an operator using the Keycloak Admin Console. The inspector hydrates each `type=client` policy by calling `/authz/resource-server/policy/client/<id>` and resolves the returned UUIDs to operator-meaningful `clientId` strings via a single batched `/clients` round-trip per probe — this is necessary because Keycloak's `associatedPolicies` summary endpoint returns `config: {}` on client-type policies, so the allow-list is invisible to a naive inspector. The hydration step also lets the panel surface the policy's resolved `client_ids` (e.g. `clients=[caipe-slack-bot]`) inline whenever a policy is flagged, so admins don't have to leave the panel to identify the right policy in the Keycloak Admin Console.
 - Production `caipe-ui`, `caipe-platform`, and Slack/Webex bot OBO client secrets are Keeper-backed Kubernetes Secrets/ExternalSecrets rather than values embedded in rendered ConfigMaps. `keycloak.uiClient.secretRef` or `keycloak.uiClient.externalSecret` feeds `KEYCLOAK_UI_CLIENT_SECRET` to the Keycloak init/reconcile hook, which updates the existing `caipe-ui` client through the Admin API so NextAuth's `OIDC_CLIENT_SECRET` stays aligned across upgrades and rotations. `keycloak.platformClient.secretRef` / `keycloak.platformClient.externalSecret` feeds `KEYCLOAK_PLATFORM_CLIENT_SECRET` the same way to replace the dev placeholder shipped in `realm-config.json` for the `caipe-platform` confidential client (the on-behalf-of / token-exchange target audience). Bot OBO secrets use the same single-source-of-truth pattern through `keycloak.tokenExchange.externalSecret` and `keycloak.webexTokenExchange.externalSecret`. Setting `keycloak.strictClientSecrets: true` adds a runtime guard at the end of `init-idp.sh` (covering `caipe-ui` + `caipe-platform`) and `init-token-exchange.sh` (covering `caipe-slack-bot` + `caipe-webex-bot`) that issues a `client_credentials` token request for each known dev placeholder secret and fails the Helm install if Keycloak still accepts any of them — preventing "operator forgot to set the secretRef" silent regressions. See [secrets-bootstrap → Production hardening](./secrets-bootstrap.md#production-hardening--strict-client-secret-mode) for the recommended adoption order.
-- The Admin UI **Team Resources panel** (`Admin → Teams → selected team → Resources` tab, spec 104 Story 4) — checking an agent or tool box calls `PUT /api/admin/teams/[id]/resources`, which:
-  1. Writes base relationship intent to OpenFGA before Mongo persistence: `team:<slug>#member user agent:<id>`, `team:<slug>#admin manager agent:<id>`, and `team:<slug>#member caller tool:<prefix|*>`.
-  2. Resolves current team members to Keycloak `sub` values and writes OpenFGA `user:<sub> member team:<slug>` membership tuples when possible.
-  3. Persists the selection on the team document in Mongo (`team.resources = { agents, agent_admins, tools, tool_wildcard }`).
-  The Resources tab covers Use+Manage per agent and per-MCP-server tool grants plus a single "All tools" wildcard checkbox. Mongo persistence happens **after** OpenFGA reconciliation so a PDP outage doesn't leave Mongo ahead of the enforcement store.
+- The Admin UI **Team Resources panel** (`Admin → Teams → selected team → Resources`) calls `PUT /api/admin/teams/[id]/resources`:
+  - Agent and MCP selections reconcile base OpenFGA relationships. MCP runtime grants use `tool:<server>/*` objects.
+  - **All MCP servers** expands access to each enabled server and records future-server intent on the concrete marker `tool:__all_mcp_servers_intent__`. OpenFGA rejects `tool:*` as an object.
+  - New-server reconciliation reads the marker to grant that server to opted-in teams. Runtime authorization checks individual server/tool grants; the marker itself grants no runtime access.
+  - OpenFGA is the source of truth for selections. Team-membership writers manage membership separately; Mongo stores the team's update timestamp and removes the legacy `team.resources` field.
 - The Admin UI **Team Slack Channels panel** (`Admin → Teams → <team> → Slack Channels` tab, spec 098 US9) — bind Slack channels to a team so the bot resolves the channel's effective team via `channel_team_mappings`. Slack runtime agent access is configured separately in the OpenFGA ReBAC Slack Channels panel, where admins grant a channel access to selected Dynamic Agents. `PUT /api/admin/teams/[id]/slack-channels` is an idempotent full-replace: it deactivates this team's previous mappings that aren't in the new payload (only when `team_id` still matches — never touches another team's rows), upserts the active set, and denormalises a thin `slack_channels` array onto the team document for the team-card chip count. The UI offers a live `users.conversations` discovery picker (server-side `SLACK_BOT_TOKEN` only; lists only channels where the bot is already a member; the in-process cache TTL is admin-configurable via the **Discovery cache** popover next to the *Find Bot-Member Slack Channels* button on `Admin → Integrations → Slack`, default 60 minutes, range `0`–`1440`, `0` disables caching; the same popover exposes a *Refresh from Slack now* button that drops the snapshot for ad-hoc bot-membership changes) plus a manual ID entry fallback for when the bot isn't in the channel yet.
 - The Admin UI **Team Webex Spaces panel** (`Admin → Teams → <team> → Webex Spaces` tab, spec 2026-05-18 Webex RBAC parity) — binds Webex spaces to a team through `webex_space_team_mappings`. Runtime agent access is configured separately in the OpenFGA ReBAC Webex Spaces panel. `PUT /api/admin/teams/[id]/webex-spaces` is an idempotent full-replace, preserves mappings owned by other teams, and denormalises `webex_spaces` onto the team document for display.
 - Identity group sync — upstream Okta/AD group ids map to `external_group:<provider>/<group_id>` and then to CAIPE teams, for example `external_group:okta/00g... member team:platform`. Application code consumes the resulting team relationships; it does not check upstream group strings directly.
@@ -82,6 +115,61 @@ Keycloak realm roles are **not created for CAIPE permissions**. New deployments 
 - **Runtime checks** use derived `can_*` permissions from those base relationships.
 
 Rule of thumb: **Keycloak owns identity and JWT claims; OpenFGA owns who is related to which organization, team, or resource.**
+
+### Caller credentials in cached agent runtimes
+
+- Before reusing a runtime, Dynamic Agents compares the request's caller bearer
+  with the token captured at initialization, including initialization waiters.
+- A changed token rebuilds idle MCP, A2A and credential clients using the same
+  conversation ID. Active streams finish before their runtime can be replaced.
+- JWT validation and explicitly configured upstream provider credentials remain
+  unchanged. A cached connection never substitutes for valid caller credentials.
+
+### Native app assistants from Webex
+
+Native dispatch keeps the linked human's identity and the stored `webex` client
+type. It does not convert bot credentials into a browser session or admin role.
+
+```mermaid
+flowchart LR
+    Event[Verified Webex event] --> Bot[Existing identity and room gates]
+    Bot --> OBO[Linked human OBO token]
+    OBO --> CAS[Agent use and conversation write]
+    CAS --> Context[Verify signed request and stored thread]
+    Context --> App[App role and HTTP policy]
+    App --> Runtime[Native app verifies host proof and data access]
+```
+
+- Apps opt in with `ui.assistant.supportedClients`; the default is `webui` only.
+  Webex groups additionally require `webexGroupChat: true` and app-side enforcement
+  of which data may be disclosed to that room. Declaring either capability
+  grants no access. Unsupported clients fail closed without runtime fallback.
+- OIDC validation retains the signature-verified `azp` claim as `authorizedParty`.
+  Native Webex calls require the configured bot OAuth client and a human bearer,
+  never a service-account principal or a caller-supplied identity header.
+- The bot signs the exact request bytes, bearer hash, room, space, thread,
+  conversation, agent, method, path and timestamp using `WEBEX_LINK_HMAC_SECRET`.
+  The BFF verifies that proof against the authenticated request and stored thread
+  after the existing CAS/conversation gates. A public `client_context` field or
+  `X-Client-Source` value cannot establish a trusted room or direct-message status.
+- The app gateway still enforces installation availability, required roles,
+  declared HTTP actions and the configured token mode. Bearer users retain the
+  normal user role; the native assistant path adds no admin bypass or user grants.
+- The private runtime receives a 60-second, app-audience JWT in
+  `X-CAIPE-Assistant-Context`. The JWT's assistant-purpose claim binds the human,
+  actual upstream bearer, body, target path and stored conversation/room. The
+  proxy strips caller-provided CAIPE identity/context headers before adding its
+  own proof. Apps must independently verify it and enforce their project/tool
+  permissions and room-data policy; the proof is provenance, not a data grant.
+- Operators configure a shared bot/host HMAC key and the existing host/app token
+  key. Missing, stale, mismatched or unavailable verification fails closed.
+  Existing Dynamic Agents calls do not require this native-specific handshake.
+- Existing MCP-backed threads remain pinned until an explicit migration preserves
+  IDs, transcripts and permissions, updates the stored agent/thread owner, and
+  clears the bot's ownership cache. Do not copy provider-specific checkpoints
+  into another runtime; load recent authorized transcript context instead.
+
+The request and app-verification contract is documented in `ui/app-sdk/README.md`.
 
 ### Web UI BFF RBAC Caches
 
@@ -433,47 +521,64 @@ The collection, env, and naming details are in the BFF library README at
 
 ## Component 2: CAIPE UI — The Reception Desk
 
-> **Badge analogy:** The reception desk at each department entrance. When you badge in, it reads your chip (JWT), checks your clearance level for this department, and either waves you through or says "sorry, you don't have access here." It doesn't phone HR — the badge chip already carries everything needed to make the decision.
+> **Badge analogy:** Any reception desk can look up your current login in the same register. Your badge identifies you; a separate permission check decides which doors you can open.
 
-**Technically:** Next.js App Router with NextAuth (Auth.js v5) for OIDC session management. Every API route handler runs `requireRbacPermission()` which validates the server-side session and enforces role requirements before proxying to backend services.
+**Technically:** Next.js App Router with NextAuth for OIDC session management. The BFF session module owns shared login credentials; authorization helpers enforce permissions before protected operations.
 
 ### Authentication Flow
 
 ```
 1. Browser visits http://localhost:3000
 2. NextAuth detects no session → 302 to Keycloak (OIDC auth code flow)
-3. Keycloak → Duo SSO (kc_idp_hint=duo-sso auto-redirects, user never sees KC)
-4. Duo SSO login → auth code returned to Keycloak
+3. Keycloak optionally redirects to a configured upstream identity provider
+4. Upstream login completes through Keycloak
 5. Keycloak issues JWT → NextAuth exchanges code for tokens
-6. NextAuth stores small session metadata in the encrypted httpOnly cookie
-7. Large OAuth tokens (access, refresh, ID token) stay in the UI server's in-process token cache and are rehydrated server-side
+6. The BFF persists encrypted credentials, expiry and version in MongoDB auth_sessions
+7. NextAuth issues an encrypted httpOnly cookie identifying that login
+8. Any BFF replica reads the same record; refresh is coordinated through a MongoDB lease
 ```
 
-**Security note:** The session cookie is httpOnly, Secure, SameSite=Lax, and encrypted with `NEXTAUTH_SECRET`. Large OAuth tokens are kept out of the browser cookie to avoid oversized request headers when Keycloak emits RBAC scopes, groups, or relationship-derived claims. If the UI process restarts and the in-process token cache is lost while a browser still has a valid slim session cookie, the session is marked `AccessTokenMissing` and the token-expiry guard sends the user back through login instead of allowing tokenless backend proxy calls. For multi-replica deployments, use sticky sessions or replace the in-process token cache with a shared store.
+- There is no per-replica credential/session cache and no sticky-session requirement.
+- SSO requires MongoDB and a common `NEXTAUTH_SECRET`. Each login has its own record; the user subject and grants are unchanged.
+- Missing/revoked/expired sessions require sign-in. Store outages return retryable errors, without exposing a usable identity or clearing the cookie.
+- Logout durably revokes that login after CSRF validation. Fenced refresh writes cannot restore it.
+- Definitely retryable refresh rejections use a shared retry delay and may retain an unexpired token after rereading the session. Database outages and ambiguous provider failures do not use that fallback.
+- Existing cookies require a fresh login at coordinated cutover. See [browser sessions](../browser-sessions.md) for failure handling and rollout details.
 
 ### Server-Side Authorization (`api-middleware.ts`)
 
 ```typescript
-// Every protected API route:
+// Example route permission
 const { user, session } = await getAuthFromBearerOrSession(request);
 await requireRbacPermission(session, "rag", "kb.query");
 ```
 
-The middleware keeps the authenticated session, route-handler context, and
-conversation-access MongoDB result explicitly typed. Values that cross those
-boundaries use concrete interfaces or `unknown` plus runtime narrowing rather
-than an unchecked `any`; this is a compile-time safety constraint and does not
-change the authorization decisions described below.
+With RBAC enforcement enabled, `requireRbacPermission()` maps the caller and the
+requested resource and scope to an OpenFGA check. Most checks use an
+organization relation. Some target a specific object, such as the data
+sources admin surface.
 
-Two authorization paths:
-
-1. **Primary PDP:** `requireRbacPermission()` calls Keycloak Authorization Services with the caller's bearer/session access token and the requested `resource#scope`.
-2. **Role-based fallback:** `hasRoleFallback()` checks `realm_access.roles` from the session JWT when the PDP is unavailable or not configured.
-3. **Bootstrap admin path:** `isBootstrapAdmin(email)` still provides a temporary break-glass fallback from `BOOTSTRAP_ADMIN_EMAILS`, but the same email list is also reconciled by the BFF into durable OpenFGA tuples. Prefer the durable tuple state shown in Admin → Security & Policy → Keycloak, and remove the email fallback once group/team-admin relationships are configured. `requireMigrationSuperAdmin` (the guard on privileged ReBAC migration endpoints) gates on `user.role === 'admin'` rather than bootstrap email — AD group admins and super-admins team members both satisfy this check once their login bootstrap has run.
+- For new routes, request the permission that protects the operation.
+  For example, `admin_ui#manage` maps to `can_manage`, while `admin_ui#view`
+  and `admin_ui#audit.view` map to `can_audit`.
+- The deprecated `requireAdmin()` delegates to `admin_ui#manage` and preserves
+  the legacy API error format. `requireAdminView()` checks the session's admin
+  role or `canViewAdmin` flag. It cannot authorize a management action.
+- The middleware's legacy Keycloak and realm-role fallback checks are
+  test-only. An OpenFGA outage does not grant production access based on
+  realm roles. The explicit `BOOTSTRAP_ADMIN_EMAILS` exception is separate.
+  Prefer durable grants and remove bootstrap entries once admins have access.
 
 **`authMethod` distinguishes the literal auth path taken, since `principalType` cannot (2026-09-01 fix).** `getAuthFromBearerOrSession()` now stamps `session.authMethod: 'bearer' | 'session'` at every return point. This exists because `principalType: 'oidc_user'` is set identically for a genuine browser session (NextAuth cookie) and for an OBO-exchanged Bearer token (Slack bot, Webex bot, or any external script relaying a human user) — it cannot be used to tell those apart. `authMethod` reflects which literal header/cookie the server actually saw and cannot be spoofed by the caller. `POST /api/chat/conversations` uses it to force `client_type: 'api'` (overriding a false `client_type: 'webui'` claim) on any Bearer-authenticated request that doesn't self-declare `'slack'`/`'webex'` — Slack/Webex bot's own Bearer calls are still trusted since we control that first-party code, but an arbitrary external caller can no longer successfully impersonate the browser UI.
 
 Routes that have not yet been rewritten inline no longer remain session-only: the deprecated `withAuth()` compatibility wrapper now uses `getAuthFromBearerOrSession()`, resolves the route family to a least-privilege RBAC policy, and calls `requireRbacPermission()` before invoking the handler. The old generic umbrella is now split for basic user surfaces: profile and identity-link routes use `self_profile#read/write`, user search uses `user_directory#read`, chat/model discovery uses `chat#invoke`, settings use `user_settings#read/write`, feedback uses `feedback#submit`, session files use `user_files#read/write`, AI assist uses `ai_assist#invoke`, credentials use `credential_vault#use`, and platform settings reads use `system_config#read`. Unmatched compatibility routes fall back to `admin_ui#view` for `GET` and `admin_ui#manage` for writes instead of a generic baseline-use capability. These user-surface capabilities map to organization-level OpenFGA relations (`can_read_self`, `can_manage_self`, `can_search_directory`, `can_chat`, `can_submit_feedback`, `can_use_files`, `can_use_ai_assist`, `can_use_credentials`) that derive from existing organization membership/admin relationships so upgrades preserve current access automatically.
+
+The shell reads navigation flags and the active seasonal theme through
+`GET /api/platform/features`. This endpoint uses `system_config#read`, backed by
+the organization `can_use` relationship, so members can load the shell policy.
+The full platform settings endpoint also checks `system_config:platform_settings`.
+Admin writes still require both the Admin UI capability and authorization on that
+settings object.
 
 **Skill authoring is a member self-service surface (2026-06-04 fix).** The coarse `withAuth` gate for the Skill Builder CRUD (`/api/skills/configs` POST/PUT/DELETE) and for minting the caller's own read-only catalog API keys (`/api/catalog-api-keys`) maps every `skill` capability — `skill#view`, `skill#invoke`, `skill#configure`, and `skill#delete` — to the member-level organization relation **`can_use`** (`member or admin`), not the admin-only `can_manage`. Per-skill mutation and deletion of an *existing* skill are still constrained per-resource by ownership inside the route handlers via `requireResourcePermission({ type: "skill", action: "write" | "delete" })`; the org gate only asserts "the Skill Builder exists for you at all." Before this fix `skill#configure`/`skill#delete` fell through `organizationRelationFor` to `can_manage`, so generic members hit `403 "You do not have permission to perform this action."` when creating a skill. Sharing a skill with a team in the builder uses the same member-accessible `GET /api/dynamic-agents/teams` "teams available for sharing" endpoint as the RAG KB / MCP / Dynamic-Agent editors; members pick from their own teams (org admins from all teams) and the save writes `team:<slug>#member user skill:<id>` grants.
 
@@ -482,6 +587,28 @@ Routes that have not yet been rewritten inline no longer remain session-only: th
 Credential APIs additionally keep concrete `secret_ref` checks for payload and metadata operations. `credential_vault#use` only opens the credential surface; it does not authorize retrieving or using a specific secret. Slack and Webex runtime access-check APIs likewise require `slack_channel:<workspace>--<channel>#can_read` or `webex_space:<workspace>--<space>#can_read` before they evaluate the requested channel/space grant and target user grant, preventing those endpoints from becoming permission oracles for messaging resources the caller cannot inspect. Platform org admins use the standard resource-authz admin bypass because they already hold global `organization:<org_key>#can_manage`.
 
 For a route-by-route breakdown of which BFF `/api/*` endpoints use resource-scoped PDP, which still rely on the legacy `withAuth` wrapper, and which have a `user.role === 'admin'` bypass, see the [PDP Coverage Audit](./pdp-coverage-audit.md). The audit also documents how to read `audit_event_id` rows and how to add explicit route capabilities.
+
+### Platform MCP authorization
+
+External clients call `/api/mcp` with a verified human OIDC bearer. The token
+must include the endpoint URL as an audience and the `caipe-mcp-dcr` scope.
+The BFF applies the browser sign-in policy to verified bearer claims and
+subject-matched UserInfo, including `OIDC_GROUP_CLAIM`, `OIDC_GROUP_INCLUDELIST`,
+and `OIDC_GROUP_EXCLUDELIST`. It restricts MCP credentials to the MCP endpoint.
+Discovery follows the caller's resource
+visibility. Proposals use the same resource permissions as the editor, and
+approval rechecks authorization before the canonical write.
+
+For web chat, the BFF sends a server-owned admission header with the signed-in
+user's bearer. The helper also requires a single-use turn ticket. Linked Slack
+and Webex chats use a short-lived admission ticket bound to the bearer, user,
+agent, and conversation. Service-account chats receive no management tools.
+Shared-channel admission and decisions require the current agent owner with
+manage and write permissions. Shared prompt reviews contain only the new
+instruction being appended. Prompt replacements and changes to knowledge
+selections require a private chat. Shared status reads omit the stored diff.
+The BFF stores ticket digests to verify admission.
+See [Platform MCP](../../features/platform-mcp.md) for the review flows.
 
 ### Dynamic Agent Execution Gate
 
@@ -517,11 +644,12 @@ starves the event loop long enough to time out unrelated PDP decision calls.
 For browser sessions, the Web UI backend forwards the Keycloak access token to
 Dynamic Agents when it is present so the runtime can bind
 `current_user_token` and pass the same bearer to AgentGateway-backed MCP calls.
-If the slim NextAuth cookie survives a UI restart but the server-side token
-cache is gone, Dynamic Agents proxy routes still forward the signed-in
-`X-User-Context` fallback instead of blocking configuration reads, AI review,
-or agent save flows. Token-backed AgentGateway tool calls may still require the
-user to sign in again before they can be probed or invoked.
+Existing gateway context supplies identity metadata; it does not grant A2A
+registry management or agent execution permissions. Those checks use CAS with
+the validated bearer subject. If the slim NextAuth cookie survives a UI restart
+but the server-side token cache is gone, these operations require signing in
+again to obtain a bearer. The explicitly enabled local dev provider remains
+available; A2A probes still require a bearer and a CAS decision.
 
 `POST /api/v1/chat/stream/start`, `POST /api/v1/chat/invoke`,
 `POST /api/v1/chat/stream/resume`, and `POST /api/v1/chat/stream/cancel`
@@ -765,6 +893,24 @@ still gets a useful response. Both surfaces are rate-limited per user
 `WEBEX_COMMAND_RATE_LIMIT`) and reply ephemerally (Slack
 `response_type=ephemeral`; Webex DMs the issuer in group spaces, replies
 inline in 1:1).
+
+### Ingestion Credential Retrieval
+
+`POST /api/credentials/retrieve` verifies the bearer JWT and checks credential
+`use` permission before decrypting. Requests carrying browser metadata or cookies
+are rejected. Ingestion's `internal_service` fallback requires all of:
+
+- A verified service-account session with a nonempty subject.
+- A signed `azp` claim matching both Keycloak's `service-account-<clientId>`
+  username and the existing `KEYCLOAK_RESOURCE_SERVER_ID` platform client.
+- A saved ingestion source referencing the credential, or an unexpired preview
+  grant recorded after the initiating caller passed credential `use` authorization.
+
+The bearer middleware preserves this verified client identity as
+`session.serviceAccountClientId`. Request headers and `intended_use` cannot grant
+access. Other service accounts require direct credential permission, and policy
+service failures deny retrieval. `RAG_INGESTOR_SERVICE_ACCOUNTS` scopes source
+polling/status APIs; credential retrieval requires no subject allow-list.
 
 ### Credential Exchange Authorization
 
@@ -1195,8 +1341,10 @@ and before Dynamic Agent dispatch, the bot may fetch bounded prior thread contex
 from the Webex Messages API: the root message plus recent replies filtered by the
 same `parentId` and capped by `WEBEX_THREAD_CONTEXT_MAX_MESSAGES` /
 `WEBEX_THREAD_CONTEXT_MAX_CHARS`. The context is sent only to the already selected
-and authorized Dynamic Agent under the user's OBO token; fetch failures do not
-weaken authorization and fall back to sending only the current message. Bot replies
+and authorized Dynamic Agent under the user's OBO token. Parent and reply fetches
+handle HTTP failures independently, retaining any available context. If neither
+fetch provides context, only the current message is sent. Fetch failures do not
+weaken authorization. Bot replies
 include the selected `agent_id` and tell users to continue in the same Webex
 thread. Whether the bot processes follow-up posts still depends on route listen
 mode: `mention`, `message`, or `all`.
@@ -1334,7 +1482,7 @@ rather than CEL policy authoring.
 On MCP `tools/call`, when `CAIPE_AGENT_CONTEXT_HMAC_SECRET` is configured, the
 bridge also requires a signed `X-CAIPE-Agent-Context` header so it can enforce
 per-agent tool allowlists (`agent:<id> can_call tool:<server>/<tool>`). See
-[Agent context HMAC](./agent-context-hmac.md).
+[Agent context HMAC](../agent-context-hmac.md).
 
 For observability and compliance, the bridge also writes best-effort
 `openfga_rebac` events to audit-service for terminal authorization results:
@@ -1694,7 +1842,17 @@ logic in OpenFGA tuples and audited ReBAC change sets.
 
 > **Badge analogy:** A workshop where employees build and operate their own machines. The workshop checks your badge at the door (JWT validation on every request). Once inside, each machine has its own access tag — some are personal (Private), some are shared with your team (Team), some anyone can use (Global). Your badge level determines which machines you can touch. When a machine makes a tool call, it presents your badge — not its own — so the security checkpoint still sees *you*, not the machine.
 
-**Technically:** A FastAPI service where every route handler uses `get_current_user()` as a FastAPI `Depends()`, validating the JWT on every request at the route level for precise control per endpoint. This is the component that carries the user's identity to the MCP layer: it validates the incoming JWT and forwards the same bearer token (or OBO token) to AgentGateway, so per-user enforcement at the PEP is preserved end-to-end.
+**Technically:** A FastAPI service with two request checks:
+
+- `JwtAuthMiddleware` validates supplied bearer tokens and binds the current
+  request token for downstream tools. `DA_REQUIRE_BEARER` controls rejection of
+  requests without a bearer; health, metrics and CORS preflight remain public.
+- `get_current_user` (an alias of `get_user_context`) requires the gateway's
+  `X-User-Context` header and an `email` field, including in debug mode.
+  Authorization fields are optional pass-through values or use their model
+  defaults. It does not fetch userinfo or derive product admin from Keycloak roles.
+
+Agent execution also requires the CAS agent-use decision described below.
 
 ### JWT Validation Chain
 
@@ -1703,30 +1861,36 @@ logic in OpenFGA tuples and audited ReBAC change sets.
 user: UserContext = Depends(get_current_user)
 ```
 
-Inside `get_current_user()`:
+The middleware validates signature, expiry, issuer and configured audience
+against Keycloak JWKS. The gateway resolves the session or bearer identity and
+product permissions before forwarding the context.
 
-```
-1. Extract Bearer token from Authorization header
-2. Fetch JWKS from Keycloak (cached in-process)
-3. Validate:
-   - Signature (RS256 against JWKS public key)
-   - expiry (exp)
-   - issuer (iss == OIDC_ISSUER)
-   - audience (aud == OIDC_CLIENT_ID, if set)
-4. Call OIDC userinfo endpoint (cached 10 min by token hash)
-   → authoritative email, name, groups (OIDC tokens often omit these)
-5. Extract realm_access.roles from JWT claims
-   (Keycloak puts roles here; also checked in userinfo)
-6. Evaluate the configured required-access group (if set) — 403 if missing
-7. Preserve group claims as identity context only; product admin is decided by OpenFGA organization relationships
-8. Return UserContext { email, name, groups, access_token, obo_jwt }
-```
+Dynamic Agents accepts Platform MCP admission only on the chat stream routes
+with a verified human bearer. The unauthenticated `GET /api/v1/builtin-tools`
+endpoint returns static tool definitions and configuration schema.
 
-### Agent-Level Authorization (OpenFGA Execution Gate)
+### A2A Probe Authorization Through CAS
+
+`POST /api/v1/remote-agents/probe` uses the existing CAS adapter in
+`dynamic_agents/auth/authz.py`. The adapter sends the validated caller bearer
+and its subject to `/api/authz/v1/decisions` for `manage` on
+`organization:<CAIPE_ORG_KEY>` (default organization key: `caipe`).
+
+- CAS binds the subject to the authenticated caller and evaluates policy.
+- `ALLOW` permits discovery; `DENY` returns **403**; an unavailable decision
+  service returns **503**. Missing or malformed bearer context returns **401**.
+- `X-User-Context.is_admin` and `DEBUG=true` do not bypass this gate.
+- The BFF registry mutation and probe routes use the same CAS permission.
+  Authenticated authors can list names and capabilities; endpoint and credential
+  references are returned only with management permission.
+- No additional shared secret or context signature is required for A2A.
+- `DEBUG=true` does not create a developer identity or grant administrator access.
+
+### Agent-Level Authorization (CAS Execution Gate)
 
 After the bearer token is validated by `JwtAuthMiddleware`, Dynamic Agents
 decodes the already-validated JWT payload only to extract `sub` and repeats the
-same OpenFGA check used by the Web UI backend:
+same CAS agent-use decision used by the Web UI backend, evaluated through OpenFGA:
 
 ```text
 user:<sub> can_use agent:<agent_id>
@@ -1735,7 +1899,7 @@ user:<sub> can_use agent:<agent_id>
 The runtime check runs before agent lookup, MCP server lookup, runtime cache
 creation, non-streaming invocation, or stream resume work. This second layer is
 required because the runtime must not trust the Web UI backend as the only enforcement
-point. Denials return `403 / pdp_denied`; OpenFGA outages return
+point. Denials return `403 / pdp_denied`; authorization service outages return
 `503 / pdp_unavailable`; missing or malformed bearer context returns a
 structured `401`.
 
@@ -1771,7 +1935,7 @@ user:<sub> can_use agent:<agent_id>
 agent:<agent_id> can_call tool:<server_id>/<tool_name>
 ```
 
-See [Agent context HMAC](./agent-context-hmac.md) for what the secret does, which
+See [Agent context HMAC](../agent-context-hmac.md) for what the secret does, which
 components must share it, and Helm/Compose wiring (including G1/G2 from PR #1967).
 
 The Web UI backend reconciles the second tuple family from each agent's
@@ -1779,19 +1943,50 @@ The Web UI backend reconciles the second tuple family from each agent's
 per-server tool lists are represented as `tool:<server_id>/*` so the runtime
 allowlist and the enforcement graph use the same wildcard semantics.
 
+### Remote A2A Authorization and Credentials
+
+- Registry writes and card probes require CAS organization `manage` permission.
+  The Dynamic Agents probe repeats this decision with the validated bearer.
+- Parent agents and subagents select registered endpoints in **Advanced >
+  Remote A2A Agents**. Each selected entry becomes a callable tool; changing,
+  disabling or deleting an entry invalidates cached tools on the next request.
+- Authentication resolves for the invoking caller on every tool call:
+  **User JWT** forwards the current request token; **Saved secret** requires
+  caller permission to use that secret; **Connected credential** resolves the
+  caller's own provider connection. Registry documents persist references only.
+- The configured header receives the credential. `Authorization` uses a Bearer
+  value; other allowed headers receive the value directly. Gateway
+  user-context metadata is not sent to the remote agent.
+- A2A uses the registered endpoint. Register an AgentGateway URL to apply its
+  JWT policy; `AGENT_GATEWAY_URL` controls MCP routing, not A2A routing. A2A does
+  not reuse MCP-specific `agent can_call tool` relationships. The local Weather
+  gateway validates JWTs; it has no `ext_authz` policy configured. Deployments
+  that need external policy enforcement must configure it on that gateway.
+- HTTPS is required by default. `REMOTE_A2A_ALLOWED_HTTP_ORIGINS` permits exact
+  local/private origins. Discovery and transport attach credentials only after
+  origin validation; foreign Agent Card interfaces and redirects are rejected.
+- Timeout is an overall deadline covering credential resolution, discovery and
+  execution. Stream activity does not reset it. Deployment-owned response and
+  accumulated-text caps apply to both streaming and complete responses; limit
+  failures close the local stream without returning successful partial results.
+- Timeout and streaming settings do not grant permissions. Mandatory gateway
+  routing and verified caller/agent/remote delegation decisions are follow-up
+  work in [#2914](https://github.com/caipe-io/ai-platform-engineering/issues/2914).
+
 ### Key Environment Variables
 
 
 | Variable                          | Default                                         | Security note                                                                                                                                                                                  |
 | --------------------------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AUTH_ENABLED`                    | `false`                                         | **Must be `true` in production.** `false` returns a hardcoded `dev@localhost` admin — never deploy with `false`.                                                                               |
+| `DEBUG` | `false` | Controls diagnostics and reload; `get_user_context` still requires gateway identity metadata, and bearer enforcement is configured separately. |
+| `REMOTE_A2A_ALLOWED_HTTP_ORIGINS` | `[]` | Exact trusted HTTP origins for local/private A2A deployments; other endpoints require HTTPS. |
 | `OIDC_ISSUER`                     | —                                               | Validated against `iss` claim; tokens from other issuers are rejected                                                                                                                          |
 | `OIDC_CLIENT_ID`                  | —                                               | Identifies the Web UI client used by browser-facing flows. Dynamic Agents audience validation uses `KEYCLOAK_AUDIENCE` / `OIDC_AUDIENCE`.                                                      |
 | `KEYCLOAK_URL` / `KEYCLOAK_REALM` | —                                               | Cluster-internal Keycloak base URL and realm used to fetch JWKS. Required when `OIDC_ISSUER` is a public hostname that is not reachable through the pod's localhost.                           |
 | `KEYCLOAK_AUDIENCE` / `OIDC_AUDIENCE` | `caipe-platform,agentgateway`               | Comma-separated audiences accepted for Dynamic Agents bearer validation. Include `caipe-ui` when browser session tokens carry that audience.                                                     |
 | `OIDC_REQUIRED_GROUP`             | —                                               | Optional deployment-specific Web UI admission gate; users missing this upstream group are denied before product authorization runs                                                              |
 | `OIDC_REQUIRED_ADMIN_GROUP`       | —                                               | Deprecated for CAIPE product admin. Map enterprise admin groups to CAIPE teams through Identity Group Sync, then grant OpenFGA `admin` on `organization:<org>`.                                 |
-| `DA_REQUIRE_BEARER`               | `false`                                         | Set to `true` to require validated bearer identity for runtime OpenFGA enforcement                                                                                                             |
+| `DA_REQUIRE_BEARER` | `false` | JWT middleware rejects missing bearer tokens when enabled. CAS execution and A2A probe checks independently require a bearer. |
 | `OPENFGA_HTTP`                    | — (`http://openfga:8080` in Docker Compose dev) | OpenFGA API base URL used for runtime `can_use` checks                                                                                                                                         |
 | `OPENFGA_STORE_ID`                | —                                               | Optional explicit OpenFGA store id; takes precedence over store-name discovery                                                                                                                 |
 | `OPENFGA_STORE_NAME`              | `caipe-openfga`                                 | Store name used when discovering the OpenFGA store id; Docker Compose dev wires this into Dynamic Agents alongside the Web UI backend                                                          |
@@ -1867,6 +2062,17 @@ KC_URL=https://keycloak.example.com FORMAT=k8s \
 
 The Helm chart can wire this up as a post-install Job so fresh installs get the Secret populated without operator intervention. Rotation is the same call — the Secret is overwritten in place.
 
+## BFF → Slack provider directory
+
+The BFF authorizes each browser request before calling the Slack bot's internal
+directory API. The bot verifies the service token's issuer, audience and allowed
+client, the `slack:directory:read` scope, and the signed
+`slack-directory-service` client role. Keycloak grants that role only to the UI
+client's service-account user. A browser token from the same client cannot access
+the directory API without the service role. Slack provider credentials belong on
+the bot deployment. The BFF preserves busy responses and their `Retry-After`
+headers when discovery is still pending.
+
 ## Slack bot → Keycloak user directory (via the BFF)
 
 Separate from the OBO flow above. The Slack bot reads and writes Keycloak user
@@ -1893,7 +2099,7 @@ The grants are seeded for every bot service account by the keycloak chart's
 `KEYCLOAK_ADMIN_*` credentials to reach Keycloak — so realm-management
 privilege lives only in the BFF, never in a bot. This removed the bot's former
 `KEYCLOAK_SLACK_BOT_ADMIN_*` direct-Admin path (spec
-[2026-06-09-slack-bot-remove-direct-keycloak-admin](../../specs/2026-06-09-slack-bot-remove-direct-keycloak-admin/plan.md);
+[2026-06-09-slack-bot-remove-direct-keycloak-admin](https://github.com/caipe-io/ai-platform-engineering/blob/main/docs/docs/specs/2026-06-09-slack-bot-remove-direct-keycloak-admin/plan.md);
 JIT create moved first in #1781).
 
 The `resolve` endpoint whitelists the attribute names a bot may query
@@ -1933,7 +2139,7 @@ In Helm and GitOps installs, `charts/ai-platform-engineering/charts/slack-bot/te
 > client no longer has any `team-*` default scope, and Keycloak no longer
 > participates in team-identity negotiation.
 >
-> See [spec 2026-05-24-derive-team-from-channel](../../specs/2026-05-24-derive-team-from-channel/spec.md)
+> See [spec 2026-05-24-derive-team-from-channel](https://github.com/caipe-io/ai-platform-engineering/blob/main/docs/docs/specs/2026-05-24-derive-team-from-channel/spec.md)
 > for the full demolition rationale. The `active_team` mechanism never
 > shipped to production, so no realm has legacy `team-*` scopes to
 > clean up — Phase 3 is a pure code/Helm/UI deletion.

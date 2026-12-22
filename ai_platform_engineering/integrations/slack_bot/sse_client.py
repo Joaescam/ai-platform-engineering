@@ -17,8 +17,14 @@ from typing import Any, Dict, Iterator, Optional
 import httpx
 from loguru import logger
 
+if __package__:
+  from .utils.harness_gateway import NativeConversation, stream_gateway
+  from .utils.messaging_internal import post_messaging_request
+else:
+  from utils.harness_gateway import NativeConversation, stream_gateway
+  from utils.messaging_internal import post_messaging_request
 
-# Spec 104 Story 3 — per-request OBO token. The Slack handler thread sets
+# Per-request OBO token. The Slack handler thread sets
 # this BEFORE calling into the SSE client (directly or via utils/ai.py), so
 # `_get_headers` can prefer the user-scoped token over the bot's SA token
 # without every intermediate function having to forward an extra kwarg.
@@ -87,6 +93,7 @@ class SSEEventType(str):
   TOOL_CALL_START = "TOOL_CALL_START"
   TOOL_CALL_ARGS = "TOOL_CALL_ARGS"
   TOOL_CALL_END = "TOOL_CALL_END"
+  TOOL_CALL_RESULT = "TOOL_CALL_RESULT"
   STATE_SNAPSHOT = "STATE_SNAPSHOT"
   STATE_DELTA = "STATE_DELTA"
   CUSTOM = "CUSTOM"
@@ -105,6 +112,7 @@ class SSEEventType(str):
     "TOOL_CALL_START",
     "TOOL_CALL_ARGS",
     "TOOL_CALL_END",
+    "TOOL_CALL_RESULT",
     "STATE_SNAPSHOT",
     "STATE_DELTA",
     "CUSTOM",
@@ -135,6 +143,9 @@ class SSEEvent:
     "message",
     "outcome",
     "interrupt",
+    "tool_result",
+    "native_transport",
+    "code",
   )
 
   def __init__(
@@ -153,6 +164,9 @@ class SSEEvent:
     message: Optional[str] = None,
     outcome: Optional[str] = None,
     interrupt: Optional[dict] = None,
+    tool_result: Optional[str] = None,
+    native_transport: bool = True,
+    code: str | None = None,
   ):
     self.type = type
     self.delta = delta
@@ -168,6 +182,9 @@ class SSEEvent:
     self.message = message
     self.outcome = outcome
     self.interrupt = interrupt
+    self.tool_result = tool_result
+    self.native_transport = native_transport
+    self.code = code
 
 
 class AgentAccessDeniedError(Exception):
@@ -187,7 +204,8 @@ class SSEClient:
   - resume_stream(): POST /api/v1/chat/stream/resume (SSE stream)
   """
 
-  def __init__(self, base_url: str, timeout: int = 300, auth_client: Optional[Any] = None):
+  def __init__(self, base_url: str, timeout: int = 300, auth_client: Optional[Any] = None,
+               harness_gateway_enabled: bool = False):
     """Initialize SSE client.
 
     Args:
@@ -198,6 +216,7 @@ class SSEClient:
     self.base_url = base_url.rstrip("/")
     self.timeout = timeout
     self.auth_client = auth_client
+    self.harness_gateway_enabled = harness_gateway_enabled
 
   def _get_headers(self, bearer_token: Optional[str] = None) -> Dict[str, str]:
     """Build request headers with auth and client source.
@@ -218,9 +237,6 @@ class SSEClient:
       "X-Client-Source": "slack-bot",
     }
     # Precedence: explicit kwarg > per-request OBO ContextVar > SA fallback.
-    # The ContextVar middle tier is what makes Spec 104 Story 3 work without
-    # threading an extra kwarg through utils/ai.py — Slack handlers set it
-    # once at entry via `set_obo_token(...)` and we read it here.
     chosen = bearer_token or get_obo_token()
     if chosen:
       headers["Authorization"] = f"Bearer {chosen}"
@@ -228,6 +244,19 @@ class SSEClient:
       token = self.auth_client.get_access_token()
       headers["Authorization"] = f"Bearer {token}"
     return headers
+
+  def get_slack_thread_agent(self, channel_id: str, thread_ts: str) -> str | None:
+    """Read the persisted route before binding an execution identity."""
+    result = post_messaging_request(
+      self.base_url, "/api/internal/messaging/slack-thread-agent",
+      {"channel_id": channel_id, "thread_ts": thread_ts}, provider="slack",
+    )
+    if "agent_id" not in result:
+      raise ValueError("Invalid Slack thread agent response")
+    agent_id = result["agent_id"]
+    if agent_id is None or (isinstance(agent_id, str) and agent_id):
+      return agent_id
+    raise ValueError("Invalid Slack thread agent")
 
   def create_conversation(
     self,
@@ -237,6 +266,8 @@ class SSEClient:
     idempotency_key: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
     bearer_token: Optional[str] = None,
+    verify_slack_thread_agent: bool = False,
+    existing_only: bool = False,
   ) -> Dict[str, Any]:
     """Create or retrieve an existing conversation via the shared API.
 
@@ -253,6 +284,7 @@ class SSEClient:
         idempotency_key: Dedup key mapping integration identity to conversation_id
             (e.g. Slack thread_ts).
         metadata: Arbitrary metadata (channel_id, channel_name, etc.).
+        verify_slack_thread_agent: Reject a mismatched route when reopening a thread.
 
     Returns:
         Dict with ``conversation_id`` (str) and ``created`` (bool).
@@ -264,6 +296,8 @@ class SSEClient:
     headers = self._get_headers(bearer_token=bearer_token)
     # Conversation API expects JSON, not SSE
     headers["Accept"] = "application/json"
+    if verify_slack_thread_agent:
+      headers["X-CAIPE-Verify-Slack-Thread-Agent"] = "1"
 
     payload: Dict[str, Any] = {
       "title": title,
@@ -274,6 +308,8 @@ class SSEClient:
       payload["owner_id"] = owner_id
     if idempotency_key:
       payload["idempotency_key"] = idempotency_key
+    if existing_only:
+      payload["existing_only"] = True
     if metadata:
       payload["metadata"] = metadata
 
@@ -287,6 +323,8 @@ class SSEClient:
     with httpx.Client(timeout=30) as client:
       response = client.post(url, json=payload, headers=headers)
 
+    if existing_only and response.status_code == 404:
+      return {"conversation_id": "", "created": False, "metadata": {}}
     if response.status_code not in (200, 201):
       logger.error(
         "Failed to create conversation: status={} body={}",
@@ -311,6 +349,10 @@ class SSEClient:
     created = result.get("created", True)
 
     conversation_id = conversation.get("_id", "")
+    participant_agent_id = next(
+      (entry["id"] for entry in conversation.get("participants", []) if entry.get("type") == "agent" and "id" in entry),
+      None,
+    )
     logger.info(
       "Conversation {}: id={} created={}",
       "created" if created else "found existing",
@@ -322,6 +364,7 @@ class SSEClient:
       "conversation_id": conversation_id,
       "created": created,
       "metadata": conversation.get("metadata", {}),
+      **({"agent_id": participant_agent_id} if existing_only or participant_agent_id else {}),
     }
 
   def update_conversation_metadata(
@@ -455,6 +498,18 @@ class SSEClient:
     if reasoning_effort:
       payload["reasoning_effort"] = reasoning_effort
 
+    if self.harness_gateway_enabled:
+      try:
+        with httpx.Client(timeout=self.timeout) as client:
+          for data in stream_gateway(client, self.base_url, payload, lambda: self._get_headers(bearer_token)):
+            event = self._parse_event(data, native_transport=False)
+            if event is not None:
+              yield event
+        return
+      except NativeConversation:
+        # Only an explicit pre-admission native/app binding may use this path.
+        pass
+
     url = f"{self.base_url}/api/v1/chat/stream/start"
     yield from self._stream_sse(url, payload, bearer_token=bearer_token)
 
@@ -485,7 +540,8 @@ class SSEClient:
     payload = {
       "conversation_id": conversation_id,
       "agent_id": agent_id,
-      "form_data": form_data,
+      # The resume route and the agent runtime read this field as resume_data.
+      "resume_data": form_data,
       "protocol": "agui",
       "trace_id": trace_id,
     }
@@ -535,6 +591,21 @@ class SSEClient:
       payload["files"] = files
     if reasoning_effort:
       payload["reasoning_effort"] = reasoning_effort
+
+    if self.harness_gateway_enabled:
+      try:
+        content: list[str] = []
+        with httpx.Client(timeout=self.timeout) as client:
+          for data in stream_gateway(client, self.base_url, payload, lambda: self._get_headers(bearer_token)):
+            event = self._parse_event(data, native_transport=False)
+            if event is not None and event.type == SSEEventType.TEXT_MESSAGE_CONTENT and event.delta:
+              content.append(event.delta)
+            elif event is not None and event.type == SSEEventType.RUN_ERROR:
+              return {"success": False, "error": event.message or "Harness run failed"}
+        return {"success": True, "content": "".join(content)}
+      except NativeConversation:
+        # Explicit native/app bindings retain the non-streaming BFF invocation.
+        pass
 
     headers = self._get_headers(bearer_token=bearer_token)
     headers["Accept"] = "application/json"
@@ -599,7 +670,7 @@ class SSEClient:
     except httpx.HTTPError as e:
       raise Exception(f"Failed to connect to SSE endpoint at {url}: {e}")
 
-  def _parse_event(self, json_str: str) -> Optional[SSEEvent]:
+  def _parse_event(self, json_str: str, *, native_transport: bool = True) -> Optional[SSEEvent]:
     """Parse a single SSE data line into an SSEEvent.
 
     Args:
@@ -636,8 +707,10 @@ class SSEClient:
       type=raw_type,
       delta=data.get("delta") if raw_type in (SSEEventType.TEXT_MESSAGE_CONTENT, SSEEventType.TOOL_CALL_ARGS) else None,
       message_id=data.get("messageId"),
-      tool_call_id=data.get("toolCallId"),
+      tool_call_id=data.get("toolCallId") or data.get("tool_call_id"),
       tool_call_name=data.get("toolCallName"),
+      native_transport=native_transport,
+      tool_result=data.get("content") if raw_type == SSEEventType.TOOL_CALL_RESULT else None,
       steps=steps,
       snapshot=snapshot,
       name=data.get("name"),
@@ -645,6 +718,7 @@ class SSEClient:
       run_id=data.get("runId"),
       thread_id=data.get("threadId"),
       message=data.get("message"),
+      code=data.get("code"),
       outcome=data.get("outcome"),
       interrupt=data.get("interrupt"),
     )

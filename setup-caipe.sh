@@ -31,7 +31,7 @@ NC='\033[0m'
 
 # ─── State ───────────────────────────────────────────────────────────────────
 CLUSTER_NAME=""
-ENABLE_RAG=false
+ENABLE_RAG="${ENABLE_RAG:-true}"
 ENABLE_TRACING=false
 # Dynamic-agent runtime persistence uses a MongoDB-compatible database.
 # The persistence flags are accepted below for CLI compatibility.
@@ -39,13 +39,18 @@ ENABLE_PERSISTENCE="${ENABLE_PERSISTENCE:-true}"
 DATABASE_PROVIDER="${DATABASE_PROVIDER:-}"
 DOCUMENTDB_IMAGE_TAG="${DOCUMENTDB_IMAGE_TAG:-pg17-0.113.0}"
 OPENAI_API_KEY="${OPENAI_API_KEY:-}"
-OPENAI_ENDPOINT="https://api.openai.com/v1"
-OPENAI_MODEL_NAME="gpt-5.2"
+# Keep the fallback values, but do not let them mask values recovered from an
+# existing llm-secret during an upgrade. An explicitly supplied environment or
+# CLI value must continue to win over the deployed secret.
+_OPENAI_ENDPOINT_EXPLICIT="${OPENAI_ENDPOINT:+set}"
+_OPENAI_MODEL_NAME_EXPLICIT="${OPENAI_MODEL_NAME:+set}"
+OPENAI_ENDPOINT="${OPENAI_ENDPOINT:-https://api.openai.com/v1}"
+OPENAI_MODEL_NAME="${OPENAI_MODEL_NAME:-gpt-5.2}"
 LITELLM_ENDPOINT="${LITELLM_ENDPOINT:-}"
 LITELLM_API_KEY="${LITELLM_API_KEY:-}"
 LITELLM_MODEL_NAME="${LITELLM_MODEL_NAME:-gpt-oss-20B}"
 ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}"
-ANTHROPIC_MODEL_NAME="claude-haiku-4-5-20251001"
+ANTHROPIC_MODEL_NAME="${ANTHROPIC_MODEL_NAME:-claude-haiku-4-5-20251001}"
 AWS_BEDROCK_MODEL_ID="${AWS_BEDROCK_MODEL_ID:-global.anthropic.claude-haiku-4-5-20251001-v1:0}"
 AWS_BEDROCK_PROVIDER="${AWS_BEDROCK_PROVIDER:-anthropic}"
 AWS_REGION="${AWS_REGION:-us-east-2}"
@@ -99,6 +104,26 @@ ENABLE_RBAC_RUNTIME="${ENABLE_RBAC_RUNTIME:-true}"
 # / ENABLE_AUTONOMOUS_AGENTS=false on a memory-constrained host.
 ENABLE_SCHEDULER="${ENABLE_SCHEDULER:-true}"
 ENABLE_AUTONOMOUS_AGENTS="${ENABLE_AUTONOMOUS_AGENTS:-true}"
+# External Apps is enabled with an empty deployment-owned catalog. This makes
+# the Apps surface available for the setup wizard without inventing or
+# registering a vendor app; operators can add catalog entries later.
+ENABLE_AGENTIC_APPS="${ENABLE_AGENTIC_APPS:-true}"
+# The runtime services are part of the default install, so expose their UI
+# capabilities by default as well. Operators on constrained hosts can still
+# opt out explicitly with DYNAMIC_AGENTS_ENABLED=false,
+# WORKFLOW_RUNNER_ENABLED=false, or WORKFLOWS_ENABLED=false.
+_DYNAMIC_AGENTS_ENABLED_EXPLICIT="${DYNAMIC_AGENTS_ENABLED:+set}"
+_WORKFLOW_RUNNER_ENABLED_EXPLICIT="${WORKFLOW_RUNNER_ENABLED:+set}"
+_WORKFLOWS_ENABLED_EXPLICIT="${WORKFLOWS_ENABLED:+set}"
+DYNAMIC_AGENTS_ENABLED="${DYNAMIC_AGENTS_ENABLED:-true}"
+WORKFLOW_RUNNER_ENABLED="${WORKFLOW_RUNNER_ENABLED:-true}"
+WORKFLOWS_ENABLED="${WORKFLOWS_ENABLED:-true}"
+# First-install setup wizard: default ON. Operators that fully seed their
+# platform declaratively can set ENABLE_SETUP_WIZARD=false or pass
+# --no-setup-wizard to suppress the first-admin prompt.
+_ENABLE_SETUP_WIZARD_EXPLICIT=false
+[[ -n "${ENABLE_SETUP_WIZARD+x}" ]] && _ENABLE_SETUP_WIZARD_EXPLICIT=true
+ENABLE_SETUP_WIZARD="${ENABLE_SETUP_WIZARD:-true}"
 # Keycloak bootstrap admin password (master realm). The keycloak subchart
 # requires an explicit value — generated admin passwords are disabled because
 # Keycloak persists the bootstrap admin in its database. Resolved/persisted by
@@ -116,8 +141,9 @@ GITHUB_SOCIAL_CLIENT_SECRET="${GITHUB_SOCIAL_CLIENT_SECRET:-}"
 # Local Keycloak admin login (no upstream IdP / no Cisco SSO). The default
 # in-chart Keycloak install ships no human users, so without this nobody could
 # sign in unless an upstream IdP (Duo/Okta) was brokered. When the RBAC runtime
-# is on with a DNS domain and no upstream IdP is configured, we create a single
-# realm user with a password and grant it org-admin (BOOTSTRAP_ADMIN_EMAILS) so
+# is on with an ingress or local port-forward mode and no upstream IdP is
+# configured, we create a single realm user with a password and grant it
+# org-admin (BOOTSTRAP_ADMIN_EMAILS) so
 # RBAC/auth can be exercised end-to-end with zero external identity setup.
 # Disable with --no-local-admin. The password is generated and persisted in the
 # caipe-local-admin Secret (idempotent re-runs) unless LOCAL_ADMIN_PASSWORD is set.
@@ -141,6 +167,12 @@ LOCAL_USER_PASSWORD="${LOCAL_USER_PASSWORD:-}"
 # --no-shared-postgres to fall back to the old ephemeral H2/in-memory stores.
 ENABLE_SHARED_POSTGRES="${ENABLE_SHARED_POSTGRES:-true}"
 SHARED_PG_SERVICE="caipe-postgres"
+# Shared Postgres serves Keycloak and OpenFGA together; the bitnami chart's
+# default resourcesPreset (192Mi) gets it OOM-killed under that load.
+SHARED_PG_CPU_REQUEST="${SHARED_PG_CPU_REQUEST:-100m}"
+SHARED_PG_MEMORY_REQUEST="${SHARED_PG_MEMORY_REQUEST:-256Mi}"
+SHARED_PG_CPU_LIMIT="${SHARED_PG_CPU_LIMIT:-1}"
+SHARED_PG_MEMORY_LIMIT="${SHARED_PG_MEMORY_LIMIT:-1Gi}"
 SHARED_PG_ADMIN_PASSWORD=""
 KEYCLOAK_DB_PASSWORD=""
 OPENFGA_DB_PASSWORD=""
@@ -218,6 +250,9 @@ AUTO_YES=false
 NON_INTERACTIVE=false
 CREATE_CLUSTER=false
 FORCE_UPGRADE=false
+APPLY_WORKSPACE_MIGRATIONS=false
+REPAIR_PENDING_INSTALL=false
+REPAIRED_PENDING_INSTALL=false
 INGEST_URLS=()
 # MetalLB: default ON. Required for real LoadBalancer IPs on kind clusters
 # and is a prerequisite for ingress. Set ENABLE_METALLB=false or pass
@@ -233,13 +268,27 @@ ENABLE_INGRESS="${ENABLE_INGRESS:-true}"
 # out-of-the-box on any laptop without /etc/hosts edits.
 CAIPE_DOMAIN_DEFAULT="${CAIPE_DOMAIN_DEFAULT:-caipe.localtest.me}"
 CAIPE_DOMAIN=""
+# Browser-facing URLs for the UI and Keycloak. Default: https://<domain>. Override
+# when CAIPE is reached through a proxy or port mapping rather than the ingress
+# (e.g. a cloud dev environment that forwards host ports to kind NodePorts).
+CAIPE_UI_URL="${CAIPE_UI_URL:-}"
+CAIPE_IDP_URL="${CAIPE_IDP_URL:-}"
+# Service exposure for the UI and Keycloak: "port-forward" (default) or
+# "nodeport" (fixed NodePorts, for kind clusters with extraPortMappings).
+CAIPE_EXPOSE="${CAIPE_EXPOSE:-port-forward}"
+UI_NODE_PORT="${UI_NODE_PORT:-30201}"
+IDP_NODE_PORT="${IDP_NODE_PORT:-30001}"
+# Local port-forward mode keeps the deployment HTTP-only and makes the browser-
+# facing OIDC issuer use the local forwarded ports. This is enabled by
+# --no-ingress and can be selected explicitly for installs reached through SSH.
+PORT_FORWARD_MODE="${CAIPE_PORT_FORWARD_MODE:-false}"
 TLS_CERT_FILE=""
 TLS_KEY_FILE=""
 TLS_SELF_SIGNED=false   # true when setup generates the cert (no --tls-cert)
 ENV_FILE=""
 UI_ENV_FILE=""
 COMPOSE_ENV_FILE=""
-COMPOSE_PROFILES_DEFAULT="mcp-servers,caipe-ui-prod,rbac,dynamic-agents,rag,caipe-mongodb,web_ingestor"
+COMPOSE_PROFILES_DEFAULT="mcp-servers,caipe-ui-prod,rbac,dynamic-agents,rag,caipe-mongodb,web_ingestor,autonomous-agents"
 USE_DOCKER_COMPOSE=false
 # Chat-bot surfaces (the slack-bot / webex-bot deployments — distinct from the
 # slack/webex MCP agents). Default OFF; enabled via --slack-bot / --webex-bot,
@@ -253,6 +302,7 @@ ENABLE_WEBEX_BOT="${ENABLE_WEBEX_BOT:-false}"
 # explicit CLI choice wins over the env-file auto-enable. Empty = no CLI flag given.
 _SLACK_BOT_FORCED=""
 _WEBEX_BOT_FORCED=""
+_RAG_FORCED=""
 # Agents selected interactively or via CAIPE_SELECTED_AGENTS; empty means all
 # defaults are used (non-interactive path).
 SELECTED_AGENTS=()
@@ -320,6 +370,24 @@ err()     { echo -e "${RED}  ✗${NC} $*" >&2; }
 step()    { echo -e "\n${CYAN}${BOLD}━━━ $* ━━━${NC}"; }
 header()  { echo -e "\n${BLUE}${BOLD}$*${NC}"; }
 prompt()  { echo -en "${BOLD}  ▸ $*${NC}"; }
+
+# Public URLs (no trailing slash). The IdP URL is Keycloak's KC_HOSTNAME; the
+# realm issuer is "$(_idp_public_url)/realms/caipe".
+_ui_public_url()  { local u="${CAIPE_UI_URL:-https://${CAIPE_DOMAIN}}";  echo "${u%/}"; }
+_idp_public_url() { local u="${CAIPE_IDP_URL:-https://${CAIPE_DOMAIN}}"; echo "${u%/}"; }
+# True when Keycloak is not served from the ingress host, so server-side OIDC
+# calls must use the in-cluster service instead of the browser-facing URL.
+_idp_url_overridden() { [[ -n "${CAIPE_IDP_URL:-}" ]]; }
+# Where this script itself reaches the UI for health checks.
+_ui_check_url() {
+  if $ENABLE_INGRESS && [[ -n "${CAIPE_DOMAIN:-}" ]]; then
+    echo "https://${CAIPE_DOMAIN}"
+  elif [[ "$CAIPE_EXPOSE" == nodeport ]]; then
+    _ui_public_url
+  else
+    echo "http://localhost:${UI_PORT}"
+  fi
+}
 
 # Interactive read wrapper — reads from /dev/tty (fd 3) so that
 # "curl | bash" keeps reading the script from stdin while prompts
@@ -1280,8 +1348,14 @@ collect_credentials() {
           ;;
         *)
           [[ -z "${OPENAI_API_KEY:-}" ]]   && OPENAI_API_KEY=$(_sv OPENAI_API_KEY)
-          [[ -z "${OPENAI_ENDPOINT:-}" ]]  && OPENAI_ENDPOINT=$(_sv OPENAI_ENDPOINT)
-          [[ -z "${OPENAI_MODEL_NAME:-}" ]] && OPENAI_MODEL_NAME=$(_sv OPENAI_MODEL_NAME)
+          if [[ -z "${_OPENAI_ENDPOINT_EXPLICIT:-}" ]]; then
+            local _detected_endpoint; _detected_endpoint=$(_sv OPENAI_ENDPOINT)
+            [[ -n "$_detected_endpoint" ]] && OPENAI_ENDPOINT="$_detected_endpoint"
+          fi
+          if [[ -z "${_OPENAI_MODEL_NAME_EXPLICIT:-}" ]]; then
+            local _detected_model; _detected_model=$(_sv OPENAI_MODEL_NAME)
+            [[ -n "$_detected_model" ]] && OPENAI_MODEL_NAME="$_detected_model"
+          fi
           ;;
       esac
       [[ -n "${LLM_PROVIDER:-}" ]] && log "Loaded LLM config from existing cluster secret (provider: ${LLM_PROVIDER})"
@@ -2414,7 +2488,33 @@ _choose_agents() {
   log "Selected agents: ${SELECTED_AGENTS[*]}"
 }
 
+_discover_gateway_embedding_model() {
+  # A custom OpenAI-compatible gateway may expose a different embedding model
+  # namespace than OpenAI's public API. Discover an allowed embedding model so
+  # a LiteLLM-backed chat configuration does not fail RAG startup with a 403.
+  [[ "${EMBEDDINGS_PROVIDER:-openai}" == "openai" ]] || return 0
+  [[ -z "${_EMBEDDINGS_MODEL_EXPLICIT:-}" && -z "${_EMBEDDINGS_MODEL_DEPLOYED:-}" ]] || return 0
+  [[ -n "${OPENAI_API_KEY:-}" ]] || return 0
+  [[ -n "${OPENAI_ENDPOINT:-}" && "${OPENAI_ENDPOINT%/}" != "https://api.openai.com/v1" ]] || return 0
+
+  local _models_json _gateway_embedding_model
+  _models_json=$(curl -fsS --max-time 10 \
+    -H "Authorization: Bearer ${OPENAI_API_KEY}" \
+    "${OPENAI_ENDPOINT%/}/models" 2>/dev/null || true)
+  [[ -n "$_models_json" ]] || return 0
+  _gateway_embedding_model=$(echo "$_models_json" | jq -r \
+    '[.data[]?.id | select(test("embedding"; "i"))] | first // empty' 2>/dev/null || true)
+  if [[ -n "$_gateway_embedding_model" ]]; then
+    EMBEDDINGS_MODEL="$_gateway_embedding_model"
+    log "Detected gateway embeddings model: ${EMBEDDINGS_MODEL}"
+  fi
+}
+
 choose_features() {
+  if [[ "$_RAG_FORCED" == off ]]; then
+    ENABLE_RAG=false
+    ENABLE_GRAPH_RAG=false
+  fi
   step "Feature selection"
 
   _choose_database_provider
@@ -2428,6 +2528,7 @@ choose_features() {
       if [[ "$EMBEDDINGS_PROVIDER" == "openai" && "$LLM_PROVIDER" != "openai" ]]; then
         _collect_openai_embeddings_key
       fi
+      _discover_gateway_embedding_model
     else
       log "RAG skipped (pass --rag to enable)"
     fi
@@ -2454,7 +2555,7 @@ choose_features() {
   # Always check the cluster — detect_deployed_features may have already set
   # ENABLE_RAG=true, but we still need to read embeddings config and confirm.
   local _rag_from_cluster=false
-  if kubectl get svc rag-server -n caipe &>/dev/null 2>&1; then
+  if [[ "$_RAG_FORCED" != off ]] && kubectl get svc rag-server -n caipe &>/dev/null 2>&1; then
     ENABLE_RAG=true
     _rag_from_cluster=true
     # Read embeddings config from live Helm values
@@ -2585,10 +2686,18 @@ choose_features() {
     fi
   fi
 
-  if ! $ENABLE_RAG; then
-    if ask_yn "Enable RAG (knowledge base retrieval)?" "n"; then
+  if [[ -z "$_RAG_FORCED" ]]; then
+    if ask_yn "Enable RAG (knowledge base retrieval)?" "y"; then
       ENABLE_RAG=true
       log "RAG enabled"
+    else
+      ENABLE_RAG=false
+      log "RAG skipped"
+    fi
+  fi
+
+  if $ENABLE_RAG; then
+    _discover_gateway_embedding_model
 
       # Anthropic-aware note: Anthropic does not ship a native embeddings
       # model. Their official recommendation is Voyage AI. We surface that
@@ -2890,9 +2999,6 @@ choose_features() {
       else
         log "Graph RAG disabled (vector-only RAG)"
       fi
-    else
-      log "RAG skipped"
-    fi
   fi
 
   # ── Agent selection ───────────────────────────────────────────────────
@@ -3440,6 +3546,7 @@ provision_ui_secret() {
     MONGODB_URI MONGODB_DATABASE MONGODB_ROOT_USERNAME MONGODB_ROOT_PASSWORD
     RAG_SERVER_URL PROMETHEUS_URL
     LANGFUSE_SECRET_KEY LANGFUSE_PUBLIC_KEY LANGFUSE_HOST
+    AGENTIC_APP_TOKEN_SECRET
     RBAC_CLIENT_CREDENTIALS_ROLE
   )
 
@@ -3447,9 +3554,9 @@ provision_ui_secret() {
 
   # When a public domain is set, override localhost-defaulted secrets with
   # the correct values for a k8s deployment.
-  if [[ -n "$CAIPE_DOMAIN" ]]; then
+  if $ENABLE_INGRESS && [[ -n "$CAIPE_DOMAIN" ]]; then
     local _patches=()
-    _patches+=("{\"op\":\"add\",\"path\":\"/data/NEXTAUTH_URL\",\"value\":\"$(echo -n "https://${CAIPE_DOMAIN}" | base64 -w0)\"}")
+    _patches+=("{\"op\":\"add\",\"path\":\"/data/NEXTAUTH_URL\",\"value\":\"$(echo -n "$(_ui_public_url)" | base64 -w0)\"}")
     # RAG BFF: Next.js server-side calls use the in-cluster service, not localhost
     _patches+=("{\"op\":\"add\",\"path\":\"/data/RAG_SERVER_URL\",\"value\":\"$(echo -n "http://rag-server:${RAG_SERVER_PORT}" | base64 -w0)\"}")
     # In-chart Keycloak SSO over a public DNS domain: the dev env file points
@@ -3460,16 +3567,16 @@ provision_ui_secret() {
     # Cisco-specific OIDC_REQUIRED_GROUP=backstage-access copied from the dev env
     # file so any authenticated Keycloak user is admitted (chart default = empty).
     if $ENABLE_RBAC_RUNTIME && [[ ! "$CAIPE_DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      _patches+=("{\"op\":\"add\",\"path\":\"/data/OIDC_ISSUER\",\"value\":\"$(echo -n "https://${CAIPE_DOMAIN}/realms/caipe" | base64 -w0)\"}")
+      _patches+=("{\"op\":\"add\",\"path\":\"/data/OIDC_ISSUER\",\"value\":\"$(echo -n "$(_idp_public_url)/realms/caipe" | base64 -w0)\"}")
       _patches+=("{\"op\":\"add\",\"path\":\"/data/OIDC_DISCOVERY_URL\",\"value\":\"$(echo -n "http://caipe-keycloak:8080/realms/caipe" | base64 -w0)\"}")
       _patches+=("{\"op\":\"add\",\"path\":\"/data/OIDC_REQUIRED_GROUP\",\"value\":\"$(echo -n "" | base64 -w0)\"}")
     fi
     kubectl patch secret caipe-ui-secret -n caipe --type='json' \
       -p="[$(IFS=,; echo "${_patches[*]}")]" 2>/dev/null || true
-    log "NEXTAUTH_URL overridden to https://${CAIPE_DOMAIN}"
+    log "NEXTAUTH_URL overridden to $(_ui_public_url)"
     log "RAG_SERVER_URL overridden to http://rag-server:${RAG_SERVER_PORT} (cluster service)"
     if $ENABLE_RBAC_RUNTIME && [[ ! "$CAIPE_DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      log "OIDC issuer -> https://${CAIPE_DOMAIN}/realms/caipe (discovery via in-cluster caipe-keycloak; group gate cleared)"
+      log "OIDC issuer -> $(_idp_public_url)/realms/caipe (discovery via in-cluster caipe-keycloak; group gate cleared)"
     fi
   fi
 
@@ -3477,7 +3584,7 @@ provision_ui_secret() {
   HELM_UI_SECRET_ARGS+=(--set "caipe-ui.existingSecret=caipe-ui-secret")
 
   # Also pass SSO_ENABLED via Helm env so it takes effect at runtime
-  if [[ -n "$CAIPE_DOMAIN" ]]; then
+  if $ENABLE_INGRESS && [[ -n "$CAIPE_DOMAIN" ]]; then
     HELM_UI_SECRET_ARGS+=(--set "caipe-ui.env.SSO_ENABLED=true")
   fi
 
@@ -3912,6 +4019,23 @@ create_namespace_and_secrets() {
       --dry-run=client -o yaml | kubectl apply -f - &>/dev/null
     HELM_UI_SECRET_ARGS+=(--set "caipe-ui.existingSecret=caipe-ui-secret")
     log "caipe-ui-secret ready (NextAuth secret + caipe-ui client id/secret; default SSO)"
+  fi
+
+  # External Apps uses a dedicated HMAC signing key for short-lived runtime
+  # tokens. Keep it in the existing UI Secret, preserving a supplied value or
+  # a previously generated value across idempotent installer runs.
+  if $ENABLE_AGENTIC_APPS && $ENABLE_RBAC_RUNTIME; then
+    local _agentic_app_token
+    _agentic_app_token=$(kubectl get secret caipe-ui-secret -n caipe \
+      -o jsonpath='{.data.AGENTIC_APP_TOKEN_SECRET}' 2>/dev/null | base64 -d 2>/dev/null || true)
+    if [[ -z "$_agentic_app_token" && -n "${UI_ENV_FILE:-}" && -f "$UI_ENV_FILE" ]]; then
+      _agentic_app_token=$(_env_get "$UI_ENV_FILE" AGENTIC_APP_TOKEN_SECRET)
+    fi
+    [[ -z "$_agentic_app_token" ]] && _agentic_app_token="$(openssl rand -hex 32)"
+    kubectl patch secret caipe-ui-secret -n caipe --type='merge' \
+      -p="{\"data\":{\"AGENTIC_APP_TOKEN_SECRET\":\"$(echo -n "$_agentic_app_token" | base64 -w0)\"}}" \
+      &>/dev/null
+    log "AGENTIC_APP_TOKEN_SECRET ready for the External Apps hub"
   fi
 
   # Inject AGENTGATEWAY_TARGETS_TOKEN into caipe-ui-secret so the config-bridge
@@ -4480,15 +4604,18 @@ post_deploy_patches() {
   # patches the ConfigMap with the real cluster URI.
   _ensure_dynamic_agents_mongodb
 
-  # ── 9. Domain-scoped Keycloak SSO setup ──
-  if [[ -n "${CAIPE_DOMAIN:-}" ]]; then
+  # ── 9. Browser-facing Keycloak SSO setup ──
+  # Ingress mode uses CAIPE_DOMAIN; no-ingress mode uses localhost through the
+  # port-forward monitor (and, on a remote host, an SSH tunnel to those ports).
+  if [[ -n "${CAIPE_DOMAIN:-}" ]] || ! $ENABLE_INGRESS; then
     # In-chart Keycloak SSO over a public DNS domain: NextAuth's server-side
     # callback (token exchange + JWKS) hits the PUBLIC Keycloak endpoints
     # (KC_HOSTNAME). The UI pod resolves the public host to the public IP and
     # usually cannot hairpin back to its own ingress (OAuthCallback failure).
     # Pin the public host to the in-cluster ingress ClusterIP via hostAliases so
     # server-side calls route internally (TLS SNI/cert still match the host).
-    if $ENABLE_RBAC_RUNTIME && [[ ! "$CAIPE_DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    if $ENABLE_RBAC_RUNTIME && $ENABLE_INGRESS \
+        && [[ ! "$CAIPE_DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       local _ningx_ip
       _ningx_ip=$(kubectl get svc ingress-nginx-controller -n ingress-nginx \
         -o jsonpath='{.spec.clusterIP}' 2>/dev/null || true)
@@ -4512,8 +4639,8 @@ post_deploy_patches() {
     configure_github_idp
 
     # Default local Keycloak logins (no upstream IdP): an org-admin and a
-    # non-admin user. Self-guards via _local_admin_active (RBAC + DNS domain +
-    # no brokered IdP).
+    # non-admin user. Self-guards via _local_admin_active (RBAC + ingress or
+    # explicit port-forward mode + no brokered IdP).
     provision_local_users
 
     # RAG web-ingestor service account: creates caipe-web-ingestor client in
@@ -4540,12 +4667,13 @@ post_deploy_patches() {
 # unconfigured, the deployment falls back to local Keycloak username/password.
 prompt_github_social() {
   $ENABLE_RBAC_RUNTIME || return 0
+  $ENABLE_INGRESS || return 0
   [[ -n "$CAIPE_DOMAIN" ]] || return 0
   [[ "$CAIPE_DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && return 0
   [[ "$ENABLE_GITHUB_SOCIAL" == "false" ]] && return 0
   if [[ "$ENABLE_GITHUB_SOCIAL" != "true" ]]; then
     $NON_INTERACTIVE && return 0
-    local cb="https://${CAIPE_DOMAIN}/realms/caipe/broker/github/endpoint"
+    local cb="$(_idp_public_url)/realms/caipe/broker/github/endpoint"
     header "Optional: GitHub social login (public users)"
     echo -e "  ${DIM}Lets anyone with a GitHub account sign in, in addition to local Keycloak users.${NC}"
     echo -e "  ${DIM}Requires a DEDICATED GitHub OAuth App with this Authorization callback URL:${NC}"
@@ -4619,7 +4747,7 @@ JSON
   kill "$_pf" 2>/dev/null || true
   if [[ "$code" =~ ^20[0-9]$ ]]; then
     log "GitHub social login enabled (Keycloak 'github' broker)"
-    log "Verify the GitHub OAuth App callback URL is: https://${CAIPE_DOMAIN}/realms/caipe/broker/github/endpoint"
+    log "Verify the GitHub OAuth App callback URL is: $(_idp_public_url)/realms/caipe/broker/github/endpoint"
   else
     warn "GitHub social login: Keycloak IdP upsert returned HTTP ${code} (check client id/secret)"
   fi
@@ -4634,14 +4762,9 @@ JSON
 provision_rag_ingestor_client() {
   $ENABLE_RAG || return 0
 
-  # Use the public domain issuer when available; fall back to the in-cluster
-  # Keycloak service URL so the web-ingestor works on Kind without a domain.
-  local issuer_base
-  if [[ -n "${CAIPE_DOMAIN:-}" ]]; then
-    issuer_base="https://${CAIPE_DOMAIN}"
-  else
-    issuer_base="http://caipe-keycloak.${CAIPE_NAMESPACE:-caipe}.svc.cluster.local:8080"
-  fi
+  # Match the issuer Keycloak advertises for the selected exposure mode.
+  local issuer
+  issuer="$(_browser_oidc_issuer)"
 
   local kcadm_user kcadm_pw="${KEYCLOAK_ADMIN_PASSWORD:-}"
   kcadm_user=$(kubectl get secret caipe-keycloak-admin -n caipe \
@@ -4674,7 +4797,6 @@ provision_rag_ingestor_client() {
   fi
 
   local client_id="caipe-web-ingestor"
-  local issuer="${issuer_base}/realms/caipe"
 
   # Check if client already exists
   local existing_uuid
@@ -4755,6 +4877,7 @@ JSON
   # Store in k8s secret so both rag-server and web-ingestor can mount it via envFrom
   kubectl create secret generic rag-ingestor-secret -n caipe \
     --from-literal=INGESTOR_OIDC_ISSUER="${issuer}" \
+    --from-literal=INGESTOR_OIDC_DISCOVERY_URL="$(_internal_oidc_issuer)/.well-known/openid-configuration" \
     --from-literal=INGESTOR_OIDC_CLIENT_ID="${client_id}" \
     --from-literal=INGESTOR_OIDC_CLIENT_SECRET="${client_secret}" \
     --dry-run=client -o yaml | kubectl apply -f - &>/dev/null
@@ -4784,7 +4907,7 @@ JSON
 # that cause "Invalid parameter: redirect_uri" on login.
 update_keycloak_client_urls() {
   $ENABLE_RBAC_RUNTIME || return 0
-  [[ -n "${CAIPE_DOMAIN:-}" ]] || return 0
+  [[ -n "${CAIPE_DOMAIN:-}" ]] || ! $ENABLE_INGRESS || return 0
 
   local kcadm_pw="${KEYCLOAK_ADMIN_PASSWORD:-}"
   if [[ -z "$kcadm_pw" ]]; then
@@ -4813,7 +4936,7 @@ update_keycloak_client_urls() {
     return 0
   fi
 
-  local target_origin="https://${CAIPE_DOMAIN}"
+  local target_origin="$(_browser_ui_url)"
   for client_id in caipe-ui caipe-platform; do
     local uuid
     uuid=$(curl -s -H "Authorization: Bearer $tok" \
@@ -4848,7 +4971,7 @@ update_keycloak_client_urls() {
 # BEARER_AUDIENCE_MISMATCH.
 provision_caipe_ui_audience_mapper() {
   $ENABLE_RBAC_RUNTIME || return 0
-  [[ -n "${CAIPE_DOMAIN:-}" ]] || return 0
+  [[ -n "${CAIPE_DOMAIN:-}" ]] || ! $ENABLE_INGRESS || return 0
 
   local kcadm_user kcadm_pw="${KEYCLOAK_ADMIN_PASSWORD:-}"
   kcadm_user=$(kubectl get secret caipe-keycloak-admin -n caipe \
@@ -4915,19 +5038,51 @@ provision_caipe_ui_audience_mapper() {
   fi
 }
 
-# True when we should self-provision a local Keycloak admin login. Requires the
-# RBAC runtime + a DNS domain (SSO needs a browser-reachable issuer) and is
-# skipped when an upstream IdP is brokered (IDP_ISSUER set in an env file) —
-# in that case identity comes from the broker, not a local password user.
+_upstream_idp_configured() {
+  if [[ -n "${UI_ENV_FILE:-}" && -f "${UI_ENV_FILE:-}" ]] \
+      && [[ -n "$(_env_get "$UI_ENV_FILE" IDP_ISSUER)" ]]; then
+    return 0
+  fi
+  if [[ -n "${ENV_FILE:-}" && -f "${ENV_FILE:-}" ]] \
+      && [[ -n "$(_env_get "$ENV_FILE" IDP_ISSUER)" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+_browser_ui_url() {
+  if [[ -n "${CAIPE_UI_URL:-}" ]] || { $ENABLE_INGRESS && [[ -n "${CAIPE_DOMAIN:-}" ]]; }; then
+    _ui_public_url
+  else
+    printf 'http://localhost:%s' "$UI_PORT"
+  fi
+}
+
+_browser_oidc_issuer() {
+  if [[ -n "${CAIPE_IDP_URL:-}" ]] || { $ENABLE_INGRESS && [[ -n "${CAIPE_DOMAIN:-}" ]]; }; then
+    printf '%s/realms/caipe' "$(_idp_public_url)"
+  else
+    printf 'http://localhost:%s/realms/caipe' "$KEYCLOAK_PORT"
+  fi
+}
+
+_internal_oidc_issuer() {
+  printf 'http://caipe-keycloak:8080/realms/caipe'
+}
+
+# True when we should self-provision a local Keycloak admin login. A DNS domain
+# is required for ingress mode; no-ingress installs use the explicit local
+# port-forward path and its browser-reachable localhost issuer instead. Local
+# users are skipped when an upstream IdP is brokered (IDP_ISSUER set in an env
+# file), because identity then comes from the broker.
 _local_admin_active() {
   $ENABLE_RBAC_RUNTIME || return 1
   [[ "$ENABLE_LOCAL_ADMIN" != "false" ]] || return 1
-  [[ -n "$CAIPE_DOMAIN" && ! "$CAIPE_DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-  if [[ -n "${UI_ENV_FILE:-}" && -f "${UI_ENV_FILE:-}" ]]; then
-    [[ -z "$(_env_get "$UI_ENV_FILE" IDP_ISSUER)" ]] || return 1
-  fi
-  if [[ -n "${ENV_FILE:-}" && -f "${ENV_FILE:-}" ]]; then
-    [[ -z "$(_env_get "$ENV_FILE" IDP_ISSUER)" ]] || return 1
+  _upstream_idp_configured && return 1
+  if $ENABLE_INGRESS; then
+    [[ -n "$CAIPE_DOMAIN" && ! "$CAIPE_DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  else
+    $PORT_FORWARD_MODE || return 1
   fi
   return 0
 }
@@ -5044,6 +5199,239 @@ JSON
   fi
 
   kill "$_pf" 2>/dev/null || true
+}
+
+# Recover the first-install state in an exclusively managed local kind cluster.
+# This is opt-in: process inspection only observes Helm clients on this host.
+repair_pending_install() {
+  local original current started process_names pods nodes check
+  if ! original=$(helm status caipe -n caipe -o json 2>/dev/null); then
+    return 0
+  fi
+  case "$(printf '%s' "$original" | jq -r '.info.status')" in
+    pending-install) ;;
+    pending-upgrade|pending-rollback)
+      err "An upgrade or rollback is pending. Inspect helm history caipe -n caipe before recovery."
+      return 1
+      ;;
+    *) return 0 ;;
+  esac
+  if [[ "$(printf '%s' "$original" | jq -r '.version')" != 1 ]]; then
+    err "Automatic pending-install repair requires the first release revision."
+    return 1
+  fi
+  nodes=$(kubectl get nodes -o json) || return 1
+  if ! printf '%s' "$nodes" | jq -e '(.items | length > 0) and all(.items[]; (.spec.providerID // "") | startswith("kind://"))' >/dev/null; then
+    err "Automatic pending-install repair requires an exclusively managed local kind cluster."
+    return 1
+  fi
+  started=$(printf '%s' "$original" | jq -r '.info.last_deployed')
+  if ! python3 - "$started" <<'REPAIR_INSTALL_AGE'
+import datetime
+import re
+import sys
+
+try:
+    raw = sys.argv[1].replace("Z", "+00:00")
+    # Python before 3.11 requires 3 or 6 fractional digits; Helm can emit 9.
+    raw = re.sub(r"(\.\d{1,6})\d*", lambda match: match.group(1).ljust(7, "0"), raw)
+    started = datetime.datetime.fromisoformat(raw)
+    age = (datetime.datetime.now(datetime.timezone.utc) - started).total_seconds()
+except (ValueError, TypeError):
+    sys.exit(1)
+sys.exit(0 if age >= 120 else 1)
+REPAIR_INSTALL_AGE
+  then
+    err "The pending install is too recent to repair, or its start time cannot be verified. Wait at least two minutes before retrying."
+    return 1
+  fi
+  step "Checking whether the pending first install can be recovered"
+  for check in 1 2; do
+    current=$(helm status caipe -n caipe -o json) || return 1
+    if [[ "$(printf '%s' "$current" | jq -r '.info.status')" == deployed ]]; then
+      return 0
+    fi
+    if ! printf '%s' "$current" | jq -e --arg started "$started" '.version == 1 and .info.status == "pending-install" and .info.last_deployed == $started' >/dev/null; then
+      err "The Helm release changed while checking recovery; retry after inspecting its status."
+      return 1
+    fi
+    process_names=$(ps -eo comm=) || { err "Cannot verify whether a Helm process is active."; return 1; }
+    if printf '%s\n' "$process_names" | awk '$1 ~ /(^|\/)helm$/ {found=1} END {exit !found}'; then
+      err "A Helm process is still running. Wait for it to finish before retrying preparation."
+      return 1
+    fi
+    pods=$(kubectl get pods -n caipe -o json) || return 1
+    if ! printf '%s' "$pods" | jq -e '(.items | length > 0) and all(.items[];
+      .metadata.deletionTimestamp == null and (.status.phase == "Succeeded" or
+        (.status.phase == "Running" and any(.status.conditions[]?; .type == "Ready" and .status == "True"))))' >/dev/null; then
+      err "Workloads are not healthy enough for automatic pending-install repair. Inspect kubectl get pods -n caipe."
+      return 1
+    fi
+    if [[ "$check" == 1 ]]; then
+      log "Workloads are healthy and no local Helm process is active; checking again in 15 seconds"
+      sleep 15
+    fi
+  done
+  log "Reapplying saved revision 1 to recover the interrupted first install"
+  helm rollback caipe 1 -n caipe --wait --timeout 10m || return 1
+  current=$(helm status caipe -n caipe -o json) || return 1
+  if ! printf '%s' "$current" | jq -e '.info.status == "deployed"' >/dev/null; then
+    err "Helm recovery did not report a deployed release."
+    return 1
+  fi
+  REPAIRED_PENDING_INSTALL=true
+  log "Pending first install recovered; continuing setup"
+}
+
+# Initialize local workspaces through the same authenticated API as the UI.
+# Fresh installs opt in automatically; existing deployments require the flag.
+initialize_workspace_migrations() {
+  if ! _local_admin_active; then
+    err "Automatic workspace migrations require the installer-managed local admin. Apply migrations from the admin UI for brokered identities."
+    return 1
+  fi
+  step "Initializing workspace migrations"
+  local script=""
+  IFS= read -r -d '' script <<'CAIPE_WORKSPACE_MIGRATIONS_JS' || [[ -n "$script" ]]
+const { randomBytes } = require("node:crypto");
+async function main() {
+  let input = "";
+  for await (const chunk of process.stdin) input += chunk;
+  const items = JSON.parse(input).items;
+  const field = (name, key) => {
+    const value = items?.find(item => item.metadata?.name === name)?.data?.[key];
+    if (!value) throw new Error(`Missing setup credential: ${name}/${key}`);
+    return Buffer.from(value, "base64").toString("utf8");
+  };
+  const kc = (process.env.KEYCLOAK_URL || "http://caipe-keycloak:8080").replace(/\/$/, "");
+  const realm = encodeURIComponent(process.env.KEYCLOAK_REALM || "caipe");
+  const ui = "http://127.0.0.1:3000/api/admin/rebac/migrations";
+  // Without KC_HOSTNAME (--no-ingress installs), Keycloak stamps a token's iss
+  // from the request Host. The UI validates the browser-facing OIDC_ISSUER
+  // (http://localhost:<port>), not the in-cluster KEYCLOAK_URL, so request the
+  // UI token with the issuer's Host. fetch() drops Host, so use the native request API.
+  const issuer = URL.canParse(process.env.OIDC_ISSUER || "") ? new URL(process.env.OIDC_ISSUER) : null;
+  const issuerHost = issuer?.protocol === "http:" && issuer.host !== new URL(kc).host ? issuer.host : "";
+  const postForm = (url, values, host) => {
+    const body = new URLSearchParams(values);
+    if (!host) return fetch(url, { method: "POST", body, signal: AbortSignal.timeout(30000) });
+    const payload = body.toString();
+    return new Promise((resolve, reject) => {
+      const destination = new URL(url);
+      const useTLS = destination.protocol === "https:";
+      const transport = useTLS ? require("node:https") : require("node:http");
+      // Authenticate the Keycloak destination even when the HTTP Host is overridden.
+      const hostname = destination.hostname.replace(/^\[|\]$/g, "");
+      const req = transport.request(destination, {
+        ...(useTLS && { servername: require("node:net").isIP(hostname) ? "" : hostname }),
+        method: "POST", signal: AbortSignal.timeout(30000),
+        headers: { Host: host, "Content-Type": "application/x-www-form-urlencoded",
+          "Content-Length": Buffer.byteLength(payload) },
+      }, res => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("error", reject);
+        res.on("data", chunk => { text += chunk; });
+        res.on("end", () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300,
+          status: res.statusCode, json: async () => JSON.parse(text) }));
+      });
+      req.on("error", reject);
+      req.end(payload);
+    });
+  };
+  const token = async (realmName, values) => {
+    const r = await postForm(`${kc}/realms/${realmName}/protocol/openid-connect/token`, values,
+      realmName === "master" ? "" : issuerHost);
+    if (!r.ok) throw new Error(`Keycloak authentication failed (HTTP ${r.status})`);
+    const body = await r.json();
+    if (!body.access_token) throw new Error("Keycloak returned no access token");
+    return body.access_token;
+  };
+  const masterToken = () => token("master", {
+    grant_type: "password", client_id: "admin-cli",
+    username: field("caipe-keycloak-admin", "username"),
+    password: field("caipe-keycloak-admin", "password"),
+  });
+  // A confidential, short-lived client gets the UI audience without changing
+  // existing clients, token validation, or the user's authorization.
+  const clientId = `caipe-setup-${randomBytes(12).toString("hex")}`;
+  const clientSecret = randomBytes(32).toString("hex");
+  let clientUuid, clientCreationAttempted = false;
+  try {
+    const admin = await masterToken();
+    clientCreationAttempted = true;
+    const created = await fetch(`${kc}/admin/realms/${realm}/clients`, {
+      method: "POST", signal: AbortSignal.timeout(30000),
+      headers: { Authorization: `Bearer ${admin}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        clientId, secret: clientSecret, enabled: true, publicClient: false,
+        standardFlowEnabled: false, directAccessGrantsEnabled: true,
+        serviceAccountsEnabled: false, defaultClientScopes: ["profile", "email"],
+        attributes: { "access.token.lifespan": "600" },
+        protocolMappers: [{
+          name: "setup-ui-audience", protocol: "openid-connect", protocolMapper: "oidc-audience-mapper",
+          config: { "included.client.audience": process.env.OIDC_CLIENT_ID || "caipe-ui",
+            "access.token.claim": "true", "id.token.claim": "false" },
+        }],
+      }),
+    });
+    if (created.status !== 201) throw new Error(`Setup client creation failed (HTTP ${created.status})`);
+    clientUuid = created.headers.get("location")?.split("/").pop();
+    if (!clientUuid) throw new Error("Keycloak returned no setup client ID");
+    const accessToken = await token(realm, {
+      grant_type: "password", client_id: clientId, client_secret: clientSecret,
+      username: field("caipe-local-admin", "email"), password: field("caipe-local-admin", "password"),
+      scope: "openid email profile",
+    });
+    const api = async (path, body) => {
+      const r = await fetch(ui + path, {
+        method: body ? "POST" : "GET", signal: AbortSignal.timeout(300000),
+        headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      if (!r.ok) throw new Error(`Workspace migration API failed (HTTP ${r.status})`);
+      const json = await r.json();
+      if (json.success !== true || !json.data) throw new Error("Invalid workspace migration response");
+      return json.data;
+    };
+    const result = await api("/apply-all", { confirmation: "APPLY ALL PENDING MIGRATIONS" });
+    if (result.failed_count !== 0 || !Array.isArray(result.results)) {
+      throw new Error("Workspace migrations did not all succeed; inspect Access Operations before continuing");
+    }
+    const state = await api("");
+    if (!Array.isArray(state.migrations) || !Array.isArray(state.schema_versions)) {
+      throw new Error("Invalid workspace migration verification response");
+    }
+    const pending = state.migrations.filter(m => m.required && m.status !== "completed");
+    const unversioned = state.schema_versions.filter(s => s.current_version === null && s.target_version !== null);
+    if (pending.length || unversioned.length) throw new Error("Workspace migration verification still requires attention");
+    console.log(`Workspace migrations: ${result.applied_count} applied; no required updates or version initialization pending`);
+  } finally {
+    if (clientCreationAttempted) {
+      const admin = await masterToken();
+      if (!clientUuid) {
+        const lookup = await fetch(`${kc}/admin/realms/${realm}/clients?clientId=${encodeURIComponent(clientId)}`, {
+          headers: { Authorization: `Bearer ${admin}` }, signal: AbortSignal.timeout(30000),
+        });
+        if (!lookup.ok) throw new Error(`Setup client cleanup lookup failed (HTTP ${lookup.status})`);
+        clientUuid = (await lookup.json()).find(client => client.clientId === clientId)?.id;
+      }
+      if (clientUuid) {
+        const removed = await fetch(`${kc}/admin/realms/${realm}/clients/${encodeURIComponent(clientUuid)}`, {
+          method: "DELETE", headers: { Authorization: `Bearer ${admin}` }, signal: AbortSignal.timeout(30000),
+        });
+        if (!removed.ok) throw new Error(`Setup client cleanup failed (HTTP ${removed.status})`);
+      }
+    }
+  }
+}
+main().catch(error => { console.error(error.message); process.exitCode = 1; });
+CAIPE_WORKSPACE_MIGRATIONS_JS
+  if ! kubectl get secrets caipe-local-admin caipe-keycloak-admin -n caipe -o json \
+    | kubectl exec -i deployment/caipe-caipe-ui -n caipe -- node -e "$script"; then
+    err "Workspace initialization failed. Resolve the error before using CAIPE; retry setup with --apply-migrations."
+    return 1
+  fi
 }
 
 _patch_rag_server_envfrom() {
@@ -5197,7 +5585,7 @@ deploy_shared_postgres() {
   # initdb bootstrap: create a login role + owned database per consumer. Only
   # runs when the PVC is empty (first install); harmless to define on re-runs.
   local initdb_file
-  initdb_file=$(mktemp /tmp/caipe-pg-initdb-XXXXXX.sql)
+  initdb_file=$(mktemp "${TMPDIR:-/tmp}/caipe-pg-initdb-XXXXXX")
   cat > "$initdb_file" <<PGINIT
 CREATE ROLE keycloak WITH LOGIN PASSWORD '${KEYCLOAK_DB_PASSWORD}';
 CREATE DATABASE keycloak OWNER keycloak;
@@ -5220,6 +5608,10 @@ PGINIT
     --set architecture=standalone \
     --set "auth.postgresPassword=${SHARED_PG_ADMIN_PASSWORD}" \
     --set primary.persistence.size=4Gi \
+    --set "primary.resources.requests.cpu=${SHARED_PG_CPU_REQUEST}" \
+    --set "primary.resources.requests.memory=${SHARED_PG_MEMORY_REQUEST}" \
+    --set "primary.resources.limits.cpu=${SHARED_PG_CPU_LIMIT}" \
+    --set "primary.resources.limits.memory=${SHARED_PG_MEMORY_LIMIT}" \
     --set-file "primary.initdb.scripts.caipe-init\.sql=${initdb_file}" \
     --timeout 5m 2>&1 | while IFS= read -r line; do log "$line"; done; then
     rm -f "$initdb_file"
@@ -6067,13 +6459,15 @@ _write_rbac_runtime_values() {
   # get back plain-HTTP token/JWKS endpoints, so the self-signed cert never
   # enters back-channel flows.
   local _kc_backchannel=""
-  [[ "${TLS_SELF_SIGNED:-false}" == true ]] && _kc_backchannel=$'\n    KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"'
+  if [[ "${TLS_SELF_SIGNED:-false}" == true ]] || _idp_url_overridden; then
+    _kc_backchannel=$'\n    KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"'
+  fi
 
   local _kc_public_yaml=""
-  if [[ -n "$CAIPE_DOMAIN" && ! "$CAIPE_DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  if $ENABLE_INGRESS && [[ -n "$CAIPE_DOMAIN" && ! "$CAIPE_DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     _kc_public_yaml=$(cat <<KCPUB
   env:
-    KC_HOSTNAME: "https://${CAIPE_DOMAIN}"
+    KC_HOSTNAME: "$(_idp_public_url)"
     KC_PROXY_HEADERS: "xforwarded"${_kc_backchannel}
   ingress:
     enabled: true
@@ -6091,10 +6485,10 @@ _write_rbac_runtime_values() {
           - "${CAIPE_DOMAIN}"
   uiClient:
     redirectUris:
-      - "https://${CAIPE_DOMAIN}/*"
+      - "$(_ui_public_url)/*"
       - "http://localhost:3000/*"
     webOrigins:
-      - "https://${CAIPE_DOMAIN}"
+      - "$(_ui_public_url)"
 KCPUB
 )
   fi
@@ -6186,17 +6580,23 @@ caipe-ui:
 RBACEOF
 
   if [[ -n "$UI_ENV_FILE" ]]; then
-    local oidc_issuer
+    local oidc_issuer oidc_discovery_config=""
     oidc_issuer=$(_env_get "$UI_ENV_FILE" "OIDC_ISSUER")
     # With a public DNS domain the token `iss` is the public Keycloak URL
     # (KC_HOSTNAME above), so the authz-bridge must validate against that —
     # not the localhost:7080 default copied from the dev env file.
     if [[ -n "$CAIPE_DOMAIN" && ! "$CAIPE_DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      oidc_issuer="https://${CAIPE_DOMAIN}/realms/caipe"
+      oidc_issuer="$(_idp_public_url)/realms/caipe"
+    fi
+    if [[ -z "$oidc_issuer" ]] && ! $ENABLE_INGRESS && ! _upstream_idp_configured; then
+      oidc_issuer="$(_browser_oidc_issuer)"
+      oidc_discovery_config="    OIDC_DISCOVERY_URL: \"$(_internal_oidc_issuer)\""
     fi
     if [[ -n "$oidc_issuer" ]]; then
       cat >> "$values_file" <<RBACEOF
     SSO_ENABLED: "true"
+    OIDC_ISSUER: "${oidc_issuer}"
+${oidc_discovery_config}
 
 openfga-authz-bridge:
   tokenValidation:
@@ -6353,6 +6753,52 @@ MCP_ROUTE_EOF
   log "Created ${count} AgentGateway MCP backend(s)"
 }
 
+_resolve_llm_streaming() {
+  # Explicit environment/--env-file settings win; upgrades inherit the release.
+  if [[ -n "${LLM_STREAMING:-}" ]]; then
+    printf '%s' "$LLM_STREAMING"
+    return 0
+  fi
+  if ! helm status caipe -n caipe &>/dev/null; then
+    printf '%s' true
+    return 0
+  fi
+
+  local deployed_streaming
+  if ! deployed_streaming=$(helm get values caipe -n caipe -o json | jq -r '
+    ."dynamic-agents".config.LLM_STREAMING |
+    if . == null then "true" else tostring end
+  '); then
+    err "Cannot read the deployed LLM_STREAMING setting; refusing to reset it"
+    return 1
+  fi
+  printf '%s' "$deployed_streaming"
+}
+
+_restart_dynamic_agents_after_config_change() {
+  local previous_streaming="$1" streaming="$2"
+  local streaming_changed=false
+  if [[ -n "$previous_streaming" && "$previous_streaming" != "$streaming" ]]; then
+    streaming_changed=true
+  fi
+  # ConfigMap changes do not roll pods; retain the existing domain/OIDC restart.
+  if [[ -n "${CAIPE_DOMAIN:-}" ]] || $streaming_changed; then
+    if kubectl rollout restart deploy/caipe-dynamic-agents -n caipe &>/dev/null; then
+      if ! kubectl rollout status deploy/caipe-dynamic-agents -n caipe --timeout=120s &>/dev/null; then
+        if $streaming_changed; then
+          err "Dynamic Agents did not become ready with the new LLM_STREAMING setting"
+          return 1
+        fi
+      fi
+      log "dynamic-agents: restarted to apply runtime config"
+    elif $streaming_changed; then
+      err "Cannot restart Dynamic Agents to apply the new LLM_STREAMING setting"
+      return 1
+    fi
+  fi
+  return 0
+}
+
 deploy_caipe() {
   step "Deploying CAIPE (v${CAIPE_CHART_VERSION})"
 
@@ -6379,10 +6825,46 @@ deploy_caipe() {
 
   # SSO: enable when a public domain is configured (NEXTAUTH_URL is already
   # patched in provision_ui_secret; here we flip the server-side flag too)
-  if [[ -n "$CAIPE_DOMAIN" ]]; then
+  if $ENABLE_INGRESS && [[ -n "$CAIPE_DOMAIN" ]]; then
     helm_args+=(--set "caipe-ui.config.SSO_ENABLED=true")
   else
     helm_args+=(--set "caipe-ui.config.SSO_ENABLED=false")
+  fi
+  helm_args+=(
+    --set "caipe-ui.config.SETUP_WIZARD_ENABLED=${ENABLE_SETUP_WIZARD}"
+    --set "caipe-ui.config.DYNAMIC_AGENTS_ENABLED=${DYNAMIC_AGENTS_ENABLED}"
+    --set "caipe-ui.config.WORKFLOW_RUNNER_ENABLED=${WORKFLOW_RUNNER_ENABLED}"
+    --set "caipe-ui.config.WORKFLOWS_ENABLED=${WORKFLOWS_ENABLED}"
+  )
+  if $ENABLE_AGENTIC_APPS && $ENABLE_RBAC_RUNTIME; then
+    helm_args+=(--set "caipe-ui.config.AGENTIC_APPS_INSTALL_ENABLED=true")
+  fi
+
+  # No-ingress installs are reached through the local kubectl/SSH port-forward
+  # monitor. Give NextAuth a browser-reachable issuer while keeping discovery
+  # and token/JWKS calls on the in-cluster Keycloak service. The auth provider
+  # supplies explicit browser/server endpoints for this split topology.
+  local _ui_env_oidc_issuer=""
+  if [[ -n "$UI_ENV_FILE" && -f "$UI_ENV_FILE" ]]; then
+    _ui_env_oidc_issuer=$(_env_get "$UI_ENV_FILE" "OIDC_ISSUER")
+  fi
+  if $ENABLE_RBAC_RUNTIME && ! $ENABLE_INGRESS \
+      && ! _upstream_idp_configured && [[ -z "$_ui_env_oidc_issuer" ]]; then
+    helm_args+=(
+      --set "caipe-ui.config.SSO_ENABLED=true"
+      --set "caipe-ui.config.NEXTAUTH_URL=$(_browser_ui_url)"
+      --set "caipe-ui.config.OIDC_ISSUER=$(_browser_oidc_issuer)"
+      --set "caipe-ui.config.OIDC_DISCOVERY_URL=$(_internal_oidc_issuer)"
+      --set "openfga-authz-bridge.tokenValidation.issuer=$(_browser_oidc_issuer)"
+      --set "rag-stack.rag-server.env.OIDC_ISSUER=$(_browser_oidc_issuer)"
+      --set "rag-stack.rag-server.env.OIDC_DISCOVERY_URL=$(_internal_oidc_issuer)"
+      --set "rag-stack.rag-server.env.OIDC_JWKS_URL=$(_internal_oidc_issuer)/protocol/openid-connect/certs"
+      --set 'rag-stack.rag-server.env.OIDC_CLIENT_ID=caipe-ui'
+      --set 'rag-stack.rag-server.env.OIDC_GROUP_CLAIM=members\,groups'
+    )
+    if _local_admin_active; then
+      helm_args+=(--set "caipe-ui.config.BOOTSTRAP_ADMIN_EMAILS=${LOCAL_ADMIN_EMAIL}")
+    fi
   fi
 
   # Default (no --ui-env-file) in-chart Keycloak SSO. The dev/Cisco env file
@@ -6394,13 +6876,16 @@ deploy_caipe() {
   # NEXTAUTH_SECRET + caipe-ui client secret are created in
   # create_namespace_and_secrets (caipe-ui-secret). Skipped for IP domains (no
   # browser-reachable issuer) and when a ui-env-file already provides OIDC.
-  if $ENABLE_RBAC_RUNTIME && [[ -z "$UI_ENV_FILE" \
+  if $ENABLE_RBAC_RUNTIME && $ENABLE_INGRESS && [[ -z "$UI_ENV_FILE" \
       && -n "$CAIPE_DOMAIN" && ! "$CAIPE_DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     helm_args+=(
-      --set "caipe-ui.config.NEXTAUTH_URL=https://${CAIPE_DOMAIN}"
-      --set "caipe-ui.config.OIDC_ISSUER=https://${CAIPE_DOMAIN}/realms/caipe"
-      --set "openfga-authz-bridge.tokenValidation.issuer=https://${CAIPE_DOMAIN}/realms/caipe"
+      --set "caipe-ui.config.NEXTAUTH_URL=$(_ui_public_url)"
+      --set "caipe-ui.config.OIDC_ISSUER=$(_idp_public_url)/realms/caipe"
+      --set "openfga-authz-bridge.tokenValidation.issuer=$(_idp_public_url)/realms/caipe"
     )
+    if _idp_url_overridden; then
+      helm_args+=(--set "caipe-ui.config.OIDC_DISCOVERY_URL=http://caipe-keycloak:8080/realms/caipe")
+    fi
     if _local_admin_active; then
       helm_args+=(--set "caipe-ui.config.BOOTSTRAP_ADMIN_EMAILS=${LOCAL_ADMIN_EMAIL}")
     fi
@@ -6428,6 +6913,12 @@ deploy_caipe() {
   local release_name="caipe"
   local da_svc="${release_name}-dynamic-agents"
   local ns="caipe"
+  local previous_llm_streaming=""
+  if helm status caipe -n caipe &>/dev/null; then
+    previous_llm_streaming=$(LLM_STREAMING= _resolve_llm_streaming) || return 1
+  fi
+  local llm_streaming
+  llm_streaming=$(_resolve_llm_streaming) || return 1
 
     helm_args+=(
       --set "tags.dynamic-agents=true"
@@ -6435,6 +6926,7 @@ deploy_caipe() {
       # Inject the shared LLM secret (ANTHROPIC_API_KEY / AWS_* / AZURE_*) so
       # dynamic-agents can call the LLM backend.
       --set "dynamic-agents.llmSecret=llm-secret"
+      --set-string "dynamic-agents.config.LLM_STREAMING=${llm_streaming}"
     )
 
     # Auth + OIDC: enable when a public domain + OIDC issuer are configured.
@@ -6446,11 +6938,14 @@ deploy_caipe() {
       da_oidc_admin_group=$(_env_get "$UI_ENV_FILE" "OIDC_REQUIRED_ADMIN_GROUP")
     fi
     # Fallback: derive issuer from CAIPE_DOMAIN when the env file doesn't have it.
-    # Keycloak sets KC_HOSTNAME=https://${CAIPE_DOMAIN} so tokens carry that as iss.
+    # Keycloak sets KC_HOSTNAME to the IdP URL (default https://<domain>), so tokens carry that as iss.
     # dynamic-agents must use the same issuer string; without it tokens fail validation
     # with "Invalid issuer" (internal http://keycloak:8080 vs external https://domain).
-    if [[ -z "$da_oidc_issuer" && -n "${CAIPE_DOMAIN:-}" ]]; then
-      da_oidc_issuer="https://${CAIPE_DOMAIN}/realms/caipe"
+    if [[ -z "$da_oidc_issuer" ]] && $ENABLE_INGRESS && [[ -n "${CAIPE_DOMAIN:-}" ]]; then
+      da_oidc_issuer="$(_idp_public_url)/realms/caipe"
+    fi
+    if [[ -z "$da_oidc_issuer" ]] && ! $ENABLE_INGRESS && ! _upstream_idp_configured; then
+      da_oidc_issuer="$(_browser_oidc_issuer)"
     fi
     if [[ -z "$da_oidc_client_id" ]]; then
       da_oidc_client_id="caipe-platform"
@@ -6481,12 +6976,15 @@ dynamic-agents:
     # MongoDB-compatible URI baked in before post_deploy_patches.
     MONGODB_URI: "${_database_uri_value}"
 DAEOF
-    if [[ -n "$CAIPE_DOMAIN" && -n "$da_oidc_issuer" ]]; then
+    if [[ -n "$da_oidc_issuer" ]]; then
+      local _da_cors_origin
+      _da_cors_origin="$(_browser_ui_url)"
       cat >> "$_da_values_file" <<DAEOF
     AUTH_ENABLED: "true"
     OIDC_ISSUER: "${da_oidc_issuer}"
+    OIDC_DISCOVERY_URL: "$(_internal_oidc_issuer)"
     OIDC_CLIENT_ID: "${da_oidc_client_id}"
-    CORS_ORIGINS: '["https://${CAIPE_DOMAIN}", "http://localhost:3000"]'
+    CORS_ORIGINS: '["${_da_cors_origin}", "http://localhost:3000"]'
 DAEOF
       # Pass OIDC_REQUIRED_ADMIN_GROUP to dynamic-agents so it matches the UI's
       # admin group. When unset, it falls back to generic pattern matching
@@ -6552,7 +7050,13 @@ DAEOF
 DAEOF
     elif [[ "$_provider" == "openai" ]]; then
       local _oai_model="${OPENAI_MODEL_NAME:-gpt-4o-mini}"
-      cat >> "$_da_values_file" <<DAEOF
+      # A custom OpenAI-compatible endpoint (including LiteLLM) does not
+      # necessarily provide OpenAI's catalog. Advertising gpt-4o-mini there
+      # made the model picker look healthy while selecting an unavailable
+      # model. Seed only the configured model for custom endpoints; retain the
+      # familiar companion model for the real OpenAI API.
+      if [[ "${OPENAI_ENDPOINT%/}" == "https://api.openai.com/v1" ]]; then
+        cat >> "$_da_values_file" <<DAEOF
       - model_id: "gpt-4o-mini"
         name: "GPT-4o Mini"
         provider: "openai"
@@ -6562,6 +7066,14 @@ DAEOF
         provider: "openai"
         description: "Primary model via OpenAI"
 DAEOF
+      else
+        cat >> "$_da_values_file" <<DAEOF
+      - model_id: "${_oai_model}"
+        name: "${_oai_model} (OpenAI-compatible gateway)"
+        provider: "openai"
+        description: "Configured model via an OpenAI-compatible gateway"
+DAEOF
+      fi
     else
       # anthropic-claude (default)
       local _anthropic_model="${ANTHROPIC_MODEL_NAME:-claude-haiku-4-5}"
@@ -6657,10 +7169,11 @@ DAEOF
   # over envFrom-secret for same-named keys, so values like NEXTAUTH_URL,
   # OIDC groups, branding, and feature flags must be set here, not just in the secret.
   if [[ -n "$CAIPE_DOMAIN" && -n "$UI_ENV_FILE" ]]; then
-    helm_args+=(--set "caipe-ui.config.NEXTAUTH_URL=https://${CAIPE_DOMAIN}")
+    helm_args+=(--set "caipe-ui.config.NEXTAUTH_URL=$(_ui_public_url)")
     local _config_keys=(
       OIDC_REQUIRED_GROUP OIDC_REQUIRED_ADMIN_GROUP OIDC_ENABLE_REFRESH_TOKEN
-      WORKFLOW_RUNNER_ENABLED AUDIT_LOGS_ENABLED FEEDBACK_ENABLED NPS_ENABLED
+      DYNAMIC_AGENTS_ENABLED WORKFLOW_RUNNER_ENABLED WORKFLOWS_ENABLED
+      AUDIT_LOGS_ENABLED FEEDBACK_ENABLED NPS_ENABLED
       JIRA_TICKET_ENABLED JIRA_TICKET_PROJECT
     )
     for key in "${_config_keys[@]}"; do
@@ -6687,14 +7200,17 @@ DAEOF
       --set 'rag-stack.milvus.etcd.replicaCount=1'
       --set 'rag-stack.milvus.minio.mode=standalone'
       --set 'rag-stack.milvus.minio.replicas=1'
+      # Docker Hub can rate-limit or remove older MinIO tags. The same pinned
+      # tag is available from Quay, which keeps first-install RAG reliable.
+      --set 'rag-stack.milvus.minio.image.repository=quay.io/minio/minio'
       --set 'rag-stack.milvus.minio.persistence.size=10Gi'
       --set 'rag-stack.milvus.minio.resources.requests.memory=256Mi'
       --set 'rag-stack.rag-server.env.SKIP_INIT_TESTS=true'
     )
     # Wire UI OIDC provider into rag-server so user tokens are validated.
-    if [[ -n "${CAIPE_DOMAIN:-}" ]]; then
+    if $ENABLE_INGRESS && [[ -n "${CAIPE_DOMAIN:-}" ]]; then
       helm_args+=(
-        --set "rag-stack.rag-server.env.OIDC_ISSUER=https://${CAIPE_DOMAIN}/realms/caipe"
+        --set "rag-stack.rag-server.env.OIDC_ISSUER=$(_idp_public_url)/realms/caipe"
         --set 'rag-stack.rag-server.env.OIDC_CLIENT_ID=caipe-ui'
         --set 'rag-stack.rag-server.env.OIDC_GROUP_CLAIM=members\,groups'
       )
@@ -6720,6 +7236,8 @@ DAEOF
         # Pass non-secret OIDC config directly as env so the rag-server auth manager
         # can validate ingestor tokens even before the envFrom template fix ships.
         --set "rag-stack.rag-server.env.INGESTOR_OIDC_ISSUER=${RAG_INGESTOR_OIDC_ISSUER}"
+        --set "rag-stack.rag-server.env.INGESTOR_OIDC_DISCOVERY_URL=$(_internal_oidc_issuer)"
+        --set "rag-stack.rag-server.env.INGESTOR_OIDC_JWKS_URL=$(_internal_oidc_issuer)/protocol/openid-connect/certs"
         --set "rag-stack.rag-server.env.INGESTOR_OIDC_CLIENT_ID=${RAG_INGESTOR_OIDC_CLIENT_ID}"
       )
       log "RAG web-ingestor: Keycloak OIDC credentials wired via rag-ingestor-secret"
@@ -6766,10 +7284,14 @@ DAEOF
       )
       log "RAG stack enabled, vector-only (embeddings: ${EMBEDDINGS_PROVIDER}/${EMBEDDINGS_MODEL})"
     fi
+  else
+    # The UI treats an unset RAG_ENABLED as on and shows Knowledge Bases
+    # backed by a rag-server that was never deployed.
+    helm_args+=(--set caipe-ui.config.RAG_ENABLED=false)
   fi
 
   if $ENABLE_TRACING; then
-    # dynamic-agents uses cnoe-agent-utils TracingManager, which reads
+    # dynamic-agents uses its own TracingManager, which reads
     # ENABLE_TRACING + the LANGFUSE_* creds from its config. Langfuse public/
     # secret keys are wired separately (langfuse secret); here we flip the
     # flag and point at the in-cluster Langfuse host.
@@ -6892,12 +7414,13 @@ DAEOF
   fi
   log "CAIPE Helm release deployed"
 
+  _restart_dynamic_agents_after_config_change "$previous_llm_streaming" "$llm_streaming" || return 1
   # Helm only restarts pods when the Deployment spec changes, not on ConfigMap-only
   # updates. When OIDC_ISSUER / AUTH_ENABLED are freshly set (domain run), the
   # dynamic-agents pod must be cycled so it picks up the new issuer from the ConfigMap.
   # Without this it keeps using the internal http://keycloak:8080 issuer URL and rejects
   # every token with "Invalid issuer", blocking all chat in the Custom Agents UI.
-  if [[ -n "${CAIPE_DOMAIN:-}" ]]; then
+  if [[ -n "${CAIPE_DOMAIN:-}" ]] || ! $ENABLE_INGRESS; then
     if kubectl rollout restart deploy/caipe-dynamic-agents -n caipe &>/dev/null 2>&1; then
       kubectl rollout status deploy/caipe-dynamic-agents -n caipe --timeout=120s &>/dev/null 2>&1 || true
       log "dynamic-agents: restarted to apply OIDC issuer config"
@@ -6933,7 +7456,7 @@ check_http() {
   local url="$1" label="$2"
   local code
   code=$(curl -s -o /dev/null -w "%{http_code}" "$url" --max-time 5 2>/dev/null || echo "000")
-  if [[ "$code" =~ ^(200|301|302|405)$ ]]; then
+  if [[ "$code" =~ ^(200|301|302|307|308|405)$ ]]; then
     print_result "$(date '+%H:%M:%S') ✓ ${label} reachable (HTTP ${code})"
     return 0
   else
@@ -6994,15 +7517,11 @@ run_validation() {
   # ── HTTP endpoints ──
   # When ingress is enabled the UI has no local port-forward; check via ingress.
   local _ui_url
-  if $ENABLE_INGRESS && [[ -n "${CAIPE_DOMAIN:-}" ]]; then
-    _ui_url="https://${CAIPE_DOMAIN}"
-  else
-    _ui_url="http://localhost:${UI_PORT}"
-  fi
+  _ui_url=$(_ui_check_url)
   if $ENABLE_INGRESS && [[ -n "${CAIPE_DOMAIN:-}" ]]; then
     local _ui_code
     _ui_code=$(curl -sk -o /dev/null -w "%{http_code}" "${_ui_url}/" --max-time 10 2>/dev/null || echo "000")
-    if [[ "$_ui_code" =~ ^(200|301|302|405)$ ]]; then
+    if [[ "$_ui_code" =~ ^(200|301|302|307|308|405)$ ]]; then
       print_result "$(date '+%H:%M:%S') ✓ CAIPE UI reachable via ingress (HTTP ${_ui_code})"
       pass=$((pass + 1))
     else
@@ -7182,13 +7701,8 @@ run_sanity_tests() {
 
   # ── Test 3: CAIPE UI serves HTML ──
   local ui_content_type _t3_url
-  if $ENABLE_INGRESS && [[ -n "${CAIPE_DOMAIN:-}" ]]; then
-    _t3_url="https://${CAIPE_DOMAIN}/"
-    ui_content_type=$(curl -sk -o /dev/null -w "%{content_type}" "${_t3_url}" --max-time 10 2>/dev/null || echo "")
-  else
-    _t3_url="http://localhost:${UI_PORT}/"
-    ui_content_type=$(curl -sf -o /dev/null -w "%{content_type}" "${_t3_url}" --max-time 5 2>/dev/null || echo "")
-  fi
+  _t3_url="$(_ui_check_url)/"
+  ui_content_type=$(curl -sk -o /dev/null -w "%{content_type}" "${_t3_url}" --max-time 10 2>/dev/null || echo "")
   if echo "$ui_content_type" | grep -qi "text/html"; then
     print_result "$(date '+%H:%M:%S') ✓ [T3] CAIPE UI serves HTML content"
     pass=$((pass + 1))
@@ -7665,6 +8179,48 @@ restart_pf() {
   fi
 }
 
+# Expose the UI and Keycloak on fixed NodePorts (--expose=nodeport). Unlike
+# port-forwards these survive the script exiting.
+expose_nodeports() {
+  [[ "$CAIPE_EXPOSE" == nodeport ]] || return 0
+  step "Exposing CAIPE UI and Keycloak on NodePorts"
+  kubectl apply -f - <<NPEOF | while IFS= read -r line; do log "$line"; done
+apiVersion: v1
+kind: Service
+metadata:
+  name: caipe-ui-nodeport
+  namespace: caipe
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/instance: caipe
+    app.kubernetes.io/name: caipe-ui
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http
+      nodePort: ${UI_NODE_PORT}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: caipe-keycloak-nodeport
+  namespace: caipe
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/instance: caipe
+    app.kubernetes.io/name: keycloak
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      nodePort: ${IDP_NODE_PORT}
+NPEOF
+  log "CAIPE UI -> NodePort ${UI_NODE_PORT} ($(_ui_public_url))"
+  log "Keycloak -> NodePort ${IDP_NODE_PORT} ($(_idp_public_url))"
+}
+
 monitor_port_forwards() {
   step "Port-forwarding services"
 
@@ -7678,7 +8234,7 @@ monitor_port_forwards() {
   start_pf caipe-dynamic-agents caipe "$DYNAMIC_AGENTS_PORT" 8001 "Dynamic agents"
   # When ingress is enabled the UI is served via nginx-ingress at the domain —
   # no local port-forward needed.
-  if ! $ENABLE_INGRESS; then
+  if ! $ENABLE_INGRESS && [[ "$CAIPE_EXPOSE" != nodeport ]]; then
     start_pf caipe-caipe-ui caipe "$UI_PORT" 3000 "CAIPE UI"
   fi
 
@@ -7695,7 +8251,7 @@ monitor_port_forwards() {
   fi
 
   if $ENABLE_RBAC_RUNTIME; then
-    start_pf caipe-keycloak caipe "$KEYCLOAK_PORT" 8080 "Keycloak"
+    [[ "$CAIPE_EXPOSE" == nodeport ]] || start_pf caipe-keycloak caipe "$KEYCLOAK_PORT" 8080 "Keycloak"
     start_pf caipe-openfga caipe "$OPENFGA_PORT" 8080 "OpenFGA"
   fi
 
@@ -7704,11 +8260,7 @@ monitor_port_forwards() {
   while [[ $pf_wait -lt 15 ]]; do
     local all_up=true
     curl -sf -o /dev/null --max-time 2 "http://localhost:${DYNAMIC_AGENTS_PORT}/health" 2>/dev/null || all_up=false
-    if ! $ENABLE_INGRESS; then
-      curl -sf -o /dev/null --max-time 2 "http://localhost:${UI_PORT}/" 2>/dev/null || all_up=false
-    else
-      curl -sfk -o /dev/null --max-time 5 "https://${CAIPE_DOMAIN}/" 2>/dev/null || all_up=false
-    fi
+    curl -sfk -o /dev/null --max-time 5 "$(_ui_check_url)/" 2>/dev/null || all_up=false
     if $ENABLE_TRACING; then
       curl -sf -o /dev/null --max-time 2 "http://localhost:${LANGFUSE_PORT}/api/public/health" 2>/dev/null || all_up=false
     fi
@@ -7726,7 +8278,7 @@ monitor_port_forwards() {
   if _local_admin_active && [[ -n "${LOCAL_ADMIN_PASSWORD:-}" ]]; then
     echo ""
     header "Local logins (in-chart Keycloak, no upstream IdP)"
-    echo -e "    URL                ${CYAN}https://${CAIPE_DOMAIN}${NC}"
+    echo -e "    URL                ${CYAN}$(_browser_ui_url)${NC}"
     echo ""
     echo -e "    ${BOLD}Admin${NC} (org-admin / admin UI)"
     echo -e "      Email            ${BOLD}${LOCAL_ADMIN_EMAIL}${NC}"
@@ -7757,11 +8309,7 @@ monitor_port_forwards() {
   header "Services Ready"
   echo ""
   echo -e "  ${BOLD}Endpoints:${NC}"
-  if $ENABLE_INGRESS && [[ -n "$CAIPE_DOMAIN" ]]; then
-    echo -e "    CAIPE UI        ${CYAN}https://${CAIPE_DOMAIN}${NC}"
-  else
-    echo -e "    CAIPE UI        ${CYAN}http://localhost:${UI_PORT}${NC}"
-  fi
+  echo -e "    CAIPE UI        ${CYAN}$(_ui_check_url)${NC}"
   echo -e "    Dynamic agents  ${CYAN}http://localhost:${DYNAMIC_AGENTS_PORT}${NC}"
   if $ENABLE_RAG; then
     if $ENABLE_INGRESS && [[ -n "$CAIPE_DOMAIN" ]]; then
@@ -8209,7 +8757,6 @@ cmd_docker_compose() {
   local env_file
   env_file=$(_compose_env_file)
   _ensure_compose_env_file "$env_file"
-  _update_compose_image_tag "$env_file"
   _choose_database_provider "$env_file"
 
   if [[ "$(uname -s)" == "Darwin" && -x "/usr/local/bin/docker" && ! "$(command -v docker 2>/dev/null)" ]]; then
@@ -8255,7 +8802,7 @@ cmd_docker_compose() {
   log "Env file: ${env_file}"
   log "Profiles: ${COMPOSE_PROFILES}"
   log "Database: ${DATABASE_PROVIDER} ($(_database_service_name))"
-  docker compose --env-file "$env_file" -f docker-compose.yaml up -d
+  docker compose --env-file "$env_file" -f docker-compose.yaml up --build -d
 
   log "CAIPE UI: http://localhost:3000"
   log "Knowledge Bases ingest: http://localhost:3000/knowledge-bases/ingest"
@@ -8306,7 +8853,7 @@ detect_deployed_features() {
   if helm status langfuse -n langfuse &>/dev/null; then
     ENABLE_TRACING=true
   fi
-  if kubectl get svc rag-server -n caipe &>/dev/null 2>&1; then
+  if [[ "$_RAG_FORCED" != off ]] && kubectl get svc rag-server -n caipe &>/dev/null 2>&1; then
     ENABLE_RAG=true
   fi
   if kubectl get pods -n caipe -l app.kubernetes.io/name=agent-ontology \
@@ -8366,8 +8913,14 @@ detect_deployed_features() {
         ;;
       openai|*)
         [[ -z "${OPENAI_API_KEY:-}" ]]    && OPENAI_API_KEY=$(_secret_val OPENAI_API_KEY)
-        [[ -z "${OPENAI_ENDPOINT:-}" ]]   && OPENAI_ENDPOINT=$(_secret_val OPENAI_ENDPOINT)
-        [[ -z "${OPENAI_MODEL_NAME:-}" ]] && OPENAI_MODEL_NAME=$(_secret_val OPENAI_MODEL_NAME)
+        if [[ -z "${_OPENAI_ENDPOINT_EXPLICIT:-}" ]]; then
+          local _detected_endpoint; _detected_endpoint=$(_secret_val OPENAI_ENDPOINT)
+          [[ -n "$_detected_endpoint" ]] && OPENAI_ENDPOINT="$_detected_endpoint"
+        fi
+        if [[ -z "${_OPENAI_MODEL_NAME_EXPLICIT:-}" ]]; then
+          local _detected_model; _detected_model=$(_secret_val OPENAI_MODEL_NAME)
+          [[ -n "$_detected_model" ]] && OPENAI_MODEL_NAME="$_detected_model"
+        fi
         ;;
     esac
     log "Loaded LLM config from existing llm-secret (provider: ${LLM_PROVIDER:-unknown})"
@@ -8390,7 +8943,10 @@ detect_deployed_features() {
       _dem=$(echo "$_rag_vals" | jq -r '."rag-stack"."rag-server".env.EMBEDDINGS_MODEL // empty' 2>/dev/null || true)
       if [[ -n "$_dep" ]]; then
         EMBEDDINGS_PROVIDER="$_dep"
-        [[ -n "$_dem" && -z "${_EMBEDDINGS_MODEL_EXPLICIT:-}" ]] && EMBEDDINGS_MODEL="$_dem"
+        if [[ -n "$_dem" && -z "${_EMBEDDINGS_MODEL_EXPLICIT:-}" ]]; then
+          EMBEDDINGS_MODEL="$_dem"
+          _EMBEDDINGS_MODEL_DEPLOYED=true
+        fi
         log "Detected RAG embeddings: ${EMBEDDINGS_PROVIDER}/${EMBEDDINGS_MODEL}"
       fi
     fi
@@ -8507,10 +9063,11 @@ ensure_healthy() {
   local timeout=180 interval=10 elapsed=0
 
   while [[ $elapsed -lt $timeout ]]; do
-    # Exclude Terminating pods from counts to avoid inflated totals during rollouts
+    # Exclude Terminating pods (rollouts) and finished Job pods (Completed/
+    # Succeeded, e.g. Keycloak/OpenFGA init jobs) so readiness is reachable.
     local total ready
     total=$(kubectl get pods -n caipe --no-headers 2>/dev/null \
-      | awk '$3!="Terminating"' | wc -l | tr -d ' ')
+      | awk '$3!="Terminating" && $3!="Completed" && $3!="Succeeded"' | wc -l | tr -d ' ')
     ready=$(kubectl get pods -n caipe --no-headers 2>/dev/null \
       | awk '$3=="Running" && $2~"^[0-9]+/[0-9]+$" {split($2,a,"/"); if(a[1]==a[2]) print}' \
       | wc -l | tr -d ' ')
@@ -8519,7 +9076,7 @@ ensure_healthy() {
     if $ENABLE_TRACING; then
       local lf_total lf_ready
       lf_total=$(kubectl get pods -n langfuse --no-headers 2>/dev/null \
-        | awk '$3!="Terminating"' | wc -l | tr -d ' ')
+        | awk '$3!="Terminating" && $3!="Completed" && $3!="Succeeded"' | wc -l | tr -d ' ')
       lf_ready=$(kubectl get pods -n langfuse --no-headers 2>/dev/null \
         | awk '$3=="Running" && $2~"^[0-9]+/[0-9]+$" {split($2,a,"/"); if(a[1]==a[2]) print}' \
         | wc -l | tr -d ' ')
@@ -8541,6 +9098,10 @@ ensure_healthy() {
 
   echo ""
   warn "Not all pods converged within ${timeout}s; continuing anyway"
+  kubectl get pods -n caipe --no-headers 2>/dev/null \
+    | awk '$3!="Terminating" && $3!="Completed" && $3!="Succeeded" {
+        split($2,a,"/"); if ($3!="Running" || a[1]!=a[2]) printf "    not ready: %s (%s, %s)\n", $1, $2, $3
+      }' || true
   run_auto_heal
 }
 
@@ -8568,11 +9129,12 @@ enable_ollama: "${ENABLE_OLLAMA:-false}"
 ollama_model: "${OLLAMA_MODEL:-qwen3:0.6b}"
 embeddings_provider: "${EMBEDDINGS_PROVIDER:-}"
 embeddings_model: "${EMBEDDINGS_MODEL:-}"
-enable_rag: "${ENABLE_RAG:-false}"
+enable_rag: "${ENABLE_RAG:-true}"
 enable_graph_rag: "${ENABLE_GRAPH_RAG:-false}"
 enable_tracing: "${ENABLE_TRACING:-false}"
 enable_scheduler: "${ENABLE_SCHEDULER:-true}"
 enable_autonomous_agents: "${ENABLE_AUTONOMOUS_AGENTS:-true}"
+enable_setup_wizard: "${ENABLE_SETUP_WIZARD:-true}"
 enable_metallb: "${ENABLE_METALLB:-false}"
 enable_ingress: "${ENABLE_INGRESS:-false}"
 domain: "${CAIPE_DOMAIN:-}"
@@ -8589,7 +9151,7 @@ _load_caipe_config() {
   echo -e "  ${DIM}Saved configuration found: ${CAIPE_CONFIG_FILE}${NC}"
   echo ""
 
-  local _ctx _chart _llm _database _ollama _omodel _eprov _emodel _rag _grag _tracing _metallb _ingress _domain _agents
+  local _ctx _chart _llm _database _ollama _omodel _eprov _emodel _rag _grag _tracing _setup_wizard _metallb _ingress _domain _agents
   _ctx=$(_cfg_get cluster_context)
   _chart=$(_cfg_get chart_version)
   _llm=$(_cfg_get llm_provider)
@@ -8601,6 +9163,7 @@ _load_caipe_config() {
   _rag=$(_cfg_get enable_rag)
   _grag=$(_cfg_get enable_graph_rag)
   _tracing=$(_cfg_get enable_tracing)
+  _setup_wizard=$(_cfg_get enable_setup_wizard)
   _metallb=$(_cfg_get enable_metallb)
   _ingress=$(_cfg_get enable_ingress)
   _domain=$(_cfg_get domain)
@@ -8617,6 +9180,7 @@ _load_caipe_config() {
   [[ -n "$_database" ]]   && echo -e "    ${DIM}database:        ${NC}${_database}"
   [[ -n "$_rag" ]]        && echo -e "    ${DIM}RAG:             ${NC}${_rag}  graph-RAG: ${_grag:-false}"
   [[ -n "$_tracing" ]]    && echo -e "    ${DIM}tracing:         ${NC}${_tracing}"
+  [[ -n "$_setup_wizard" ]] && echo -e "    ${DIM}setup wizard:    ${NC}${_setup_wizard}"
   [[ -n "$_metallb" ]]    && echo -e "    ${DIM}metallb:         ${NC}${_metallb}  ingress: ${_ingress:-false}"
   [[ -n "$_domain" ]]     && echo -e "    ${DIM}domain:          ${NC}${_domain}"
   [[ -n "$_agents" ]]     && echo -e "    ${DIM}agents:          ${NC}${_agents}"
@@ -8637,9 +9201,13 @@ _load_caipe_config() {
   # zero-check: EMBEDDINGS_MODEL defaults to text-embedding-3-large so -z
   # always fails and the saved model is never restored.
   [[ -n "$_emodel"     && -z "${_EMBEDDINGS_MODEL_EXPLICIT:-}" ]] && EMBEDDINGS_MODEL="$_emodel"
-  [[ "$_rag"      == "true" ]] && ENABLE_RAG=true
-  [[ "$_grag"     == "true" ]] && ENABLE_GRAPH_RAG=true && ENABLE_RAG=true
+  [[ "$_rag" == "true" && "$_RAG_FORCED" != off ]] && ENABLE_RAG=true
+  [[ "$_grag" == "true" && "$_RAG_FORCED" != off ]] && ENABLE_GRAPH_RAG=true && ENABLE_RAG=true
   [[ "$_tracing"  == "true"  ]] && ENABLE_TRACING=true
+  if ! $_ENABLE_SETUP_WIZARD_EXPLICIT; then
+    [[ "$_setup_wizard" == "true"  ]] && ENABLE_SETUP_WIZARD=true
+    [[ "$_setup_wizard" == "false" ]] && ENABLE_SETUP_WIZARD=false
+  fi
   [[ "$_metallb"  == "true"  ]] && ENABLE_METALLB=true
   [[ "$_metallb"  == "false" ]] && ENABLE_METALLB=false
   # MetalLB is a prerequisite for ingress; restore ingress flag from config,
@@ -8735,14 +9303,19 @@ BANNER
   _load_caipe_config
   choose_cluster
 
+  if $REPAIR_PENDING_INSTALL; then repair_pending_install; fi
+
   # If saved config was loaded but context needed interactive cluster selection,
   # now that the cluster is set activate non-interactive for the remaining steps.
   $_SAVED_CONFIG_ACCEPTED && NON_INTERACTIVE=true
+
+  local fresh_install=true
 
   # ── Fast re-run detection ──
   # If CAIPE is already deployed, offer the user a shortcut instead of
   # running the full setup flow again.
   if helm status caipe -n caipe &>/dev/null; then
+    fresh_install=false
     local deployed_version
     deployed_version=$(helm get metadata caipe -n caipe -o json 2>/dev/null \
       | jq -r '.version // empty' 2>/dev/null || echo "unknown")
@@ -8781,6 +9354,9 @@ BANNER
         log "Skipping to monitor mode"
         detect_deployed_features
         ensure_healthy
+        if $APPLY_WORKSPACE_MIGRATIONS || { $REPAIRED_PENDING_INSTALL && _local_admin_active; }; then
+          initialize_workspace_migrations
+        fi
         monitor_port_forwards
         return
         ;;
@@ -8801,21 +9377,59 @@ BANNER
   # collect_credentials picks the right provider without requiring the caller
   # to also export them as shell environment variables.
   if [[ -n "$ENV_FILE" && -f "$ENV_FILE" ]]; then
-    local _llm_vars=(LLM_PROVIDER
+    local _llm_vars=(LLM_PROVIDER LLM_STREAMING
       ANTHROPIC_API_KEY ANTHROPIC_MODEL_NAME
       AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION AWS_DEFAULT_REGION
       AWS_BEDROCK_MODEL_ID AWS_BEDROCK_PROVIDER AWS_BEDROCK_ENABLE_PROMPT_CACHE
       BEDROCK_TEMPERATURE
       AZURE_OPENAI_API_KEY AZURE_OPENAI_ENDPOINT AZURE_OPENAI_API_VERSION
       AZURE_OPENAI_DEPLOYMENT OPENAI_API_KEY OPENAI_API_BASE
+      OPENAI_ENDPOINT OPENAI_MODEL_NAME
       EMBEDDINGS_PROVIDER EMBEDDINGS_MODEL EMBEDDINGS_DEVICE
       COHERE_API_KEY VOYAGE_API_KEY HUGGINGFACEHUB_API_TOKEN HF_TOKEN
       LITELLM_ENDPOINT LITELLM_API_KEY)
     for _v in "${_llm_vars[@]}"; do
       local _val
       _val=$(_env_get "$ENV_FILE" "$_v")
-      [[ -n "$_val" && -z "${!_v:-}" ]] && export "$_v=$_val"
+      [[ -n "$_val" ]] || continue
+      # The built-in endpoint/model are fallbacks. Values from an env-file
+      # should restore a configured gateway on upgrades unless the caller set
+      # the corresponding shell variable explicitly.
+      case "$_v" in
+        OPENAI_ENDPOINT)
+          if [[ -z "${_OPENAI_ENDPOINT_EXPLICIT:-}" ]]; then
+            export "$_v=$_val"
+            _OPENAI_ENDPOINT_EXPLICIT=set
+          fi
+          ;;
+        OPENAI_MODEL_NAME)
+          if [[ -z "${_OPENAI_MODEL_NAME_EXPLICIT:-}" ]]; then
+            export "$_v=$_val"
+            _OPENAI_MODEL_NAME_EXPLICIT=set
+          fi
+          ;;
+        *)
+          [[ -z "${!_v:-}" ]] && export "$_v=$_val"
+          ;;
+      esac
     done
+
+    # The UI feature flags default on for first installs. An env-file can
+    # explicitly turn any capability off, unless the shell environment
+    # already supplied that flag.
+    local _dynamic_agents_enabled _workflow_runner_enabled _workflows_enabled
+    _dynamic_agents_enabled=$(_env_get "$ENV_FILE" DYNAMIC_AGENTS_ENABLED)
+    _workflow_runner_enabled=$(_env_get "$ENV_FILE" WORKFLOW_RUNNER_ENABLED)
+    _workflows_enabled=$(_env_get "$ENV_FILE" WORKFLOWS_ENABLED)
+    if [[ -n "$_dynamic_agents_enabled" && -z "${_DYNAMIC_AGENTS_ENABLED_EXPLICIT:-}" ]]; then
+      DYNAMIC_AGENTS_ENABLED="$_dynamic_agents_enabled"
+    fi
+    if [[ -n "$_workflow_runner_enabled" && -z "${_WORKFLOW_RUNNER_ENABLED_EXPLICIT:-}" ]]; then
+      WORKFLOW_RUNNER_ENABLED="$_workflow_runner_enabled"
+    fi
+    if [[ -n "$_workflows_enabled" && -z "${_WORKFLOWS_ENABLED_EXPLICIT:-}" ]]; then
+      WORKFLOWS_ENABLED="$_workflows_enabled"
+    fi
 
     # Honor feature toggles from --env-file so a single .env reproduces the same
     # stack as docker-compose.dev.yaml (rag, tracing, graph-rag, slack-bot,
@@ -8823,8 +9437,8 @@ BANNER
     # feature ON; a "false"/unset value never disables something already turned
     # on via a CLI flag (e.g. --rag, --tracing). Explicit --slack-bot /
     # --no-slack-bot (and webex) always win over the env-file value.
-    if _env_true "$(_env_get "$ENV_FILE" ENABLE_RAG)"; then ENABLE_RAG=true; fi
-    if _env_true "$(_env_get "$ENV_FILE" ENABLE_GRAPH_RAG)"; then ENABLE_GRAPH_RAG=true; ENABLE_RAG=true; fi
+    if [[ "$_RAG_FORCED" != off ]] && _env_true "$(_env_get "$ENV_FILE" ENABLE_RAG)"; then ENABLE_RAG=true; fi
+    if [[ "$_RAG_FORCED" != off ]] && _env_true "$(_env_get "$ENV_FILE" ENABLE_GRAPH_RAG)"; then ENABLE_GRAPH_RAG=true; ENABLE_RAG=true; fi
     if _env_true "$(_env_get "$ENV_FILE" ENABLE_TRACING)"; then ENABLE_TRACING=true; fi
     # The slack/webex MCP agents (ENABLE_SLACK/ENABLE_WEBEX) and the chat-bot
     # surfaces share the same .env. docker-compose.dev.yaml runs the bot
@@ -8978,6 +9592,7 @@ BANNER
 
   deploy_caipe
   post_deploy_patches
+  expose_nodeports
 
   # The legacy AgentGateway controller path runs after CAIPE so MCP services exist
   # for auto-discovery. The RBAC runtime path installs the standalone proxy as
@@ -8991,6 +9606,9 @@ BANNER
   fi
 
   ensure_healthy
+  if $APPLY_WORKSPACE_MIGRATIONS || { { $fresh_install || $REPAIRED_PENDING_INSTALL; } && _local_admin_active; }; then
+    initialize_workspace_migrations
+  fi
   monitor_port_forwards
 }
 
@@ -9096,8 +9714,7 @@ Commands:
   nuke          Non-interactive cleanup (same as: cleanup --yes)
   status        Show pod status and Helm releases
   docker-compose
-                Prepare .env, update IMAGE_TAG to the latest GitHub release,
-                and start the OSS all-in-one Docker Compose stack from
+                Prepare .env and start the OSS all-in-one Docker Compose stack from
                 docker-compose.yaml
   update-compose-release
                 Update IMAGE_TAG in .env (or --env-file=FILE) to the latest
@@ -9105,7 +9722,7 @@ Commands:
 
 Options:
   --non-interactive  Skip all prompts (use current context, latest chart,
-                     defaults for endpoint/model, no RAG/tracing unless flagged)
+                     defaults for endpoint/model, RAG enabled unless --no-rag)
   --no-sudo          Never run sudo; steps needing it are skipped or fail with
                      manual instructions (also CAIPE_ALLOW_SUDO=0 or false)
                      Either denial overrides --allow-sudo and --yes, regardless
@@ -9121,7 +9738,8 @@ Options:
                      ~/.config/caipe/config.yaml (shows summary, asks confirmation)
   --create-cluster   Create a Kind cluster if no kubectl context exists
                      (default name: caipe, override with KIND_CLUSTER_NAME)
-  --rag              Enable RAG stack (vector-only by default)
+  --rag              Enable RAG stack (vector-only by default; default ON)
+  --no-rag           Skip the RAG stack (knowledge bases)
   --graph-rag        Enable Graph RAG (Neo4j + ontology agent; implies --rag)
   --corporate-ca     Apply corporate TLS proxy CA patch to pods (for networks
                      with TLS inspection, e.g. Cisco Secure Access, Zscaler)
@@ -9140,9 +9758,9 @@ Options:
   --litellm-db          Like --litellm, plus persist LiteLLM virtual keys/spend in the shared Postgres
   --litellm-models=FILE Onboard extra models: seeds the litellm-extra-models ConfigMap (never regenerated;
                         kubectl-editable) whose entries are appended to the proxy config each deploy. See
-                        deploy/kind/litellm-models.example.yaml; scan with `setup-caipe.sh models`.
+                        deploy/kind/litellm-models.example.yaml; scan with 'setup-caipe.sh models'.
   --litellm-upstream-env=FILE  KEY=VALUE .env -> litellm-extra-upstream Secret (optional envFrom) so
-                        `api_key: "os.environ/<KEY>"` refs in --litellm-models resolve.
+                        'api_key: "os.environ/<KEY>"' refs in --litellm-models resolve.
   --persistence      Accepted for compatibility; dynamic-agent persistence uses MongoDB
   --no-persistence   Accepted for compatibility; dynamic-agent persistence uses MongoDB
   --database=NAME    MongoDB-compatible database: mongodb (default) or documentdb
@@ -9152,13 +9770,30 @@ Options:
   --webex-bot        Deploy the Webex bot surface (webex-bot subchart). Auto-enabled when
                      --env-file sets ENABLE_WEBEX_BOT/ENABLE_WEBEX; needs WEBEX_INTEGRATION_BOT_ACCESS_TOKEN
   --no-webex-bot     Skip the Webex bot surface (overrides the env-file value)
+  --apps             Enable the External Apps hub with an empty deployment-owned catalog — default ON
+  --no-apps          Skip the External Apps hub (set ENABLE_AGENTIC_APPS=true to re-enable)
   --metallb          Install MetalLB to give LoadBalancer services real IPs in kind clusters — default ON
   --no-metallb       Skip MetalLB (also disables --ingress, which depends on it)
   --ingress          Install nginx-ingress + MetalLB and expose UI via domain — default ON
                      If --domain is omitted, falls back to ${CAIPE_DOMAIN_DEFAULT} (resolves to 127.0.0.1 via *.localtest.me)
   --no-ingress       Skip nginx-ingress
+  --setup-wizard     Automatically show the guided wizard to the first admin — default ON
+  --no-setup-wizard  Suppress the automatic prompt; the wizard remains available under
+                     Admin > Platform configuration > Setup Wizard
+  --port-forward-mode
+                     Use the browser-reachable localhost issuer and provision local
+                     Keycloak users for kubectl/SSH port-forward access (implies --no-ingress)
   --domain=HOST      Hostname for the UI ingress (e.g. my-caipe.example.com)
                      Default when ingress is enabled and --domain is omitted: ${CAIPE_DOMAIN_DEFAULT}
+  --ui-url=URL       Browser-facing UI URL (default: https://<domain>). Use when CAIPE
+                     is reached through a proxy or port mapping instead of the ingress.
+  --idp-url=URL      Browser-facing Keycloak URL (default: https://<domain>). Pods still
+                     reach Keycloak in-cluster for discovery, tokens and JWKS.
+  --expose=MODE      How the UI and Keycloak are reached: port-forward (default) or
+                     nodeport (fixed NodePorts that outlive this script; for kind
+                     clusters with extraPortMappings)
+  --ui-node-port=N   UI NodePort with --expose=nodeport (default: 30201)
+  --idp-node-port=N  Keycloak NodePort with --expose=nodeport (default: 30001)
   --tls-cert=FILE    Path to TLS certificate PEM file (default: auto-generate self-signed)
   --tls-key=FILE     Path to TLS private key PEM file (paired with --tls-cert)
   --github-social    Enable GitHub social login (Keycloak broker) for public users.
@@ -9169,7 +9804,7 @@ Options:
   --github-social-id=ID         GitHub OAuth App client ID (login broker)
   --github-social-secret=SECRET GitHub OAuth App client secret (login broker)
   --local-admin[=EMAIL]         Create a local Keycloak admin login (default ON for
-                     in-chart Keycloak with a DNS domain and no upstream IdP) so RBAC/auth
+                     in-chart Keycloak with ingress or port-forward mode and no upstream IdP) so RBAC/auth
                      work with zero external SSO. EMAIL defaults to admin@caipe.local.
   --no-local-admin   Skip the local admin user (use only with an upstream IdP / GitHub social)
   --local-admin-password=PW     Set the local admin password (default: generated, persisted
@@ -9200,6 +9835,9 @@ Options:
                      broken PVCs, missing secrets, RAG misconfig (every 30s)
   --upgrade          Skip to upgrade path when CAIPE is already deployed
                      (re-collect credentials + re-deploy; skips interactive menu)
+  --apply-migrations Apply workspace migrations using the local admin (also on re-runs)
+  --repair-pending-install
+                     Recover an abandoned first install on an exclusively managed kind cluster
   --no-auto-heal     Disable the auto-heal loop
   --yes, -y          Auto-confirm cleanup prompts (requires typing 'yes')
   -h, --help         Show this help message
@@ -9213,8 +9851,10 @@ Re-run behavior:
 
 Environment variables (all optional):
   LLM_PROVIDER            LLM provider: anthropic-claude (default) | aws-bedrock | openai
-  OPENAI_API_KEY          Pre-set OpenAI API key (skips prompt)
-  OPENAI_MODEL_NAME       OpenAI model (default: gpt-5.2; used by LLMFactory)
+  LLM_STREAMING           Set false for non-streaming model requests (default: true)
+  OPENAI_API_KEY          Pre-set OpenAI or OpenAI-compatible gateway API key (skips prompt)
+  OPENAI_ENDPOINT         OpenAI-compatible endpoint (default: https://api.openai.com/v1)
+  OPENAI_MODEL_NAME       Model exposed by that endpoint (default: gpt-5.2; used by LLMFactory)
   ANTHROPIC_API_KEY       Pre-set Anthropic API key (skips prompt)
   ANTHROPIC_MODEL_NAME    Anthropic model (default: claude-haiku-4-5)
   AWS_ACCESS_KEY_ID       AWS access key for Bedrock
@@ -9254,6 +9894,12 @@ Environment variables (all optional):
   ENABLE_AUTONOMOUS_AGENTS  Autonomous cron/interval/webhook agents
                           (default: true; ENABLE_AUTONOMOUS_AGENTS=false to skip).
                           Together these add ~4-5 pods.
+  ENABLE_AGENTIC_APPS    Enable the External Apps hub with an empty operator-owned catalog
+                          (default: true; ENABLE_AGENTIC_APPS=false to skip).
+  WORKFLOWS_ENABLED       Show the Workflows workspace when the workflow runner
+                          is enabled (default: true; set false to hide it).
+  ENABLE_SETUP_WIZARD    Automatically offer guided first-agent setup to the first admin
+                          (default: true; --no-setup-wizard suppresses the prompt)
   DATABASE_PROVIDER       Persistence provider: mongodb (default) or documentdb
   DOCUMENTDB_IMAGE_TAG    DocumentDB Local image tag (default: pg17-0.113.0)
   AGENTGATEWAY_VERSION    AgentGateway Helm chart version (default: v2.2.1)
@@ -9301,7 +9947,7 @@ Examples:
   $(basename "$0")                                        # re-run: offers monitor/upgrade/full menu
   $(basename "$0") cleanup                                # interactive teardown
   $(basename "$0") nuke                                   # teardown (confirm once with 'yes')
-  $(basename "$0") docker-compose                         # update .env IMAGE_TAG + start Docker Compose
+  $(basename "$0") docker-compose                         # prepare .env + start Docker Compose
   $(basename "$0") update-compose-release                 # only update IMAGE_TAG in .env
   LLM_PROVIDER=openai $(basename "$0") --non-interactive  # OpenAI instead of Claude
   LLM_PROVIDER=aws-bedrock $(basename "$0") --non-interactive       # AWS Bedrock (uses profile)
@@ -9332,7 +9978,8 @@ for arg in "$@"; do
     --docker-compose)  USE_DOCKER_COMPOSE=true ;;
     --non-interactive) NON_INTERACTIVE=true ;;
     --create-cluster)  CREATE_CLUSTER=true ;;
-    --rag)             ENABLE_RAG=true ;;
+    --rag)             ENABLE_RAG=true; _RAG_FORCED=on ;;
+    --no-rag)          ENABLE_RAG=false; _RAG_FORCED=off ;;
     --graph-rag)       ENABLE_GRAPH_RAG=true ;;
     --corporate-ca)    INJECT_CORPORATE_CA=true ;;
     --tracing)         ENABLE_TRACING=true ;;
@@ -9351,10 +9998,18 @@ for arg in "$@"; do
     --no-persistence)  ENABLE_PERSISTENCE=false ;;
     --database=*)      DATABASE_PROVIDER="${arg#--database=}" ;;
     --metallb)         ENABLE_METALLB=true ;;
-    --no-metallb)      ENABLE_METALLB=false; ENABLE_INGRESS=false ;;
+    --no-metallb)      ENABLE_METALLB=false; ENABLE_INGRESS=false; PORT_FORWARD_MODE=true ;;
     --ingress)         ENABLE_INGRESS=true; ENABLE_METALLB=true ;;
-    --no-ingress)      ENABLE_INGRESS=false ;;
+    --no-ingress)      ENABLE_INGRESS=false; PORT_FORWARD_MODE=true ;;
+    --setup-wizard)    ENABLE_SETUP_WIZARD=true; _ENABLE_SETUP_WIZARD_EXPLICIT=true ;;
+    --no-setup-wizard) ENABLE_SETUP_WIZARD=false; _ENABLE_SETUP_WIZARD_EXPLICIT=true ;;
+    --port-forward-mode) ENABLE_INGRESS=false; PORT_FORWARD_MODE=true ;;
     --domain=*)        CAIPE_DOMAIN="${arg#--domain=}" ;;
+    --ui-url=*)        CAIPE_UI_URL="${arg#--ui-url=}" ;;
+    --idp-url=*)       CAIPE_IDP_URL="${arg#--idp-url=}" ;;
+    --expose=*)        CAIPE_EXPOSE="${arg#--expose=}" ;;
+    --ui-node-port=*)  UI_NODE_PORT="${arg#--ui-node-port=}" ;;
+    --idp-node-port=*) IDP_NODE_PORT="${arg#--idp-node-port=}" ;;
     --github-social)            ENABLE_GITHUB_SOCIAL=true ;;
     --no-github-social)         ENABLE_GITHUB_SOCIAL=false ;;
     --github-social-id=*)       GITHUB_SOCIAL_CLIENT_ID="${arg#--github-social-id=}" ;;
@@ -9377,7 +10032,11 @@ for arg in "$@"; do
     --no-slack-bot)    ENABLE_SLACK_BOT=false; _SLACK_BOT_FORCED=off ;;
     --webex-bot)       ENABLE_WEBEX_BOT=true;  _WEBEX_BOT_FORCED=on ;;
     --no-webex-bot)    ENABLE_WEBEX_BOT=false; _WEBEX_BOT_FORCED=off ;;
+    --apps)            ENABLE_AGENTIC_APPS=true ;;
+    --no-apps)         ENABLE_AGENTIC_APPS=false ;;
     --upgrade)         FORCE_UPGRADE=true ;;
+    --apply-migrations) APPLY_WORKSPACE_MIGRATIONS=true ;;
+    --repair-pending-install) REPAIR_PENDING_INSTALL=true ;;
     --auto-heal)       AUTOHEAL_ENABLED=true ;;
     --no-auto-heal)    AUTOHEAL_ENABLED=false ;;
     --ingest-url=*)    INGEST_URLS+=("${arg#--ingest-url=}") ;;
@@ -9393,9 +10052,16 @@ if $USE_DOCKER_COMPOSE; then
   args=(docker-compose)
 fi
 
+case "$CAIPE_EXPOSE" in
+  port-forward|nodeport) ;;
+  *) err "--expose must be port-forward or nodeport (got '${CAIPE_EXPOSE}')"; exit 1 ;;
+esac
 $ENABLE_RBAC_RUNTIME && ENABLE_AGENTGATEWAY=true
 $ENABLE_GRAPH_RAG && ENABLE_RAG=true
 [[ ${#INGEST_URLS[@]} -gt 0 ]] && ENABLE_RAG=true
+if ! $ENABLE_INGRESS; then
+  PORT_FORWARD_MODE=true
+fi
 
 case "${args[0]:-setup}" in
   setup)        cmd_setup ;;

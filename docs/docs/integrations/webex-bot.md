@@ -10,6 +10,9 @@ each bot's routes and direct-message allowlist separate.
 
 ## Component Architecture
 
+Webex independently opts into Harness Gateway run admission and event replay
+through a deployment setting. See [Bot Harness Gateway transport](./bot-harness-gateway.md).
+
 ```mermaid
 flowchart LR
   U[Webex user] --> W[Webex API]
@@ -97,6 +100,7 @@ physical Webex space or for the same deployment user.
 - Thread-aware follow-ups with bounded Webex thread context
 - MongoDB-backed route, team, and link metadata
 - Adaptive Cards for structured responses, HITL forms, and feedback
+- Written thread corrections and private agent-owner review
 - Optional service-account authentication for BFF calls
 
 ## Configure Multiple Bots
@@ -109,6 +113,20 @@ Each entry has a stable `id`, display `name`, `tokenEnv`, and independent policy
 for group spaces and direct messages. The token itself must be supplied through
 `existingSecret` or `externalSecrets`; it must not be placed in Helm values.
 Bot identity is always selected explicitly; there is no deployment default bot.
+
+Group-space reply footers distinguish the routed agent from the receiving bot:
+`Agent: Example Agent • Mention @Example Bot to continue`.
+
+Direct-message footers show only `Agent: Example Agent`; 1:1 replies omit the
+mention prompt, including placeholders, streamed replies, and errors.
+
+- The agent label uses the selected agent's display name from the caller-authorized
+  agent API, after thread ownership is resolved. If the name cannot be read, it
+  displays `Assistant`; chat dispatch continues.
+- The mention prompt uses the receiving bot's catalog name. A trailing email
+  label, such as `Example Bot (example-bot@example.com)`, is omitted. When no bot
+  catalog entry is available, the mention prompt uses `APP_NAME`.
+- Internal agent IDs remain in routing metadata.
 
 ```yaml
 tags:
@@ -180,6 +198,13 @@ in **Configured spaces** replaces that route; it does not create another route
 for the same bot and space. Auto-assignment does not overwrite an existing
 mapping or explicit route.
 
+An onboarded space stays in **Configured spaces** if its agent route is removed
+or missing. Select the correct bot, open the space, and use **Add Agent** to
+restore its route and access grant. The existing team mapping and authorization
+checks still apply. This recovery path avoids submitting another onboarding
+request for an already assigned space. Switching bots clears the previous bot's
+configured and discovered rows while the selected bot's configuration loads.
+
 For a direct message in `allowlist` mode, select a bot, then assign a deployment
 user and agent. The same user can be onboarded independently for multiple bots.
 Messages to a bot without a matching active allowlist entry are ignored.
@@ -226,10 +251,19 @@ linked to its `webex_bot:<bot_id>` and physical
 `webex_space:<workspace>--<space>` objects. Team visibility remains attached to
 the physical space, while runtime agent authorization cannot cross bot IDs.
 
-For group messages, the runtime resolves the Webex person to a Keycloak user,
-mints that user's OBO token, and checks the bot installation's space/agent grant.
-The UI/BFF then enforces the user's own access when creating or resuming the
-Dynamic Agent conversation. For direct messages, the configured Webex user must
+For group messages, the runtime resolves the Webex person to a Keycloak user
+and mints that user's OBO token. Before dispatch, the UI/BFF verifies the bot,
+the installation's space-to-agent grant, and the user's permission to use the
+agent. Reading space grants through the integration API requires a separate
+CAIPE space read permission.
+
+Set `WEBEX_MESSAGING_INTERNAL_TOKEN` to the same randomly generated token in
+the bot and BFF runtime secrets. Use at least 32 random bytes encoded as hex
+or unpadded base64url. Use a distinct token for each provider. The Webex bot
+sends its token only to the BFF for invocation authorization. Deploy the BFF
+and bot versions that support this flow together.
+
+For direct messages, the configured Webex user must
 resolve to the same enabled Keycloak user, and the runtime checks that user's
 OBO token directly against the selected agent. Authorization or identity
 dependency failures fail closed.
@@ -246,13 +280,100 @@ view of earlier messages from that Webex thread. Use
 `WEBEX_THREAD_CONTEXT_MAX_MESSAGES` and `WEBEX_THREAD_CONTEXT_MAX_CHARS` to cap
 that additional context.
 
+The parent message and replies are fetched independently. If the parent is
+unavailable (for example, Webex returns 404), accessible replies still provide
+context. If the replies cannot be fetched, the parent is retained when available.
+If neither fetch succeeds, the bot sends only the current request.
+
+## Feedback on Replies
+
+Correction instructions are hidden by default. To show them in direct messages
+and spaces, set `WEBEX_FEEDBACK_HINT_ENABLED=true` on the bot and restart it.
+For Helm, set `webex-bot.config.WEBEX_FEEDBACK_HINT_ENABLED` to `"true"`.
+The hint requires a configured bot ID and signing secret. Hiding it leaves
+written feedback, agent attribution and the group mention reminder unchanged.
+
+Reply in the thread after the bot finishes answering. In a group space, mention
+the receiving bot and write a correction such as `correction: Verify the region
+before answering.` or `👎 Verify the region before answering.` In a direct
+message, reply with the same text. The bot acknowledges whether it recorded your
+feedback or queued a suggestion for the agent owner.
+
+The sender needs a linked Webex account. Configure the same
+`WEBEX_LINK_HMAC_SECRET` of at least 32 bytes on the Webex bot and CAIPE UI
+servers so they can authenticate feedback in the originating thread.
+
+### Enable Suggestions for a Space
+
+1. Open **Admin > Integrations > Webex > Configure spaces** and select the bot.
+2. Open the configured space and edit its agent route.
+3. Select **Draft suggestions from written Webex corrections** and save.
+
+Space suggestions are off by default and require an enabled route with an
+active grant for the selected bot installation and agent. With the setting off,
+the bot still records feedback in that space. Direct-message corrections can
+create owner suggestions for eligible agents.
+
+Corrections follow the agent that answered the thread. If the space switches
+agents, an old reply cannot create a suggestion for the new agent. A space
+read grant includes group feedback counts in Statistics. It does not grant
+access to direct messages, raw corrections, or the owner's suggestions.
+
+The agent owner can review and edit the private suggestion. **Apply to Webex
+space** appends approved guidance for the selected bot, space, and agent.
+Direct-message suggestions support a global proposal when enabled. Global
+proposals go through a separate approval.
+
+Space managers can view **Approved space instructions** in the route editor and
+select **Remove space instructions** to clear them. Turning off suggestions
+keeps approved instructions in use. Removing the route or changing its agent
+removes those instructions from the route.
+
+See [Report feedback](../features/report-feedback.md) for the owner review flow.
+
+## Streamed Reply Limits
+
+- Replies are bounded to **7,439 UTF-8 bytes**, including the agent footer.
+- Oversized replies retain the original response prefix and reserve at least
+  **100 bytes** for a full-response link. Longer links reserve their actual byte
+  length. Truncated code blocks/spans are closed before the link.
+- This is deterministic truncation; it makes no additional model call.
+- Updates require 240 new characters and at least one second since the previous
+  update. The bot reserves one edit for completion or errors, and skips unchanged
+  content. Reaching the size or edit budget stops preview updates while the agent
+  continues running.
+- `WEBEX_MESSAGE_MAX_EDITS` defaults to **10**, matching Webex's published edit
+  limit. Set it to **20** only where that higher API limit is confirmed. Values
+  outside 1–20 are rejected at startup.
+- A failed edit disables further preview edits. If the final edit is rejected,
+  the bot posts one final reply under the same Webex thread root.
+- New successful turns store the full user message and assistant response through
+  the existing OBO-authenticated messages API, before publishing a link. Existing
+  metadata-only turns are not backfilled.
+- Set `CAIPE_UI_BASE_URL` to the public browser URL, for example
+  `https://chat.example.com`. `WEBEX_LINKING_BASE_URL` is a fallback. Links use
+  `/chat/<conversation-id>` and the deployment's `APP_NAME` as their label.
+  Internal API URLs and OBO tokens are never included.
+- Browser access retains existing SSO and conversation permissions. Receiving a
+  link in a Webex space does not grant conversation access or create a public share.
+- If saving the full turn fails, or the public URL is missing/invalid, the bounded
+  reply reports that its full-response link is unavailable.
+
+References: [Webex edit limits](https://help.webex.com/article/3bic4j),
+[message field sizes](https://wxc-sdk.readthedocs.io/en/1.33.0/apidoc/wxc_sdk.messages.html).
+
 ## Important Environment Variables
 
 | Variable | Purpose |
 |---|---|
 | `WEBEX_INTEGRATION_BOTS_JSON` | Runtime bot catalog generated by Helm from `webex-bot.bots` |
 | `CAIPE_API_URL` | UI/BFF base URL |
+| `CAIPE_UI_BASE_URL` | Public browser URL for full-response links |
+| `WEBEX_LINKING_BASE_URL` | Fallback public browser URL |
+| `APP_NAME` | Deployment name in reply footers and full-response links |
+| `WEBEX_MESSAGE_MAX_EDITS` | Edit budget per message, 1–20; default `10` |
 | `WEBEX_AGENT_ROUTES_MODE` | `db_prefer`, `config`, or `db_only` |
+| `WEBEX_FEEDBACK_HINT_ENABLED` | Show written correction instructions on replies (default `false`) |
 | `WEBEX_THREAD_CONTEXT_ENABLED` | Include bounded thread context |
 | `WEBEX_THREAD_CONTEXT_MAX_MESSAGES` | Maximum earlier Webex thread messages included |
 | `WEBEX_THREAD_CONTEXT_MAX_CHARS` | Maximum characters of Webex thread context included |

@@ -24,8 +24,16 @@ jest.mock("@/components/layout/ApplicationNavigationContext", () => ({
   }) => <>{children}</>,
 }));
 
-jest.mock("@/components/layout/LiveStreamBanner", () => ({
-  LiveStreamBanner: () => <div data-testid="live-stream-banner" />,
+jest.mock("@/components/admin/settings/SetupWizard", () => ({
+  SetupWizardGate: () => null,
+}));
+
+jest.mock("@/components/platform/PlatformHelper", () => ({
+  PlatformHelper: () => <button type="button">Helper</button>,
+}));
+
+jest.mock("@/components/onboarding/ProductTour", () => ({
+  ProductTourGate: () => null,
 }));
 
 jest.mock("@/hooks/use-user-init", () => ({
@@ -37,6 +45,15 @@ jest.mock("@/lib/navigation-progress", () => ({
 }));
 
 describe("AppLayoutClient", () => {
+  it("remounts the private helper after an account switch", () => {
+    const { rerender } = render(<AppLayoutClient initialNavigationCollapsed={false}
+      platformHelperEnabled platformHelperSubject="first-user"><div /></AppLayoutClient>);
+    const first = screen.getByRole("button", { name: "Helper" });
+    rerender(<AppLayoutClient initialNavigationCollapsed={false}
+      platformHelperEnabled platformHelperSubject="second-user"><div /></AppLayoutClient>);
+    expect(screen.getByRole("button", { name: "Helper" })).not.toBe(first);
+  });
+
   it("keeps page scrolling inside the viewport shell", () => {
     render(
       <AppLayoutClient initialNavigationCollapsed={false}>
@@ -47,7 +64,7 @@ describe("AppLayoutClient", () => {
     const viewportShell = screen.getByTestId("navigation-rail").parentElement;
     const contentColumn = screen.getByTestId("app-header").parentElement;
 
-    expect(viewportShell).toHaveClass("h-dvh", "overflow-hidden");
-    expect(contentColumn).toHaveClass("min-h-0", "overflow-hidden");
+    expect(viewportShell).toHaveClass("fixed", "inset-0", "h-dvh", "overflow-clip");
+    expect(contentColumn).toHaveClass("min-h-0", "overflow-clip");
   });
 });

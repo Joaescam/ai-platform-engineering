@@ -20,9 +20,11 @@ serviceAccount:
 config:
   APP_NAME: "CAIPE"
   CAIPE_API_URL: ""
+  WEBEX_HARNESS_GATEWAY_ENABLED: "false"
   MONGODB_DATABASE: "caipe"
   WEBEX_WORKSPACE_ALIAS: "CAIPE-WEBEX"
   WEBEX_AGENT_ROUTES_MODE: "db_prefer"
+  WEBEX_FEEDBACK_HINT_ENABLED: "false"
   WEBEX_THREAD_CONTEXT_ENABLED: "true"
   WEBEX_THREAD_CONTEXT_MAX_MESSAGES: "10"
   WEBEX_THREAD_CONTEXT_MAX_CHARS: "4000"
@@ -134,9 +136,13 @@ securityContext:
   seccompProfile:
     type: RuntimeDefault
 
+# PodDisruptionBudget: prevents simultaneous eviction of all replicas during voluntary disruptions.
+# Enable in production; leave disabled for local/single-node environments.
 podDisruptionBudget:
   enabled: false
   minAvailable: 1
+  # maxUnavailable: 1  # opt in to allowing a single-replica drain
+  annotations: {}
 
 nodeSelector: {}
 tolerations: []

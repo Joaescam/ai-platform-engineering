@@ -1,10 +1,14 @@
 """Pydantic models for Autonomous Agents service."""
 
+import json
+import re
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal, Optional
+from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class TriggerType(str, Enum):
@@ -29,6 +33,26 @@ class CronTrigger(BaseModel):
     """Trigger for cron-scheduled tasks"""
     type: Literal[TriggerType.CRON] = TriggerType.CRON
     schedule: str = Field(..., description="Cron expression e.g. '0 9 * * *'")
+    semantics: Literal["apscheduler", "unix"] = "apscheduler"
+    timezone: str = Field(
+        default="UTC",
+        description=(
+            "IANA timezone used to interpret the cron expression. Defaults to UTC; "
+            "named zones such as Europe/London follow daylight-saving changes."
+        ),
+    )
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str) -> str:
+        timezone_name = value.strip()
+        if not timezone_name:
+            raise ValueError("Cron timezone must not be empty")
+        try:
+            ZoneInfo(timezone_name)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"Unknown IANA timezone: {timezone_name}") from exc
+        return timezone_name
 
 
 class IntervalTrigger(BaseModel):
@@ -49,6 +73,72 @@ class IntervalTrigger(BaseModel):
         return self
 
 
+class WebhookFilterCondition(BaseModel):
+    """One bounded equality condition for an incoming webhook delivery."""
+
+    source: Literal["payload", "header"] = "payload"
+    field: str = Field(..., min_length=1, max_length=200)
+    values: list[str] = Field(..., min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_condition(self) -> "WebhookFilterCondition":
+        self.field = self.field.strip()
+        if self.source == "payload":
+            if not re.fullmatch(
+                r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,7}", self.field
+            ):
+                raise ValueError(
+                    "Payload filter fields must be dot paths with at most 8 segments"
+                )
+        elif not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", self.field):
+            raise ValueError("Header filter fields must be valid HTTP header names")
+
+        normalized: list[str] = []
+        for value in self.values:
+            item = value.strip()
+            if not item:
+                raise ValueError("Webhook filter values must not be empty")
+            if len(item) > 200:
+                raise ValueError("Webhook filter values must be at most 200 characters")
+            if item not in normalized:
+                normalized.append(item)
+        self.values = normalized
+        return self
+
+
+class WebhookDeliveryFilter(BaseModel):
+    """Safe structured filter evaluated after signature verification."""
+
+    conditions: list[WebhookFilterCondition] = Field(
+        ..., min_length=1, max_length=16
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_github_event_filter(cls, data: Any) -> Any:
+        """Read the former ``{event, actions}`` shape without data migration."""
+        if not isinstance(data, dict) or "conditions" in data or "event" not in data:
+            return data
+
+        conditions: list[dict[str, Any]] = [
+            {
+                "source": "header",
+                "field": "X-GitHub-Event",
+                "values": [str(data["event"]).strip().lower()],
+            }
+        ]
+        actions = data.get("actions")
+        if isinstance(actions, list) and actions:
+            conditions.append(
+                {
+                    "source": "payload",
+                    "field": "action",
+                    "values": [str(action).strip().lower() for action in actions],
+                }
+            )
+        return {"conditions": conditions}
+
+
 class WebhookTrigger(BaseModel):
     """Trigger for webhook-scheduled tasks"""
     type: Literal[TriggerType.WEBHOOK] = TriggerType.WEBHOOK
@@ -63,9 +153,9 @@ class WebhookTrigger(BaseModel):
     provider: str = Field(
         default="generic_hmac",
         description=(
-            "Webhook provider adapter id from webhook_providers.yaml "
-            "Use 'generic_hmac' for vendor-neutral HMAC webhooks. "
-            "Missing values default to 'generic_hmac'."
+            "Webhook provider adapter id. New tasks are restricted by the "
+            "deployment allowlist; the generic_hmac default remains only so "
+            "older persisted task documents can still be read."
         ),
     )
     dedup_header: str | None = Field(
@@ -74,6 +164,14 @@ class WebhookTrigger(BaseModel):
             "HTTP header name carrying a unique delivery id. When set "
             "Used as the dedup key for the trigger_instances collection "
             "so retries from the sender don't double-fire the task."
+        ),
+    )
+    filter: WebhookDeliveryFilter | None = Field(
+        default=None,
+        description=(
+            "Optional structured delivery filter for any provider. All conditions "
+            "must match; any configured value may satisfy a condition. Non-matching "
+            "signed deliveries are acknowledged without queueing or invoking the agent."
         ),
     )
 
@@ -167,6 +265,7 @@ class Acknowledgement(BaseModel):
 
 class TaskDefinition(BaseModel):
     id: str = Field(..., description="Unique task identifier")
+    revision: int = Field(default=0, ge=0, description="Server-managed revision; echo the last read value on updates.")
     name: str = Field(..., description="Human-readable task name")
     description: str | None = None
     agent: str | None = Field(
@@ -200,6 +299,17 @@ class TaskDefinition(BaseModel):
     )
     enabled: bool = True
     metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    schedule_generation: int = Field(default=0, ge=0)
+    next_run_at: datetime | None = Field(
+        default=None, exclude=True, description="Server-only projection of the durable cursor; never persisted or versioned.",
+    )
+    version: int = Field(default=1, ge=1)
+    versions: list[dict[str, Any]] = Field(default_factory=list)
+    last_run: dict[str, Any] | None = None
+    misfire_grace_seconds: int = Field(default=60, ge=1)
+    retry_limit: int = Field(default=0, ge=0, le=10)
     owner_id: str | None = Field(
         default=None,
         description=(
@@ -237,7 +347,7 @@ class TaskDefinition(BaseModel):
         return self
 
     # ------------------------------------------------------------------
-    # Pre-flight acknowledgement (spec #099, FR-002)
+    # Pre-flight acknowledgement
     # ------------------------------------------------------------------
     # Server-managed: the create/update routes scrub any client-supplied
     # value and overwrite this field with the result of the actual
@@ -316,6 +426,16 @@ class TaskCreate(TaskDefinition):
     id: str = Field(default="", description="Ignored -- the server generates the id.")
 
 
+class TaskRunSummary(BaseModel):
+    """Latest execution state without prompts, responses or stream events."""
+
+    run_id: str
+    task_id: str
+    status: TaskStatus
+    started_at: datetime
+    finished_at: datetime | None = None
+
+
 class TaskRun(BaseModel):
     """Record of a single execution of a task definition."""
     run_id: str
@@ -326,6 +446,7 @@ class TaskRun(BaseModel):
     finished_at: datetime | None = None
     response_preview: str | None = None
     error: str | None = None
+    retryable: bool = False
     # When this run was produced by a follow-up reply (e.g. the Webex
     # bot forwarding an in-thread message), this points at the run
     # the operator was replying to. Lets the UI render a single
@@ -352,8 +473,9 @@ class TaskRun(BaseModel):
     # IMP-13: id of the chat-history conversation that mirrors this
     # run, when publishing is enabled. Lets the UI deep-link from a
     # run row to ``/chat/<conversation_id>``. Optional and stable per
-    # ``run_id`` (UUID5-derived) so the field is safe to leave unset
-    # for runs from before publishing was turned on.
+    # task (UUID5-derived) so every run is visible in one task history.
+    # The execution/checkpointer id lives separately above, so this is
+    # safe to leave unset for runs from before publishing was turned on.
     conversation_id: str | None = None
     # When this run was kicked off by a webhook delivery, this is the
     # ``_id`` of the row in ``trigger_instances`` that recorded the
@@ -390,3 +512,19 @@ class WebhookPayload(BaseModel):
     source: str | None = None
     event: str | None = None
     data: dict[str, Any] = Field(default_factory=dict)
+
+
+class ManualTaskRunCreate(BaseModel):
+    """Idempotent manual run with a bounded, untrusted event snapshot."""
+
+    request_id: UUID
+    context: dict[str, Any]
+
+    @field_validator("context")
+    @classmethod
+    def bounded_context(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if len(json.dumps(value, allow_nan=False).encode("utf-8")) > 16384:
+            raise ValueError("Manual run context must be at most 16 KiB")
+        if "_caipe_manual_request" in value:
+            raise ValueError("Manual request provenance is reserved")
+        return value

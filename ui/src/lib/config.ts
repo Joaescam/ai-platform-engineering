@@ -64,6 +64,10 @@ export interface Config {
   gradientTo: string;
   /** Logo style: "default" (original colors) or "white" (inverted) */
   logoStyle: 'default' | 'white';
+  /** Themed inline SVG logo: true for any built-in logo, false never, null (unset) only for the grid logo */
+  logoThemed: boolean | null;
+  /** Route prefix where seasonal decorations appear. Empty disables the feature. */
+  seasonalThemePath: string;
   /** Spinner/loading indicator color (CSS color value) */
   spinnerColor: string | null;
   /** Whether to show "Powered by OSS caipe.io" footer */
@@ -112,11 +116,15 @@ export interface Config {
    * Set DYNAMIC_AGENTS_ENABLED=true to enable.
    */
   dynamicAgentsEnabled: boolean;
+  /** Whether first-install admins are automatically offered the guided setup wizard. */
+  setupWizardEnabled: boolean;
   /**
    * Whether the admin Feedback tab and feedback API are enabled.
    * Enabled by default. Set FEEDBACK_ENABLED=false to disable.
    */
   feedbackEnabled: boolean;
+  /** Whether the Agents page shows the optional shortcut to the prompt suggestions queue. */
+  agentSuggestionsShortcutEnabled: boolean;
   /**
    * Whether built-in (`is_system: true`) skill rows can be edited /
    * deleted by users via the gallery & API.
@@ -167,6 +175,8 @@ export interface Config {
   schedulerEnabled: boolean;
   /** Whether the Schedules navigation tab is limited to administrators */
   schedulerAdminOnly: boolean;
+  /** Whether verbose browser-console debug logging is enabled (off unless UI_DEBUG_LOGGING is enabled; server-side runtime env) */
+  uiDebugLogging: boolean;
   /** Whether Jira ticket creation from feedback/report is enabled */
   jiraTicketEnabled: boolean;
   /** Jira project key for ticket creation (e.g., "OPENSD") */
@@ -186,15 +196,13 @@ export interface Config {
    */
   agentProtocol: 'custom' | 'agui';
   /**
-   * Whether the "Report a Problem" button is shown in the header and feedback dialog.
-   * Enabled by default. Set REPORT_PROBLEM_ENABLED=false to disable.
-   * When ticketEnabled is also true, reports are routed to the configured ticket provider.
-   * When ticketEnabled is false, the dialog still opens but cannot create tickets.
+   * Enables standalone product reports for the platform and installed apps.
+   * Response ratings and agent corrections work independently.
    */
   reportProblemEnabled: boolean;
   /**
    * Whether the compact "Provide Feedback" shortcut is shown in the app header.
-   * Disabled by default. Set PROVIDE_FEEDBACK_ENABLED=true to enable it.
+   * Requires both REPORT_PROBLEM_ENABLED and PROVIDE_FEEDBACK_ENABLED.
    */
   provideFeedbackEnabled: boolean;
   /** Derived: true if either Jira or GitHub ticket creation is enabled */
@@ -233,7 +241,7 @@ const DEFAULT_GRADIENT_THEME = 'default';
 const VALID_FONT_SIZES = ['small', 'medium', 'large', 'x-large'];
 const VALID_FONT_FAMILIES = ['inter', 'source-sans', 'ibm-plex', 'system'];
 const VALID_THEMES = ['light', 'legacy-light', 'dark', 'system', 'midnight', 'nord', 'tokyo', 'cyberpunk', 'tron', 'matrix'];
-const VALID_GRADIENT_THEMES = ['default', 'minimal', 'professional', 'ocean', 'sunset', 'cyberpunk', 'tron', 'matrix'];
+const VALID_GRADIENT_THEMES = ['default', 'neon', 'minimal', 'professional', 'ocean', 'sunset', 'cyberpunk', 'tron', 'matrix'];
 
 /** Default config used as client fallback before the layout script executes. */
 const DEFAULT_CONFIG: Config = {
@@ -253,6 +261,8 @@ const DEFAULT_CONFIG: Config = {
   gradientFrom: DEFAULT_GRADIENT_FROM,
   gradientTo: DEFAULT_GRADIENT_TO,
   logoStyle: 'default',
+  logoThemed: null,
+  seasonalThemePath: '/',
   spinnerColor: null,
   showPoweredBy: true,
   supportEmail: DEFAULT_SUPPORT_EMAIL,
@@ -267,7 +277,9 @@ const DEFAULT_CONFIG: Config = {
   workflowsEnabled: false,
   projectsEnabled: false,
   dynamicAgentsEnabled: false,
+  setupWizardEnabled: true,
   feedbackEnabled: true,
+  agentSuggestionsShortcutEnabled: false,
   allowBuiltinSkillMutation: false,
   auditLogsEnabled: false,
   actionAuditEnabled: true,
@@ -282,8 +294,9 @@ const DEFAULT_CONFIG: Config = {
   scheduleEditorAgentId: null,
   schedulerEnabled: false,
   schedulerAdminOnly: false,
+  uiDebugLogging: false,
   agentProtocol: 'agui',
-  reportProblemEnabled: true,
+  reportProblemEnabled: false,
   provideFeedbackEnabled: false,
   jiraTicketEnabled: false,
   jiraTicketProject: null,
@@ -341,7 +354,6 @@ function validated(value: string | undefined, allowed: string[], fallback: strin
 }
 
 /**
- * assisted-by Codex Codex-sonnet-4-6
  * Returns the internal server-side URL for the chat runtime.
  *
  * Use this in API routes that proxy or probe the runtime. It resolves to the
@@ -379,6 +391,7 @@ export function getServerConfig(): Config {
   const workflowsEnabled = env('WORKFLOWS_ENABLED') === 'true';
   const projectsEnabled = env('PROJECTS_ENABLED') === 'true';
   const dynamicAgentsEnabled = env('DYNAMIC_AGENTS_ENABLED') === 'true';
+  const setupWizardEnabled = env('SETUP_WIZARD_ENABLED') !== 'false';
   const feedbackEnabled = env('FEEDBACK_ENABLED') !== 'false';
   // Default `false` (locked). Must mirror the server-side check in
   // `lib/builtin-skill-policy.ts` so the UI never offers an action
@@ -421,8 +434,8 @@ export function getServerConfig(): Config {
   const agentProtocolEnv = env('AGENT_PROTOCOL');
   const agentProtocol: 'custom' | 'agui' = agentProtocolEnv === 'custom' ? 'custom' : 'agui';
 
-  const reportProblemEnabled = env('REPORT_PROBLEM_ENABLED') !== 'false';
-  const provideFeedbackEnabled = env('PROVIDE_FEEDBACK_ENABLED') === 'true';
+  const reportProblemEnabled = env('REPORT_PROBLEM_ENABLED') === 'true';
+  const provideFeedbackEnabled = reportProblemEnabled && env('PROVIDE_FEEDBACK_ENABLED') === 'true';
   const jiraTicketEnabled = env('JIRA_TICKET_ENABLED') === 'true';
   const jiraTicketProject = env('JIRA_TICKET_PROJECT') || null;
   const jiraTicketLabel = env('JIRA_TICKET_LABEL') || 'caipe-reported';
@@ -437,6 +450,8 @@ export function getServerConfig(): Config {
 
   const logoStyleEnv = env('LOGO_STYLE');
   const logoStyle: 'default' | 'white' = logoStyleEnv === 'white' ? 'white' : 'default';
+  const logoThemedEnv = env('LOGO_THEMED');
+  const logoThemed = logoThemedEnv === 'true' ? true : logoThemedEnv === 'false' ? false : null;
 
   return {
     ragUrl,
@@ -455,6 +470,8 @@ export function getServerConfig(): Config {
     gradientFrom: env('GRADIENT_FROM') || DEFAULT_GRADIENT_FROM,
     gradientTo: env('GRADIENT_TO') || DEFAULT_GRADIENT_TO,
     logoStyle,
+    logoThemed,
+    seasonalThemePath: process.env.SEASONAL_THEME_PATH ?? process.env.NEXT_PUBLIC_SEASONAL_THEME_PATH ?? '/',
     spinnerColor: env('SPINNER_COLOR') || null,
     showPoweredBy,
     supportEmail: env('SUPPORT_EMAIL') || DEFAULT_SUPPORT_EMAIL,
@@ -469,7 +486,9 @@ export function getServerConfig(): Config {
     workflowsEnabled,
     projectsEnabled,
     dynamicAgentsEnabled,
+    setupWizardEnabled,
     feedbackEnabled,
+    agentSuggestionsShortcutEnabled: env('AGENT_SUGGESTIONS_SHORTCUT_ENABLED') === 'true',
     allowBuiltinSkillMutation,
     auditLogsEnabled,
     actionAuditEnabled,
@@ -484,6 +503,7 @@ export function getServerConfig(): Config {
     scheduleEditorAgentId: env('SCHEDULE_EDITOR_AGENT_ID') || null,
     schedulerEnabled: env('SCHEDULER_ENABLED') === 'true',
     schedulerAdminOnly: env('SCHEDULER_ADMIN_ONLY') === 'true',
+    uiDebugLogging: enabledEnv('UI_DEBUG_LOGGING'),
     agentProtocol,
     reportProblemEnabled,
     provideFeedbackEnabled,

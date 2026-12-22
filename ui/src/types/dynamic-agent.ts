@@ -11,18 +11,13 @@ export type TransportType = "stdio" | "sse" | "http";
 /**
  * Visibility of a dynamic agent.
  *
- *   - `team`:   the owner team's members get `can_use`; the owner team's
- *               admins get `can_manage`. Additional teams in
- *               `shared_with_teams` get `can_use`.
- *   - `global`: everyone gets `can_use` (via `user:* user agent:<id>`).
- *               The owner team's admins still manage the agent.
+ *   - `team`: members of the owner team can use and manage the agent.
+ *     Sharing with other teams grants use only, including for their admins.
+ *   - `global`: all authenticated users can use the agent. If it has an
+ *     owner team, that team's members can also manage it.
  *
- * NOTE: `'private'` was retired on 2026-05-22. Every dynamic agent is now
- * team-owned. Users who want a truly personal agent should create a
- * single-member team and own the agent through that team. Legacy
- * `visibility: 'private'` documents are coerced to `'team'` at read time
- * and converted in place by the admin "Reconcile dynamic agent OpenFGA"
- * migration. See `docs/docs/changes/2026-05-22-remove-private-agents.md`.
+ * Legacy `private` visibility maps to `team` on read. The admin reconciliation
+ * migration persists that conversion.
  */
 export type VisibilityType = "team" | "global";
 
@@ -59,6 +54,27 @@ export interface MCPServerConfig {
   owner_team_slug?: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface RemoteAgentRegistryEntry {
+  framework?: import("@/lib/agent-framework").AgentFramework;
+  _id: string;
+  name: string;
+  description?: string;
+  endpoint?: string;
+  timeout_seconds: number;
+  streaming?: boolean;
+  credential_source?: RemoteAgentCredentialSource;
+  protocol_version?: string;
+  protocol_bindings?: string[];
+}
+
+export interface RemoteAgentCredentialSource {
+  kind: "none" | "caller_token" | "secret_ref" | "provider_connection";
+  target: "header";
+  name: string;
+  secret_ref?: string;
+  provider?: string;
 }
 
 /** Per-row OpenFGA decisions returned by GET /api/mcp-servers (batch-checked). */
@@ -215,6 +231,7 @@ export interface BuiltinToolsConfig {
   current_datetime?: CurrentDatetimeToolConfig;
   user_info?: UserInfoToolConfig;
   sleep?: SleepToolConfig;
+  platform_management?: { enabled: boolean };
   workflows?: string[] | null; // Workflow config IDs the agent can trigger/monitor
   // Allow dynamic tool configs for future extensibility
   // Using Record type to avoid index signature conflicts with specific tool types
@@ -276,6 +293,7 @@ export interface MiddlewareEntry {
  * are applied with their default params on the server side.
  */
 export interface FeaturesConfig {
+  remote_agents_as_subagents?: boolean;
   middleware: MiddlewareEntry[];
 }
 
@@ -312,6 +330,8 @@ export interface ModelConfig {
   id: string; // LLM model identifier (e.g., 'claude-sonnet-4-20250514')
   provider: string; // LLM provider (anthropic-claude, openai, azure-openai, aws-bedrock, etc.)
   reasoning_effort?: ReasoningEffort;
+  /** null/omitted inherits the deployment's LLM_STREAMING default. */
+  streaming?: boolean | null;
 }
 
 export type ReasoningEffort = "low" | "medium" | "high" | "max";
@@ -325,6 +345,7 @@ export type ReasoningEffort = "low" | "medium" | "high" | "max";
  * When configured, the parent agent can delegate tasks to this subagent.
  */
 export interface SubAgentRef {
+  timeout_seconds?: number;
   agent_id: string; // MongoDB ObjectId of the subagent
   name: string; // Routing identifier (e.g., 'code-reviewer')
   description: string; // Description for LLM routing decisions
@@ -408,18 +429,41 @@ export type ResumeData =
       }>;
     };
 
+/** Read-only catalog projection. Never persisted or used to select a runtime or grant access. */
+export interface AgentPresentation {
+  attachmentPolicyPath?: string;
+  app: { id: string; name: string; icon?: string };
+  available: boolean;
+}
+
+export interface AgentExecutionReadiness {
+  ready: boolean;
+  code?: "HARNESS_AGENT_NOT_READY";
+  message?: string;
+}
+
 export interface DynamicAgentConfig {
+  execution_readiness?: AgentExecutionReadiness;
+  /** Deployment-owned, opt-in model-input projection. Not a permission grant. */
+  app_context_prompt?: { app_ids: string[]; fields: string[]; max_bytes?: number };
   _id: string;
+  readonly presentation?: AgentPresentation;
+  /** Runtime selected by Harness Gateway. Missing legacy values mean Dynamic Agents. */
+  execution_harness_id?: string;
+  execution_blueprint_version?: number;
   name: string;
   description?: string;
   system_prompt: string;
   allowed_tools: Record<string, string[] | boolean>; // server_id -> tool names, true=all, false=disabled
+  allowed_remote_agents?: string[];
+  remote_agent_timeouts?: Record<string, number>;
   builtin_tools?: BuiltinToolsConfig; // Built-in tools configuration
-  model: ModelConfig; // Required: LLM model configuration
+  model?: ModelConfig; // Required for Deep Agents; other harnesses use their operator profile.
   visibility: VisibilityType;
   shared_with_teams?: string[];
   subagents: SubAgentRef[]; // Other dynamic agents that can be delegated to
-  skills: string[]; // Skill document IDs from agent_skills collection
+  skills: string[]; // Stable default, agent-skill or Hub skill IDs
+  skill_pins?: Record<string, { content_sha256: string; ancillary_sha256: Record<string, string> }>;
   /**
    * RAG datasource ids (== source_id == knowledge_base_id) this agent's
    * search tool is pinned to. Narrows, never widens: the runtime intersects
@@ -443,12 +487,9 @@ export interface DynamicAgentConfig {
   owner_id: string;
   owner_subject?: string;
   /**
-   * Every dynamic agent is owned by a team (visibility was either `team`
-   * or `global`). `owner_team_slug` is the source of truth; `owner_team_id`
-   * is the matching Mongo ObjectId string for legacy lookups. Both are
-   * effectively required from 2026-05-22 onward — the BFF rejects writes
-   * that omit them. They remain optional on the type only so the legacy
-   * coercion path (`normalizeLegacyVisibility`) can flag drift.
+   * Creating a team-visible agent requires an owner team by slug or MongoDB
+   * ID. The BFF stores both after resolving the team. Platform admins can
+   * create global agents without an owner team.
    */
   owner_team_slug?: string;
   owner_team_id?: string;
@@ -478,22 +519,37 @@ export interface AgentRowPermissions {
   can_discover: boolean;
 }
 
+export type AgentCatalogRelationship = "owner" | "team_owner" | "team_shared" | "global" | "available";
+
 export interface DynamicAgentConfigWithPermissions extends DynamicAgentConfig {
+  catalog_relationship?: AgentCatalogRelationship;
+  catalog_created_by_you?: boolean;
   permissions: AgentRowPermissions;
 }
 
+/** Present only in the opt-in unified catalog; never a native agent configuration. */
+export interface ConnectedAgentCatalogEntry extends RemoteAgentRegistryEntry { catalog_source: "a2a" }
+export type AgentCatalogEntry = DynamicAgentConfigWithPermissions | ConnectedAgentCatalogEntry;
+export function isConnectedAgent(entry: AgentCatalogEntry): entry is ConnectedAgentCatalogEntry {
+  return "catalog_source" in entry && entry.catalog_source === "a2a";
+}
+
 export interface DynamicAgentConfigCreate {
+  harness_save?: unknown;
   id: string; // Required: User-friendly slug ID derived from name
+  execution_harness_id?: string;
   name: string;
   description?: string;
   system_prompt: string;
   allowed_tools?: Record<string, string[] | boolean>;
+  allowed_remote_agents?: string[];
+  remote_agent_timeouts?: Record<string, number>;
   builtin_tools?: BuiltinToolsConfig;
-  model: ModelConfig; // Required: LLM model configuration
+  model?: ModelConfig; // Required for Deep Agents; other harnesses use their operator profile.
   /** Accepts legacy `'private'` for back-compat; the BFF coerces it to `'team'`. */
   visibility?: LegacyVisibilityType;
   shared_with_teams?: string[];
-  /** Required for the new contract. */
+  /** For team visibility, supply either the owner team's slug or its MongoDB ID. */
   owner_team_slug?: string;
   owner_team_id?: string;
   subagents?: SubAgentRef[];
@@ -510,10 +566,14 @@ export interface DynamicAgentConfigCreate {
 }
 
 export interface DynamicAgentConfigUpdate {
+  harness_save?: unknown;
+  execution_harness_id?: string;
   name?: string;
   description?: string;
   system_prompt?: string;
   allowed_tools?: Record<string, string[] | boolean>;
+  allowed_remote_agents?: string[];
+  remote_agent_timeouts?: Record<string, number>;
   builtin_tools?: BuiltinToolsConfig;
   model?: ModelConfig;
   /** Accepts legacy `'private'` for back-compat; the BFF coerces it to `'team'`. */
@@ -539,6 +599,8 @@ export interface DynamicAgentConfigUpdate {
  * Available agent for subagent selection (returned by available-subagents endpoint)
  */
 export interface AvailableSubagent {
+  execution_readiness?: AgentExecutionReadiness;
+  execution_harness_id?: string;
   id: string;
   name: string;
   description?: string;
@@ -552,8 +614,11 @@ export interface AvailableSubagent {
 // =============================================================================
 
 export interface LLMModelConfig {
-  _id: string; // model_id
+  _id: string; // registry ID; distinct from provider model ID for named connections
   model_id: string;
+  upstream_model_id?: string;
+  connection_id?: string;
+  connection_name?: string;
   name: string;
   provider: string;
   description?: string;
@@ -564,6 +629,8 @@ export interface LLMModelConfig {
 }
 
 export interface LLMModelCreate {
+  connection_id?: string;
+  upstream_model_id?: string;
   model_id: string; // Unique model identifier (e.g., "gpt-4o")
   name: string;
   provider: string;

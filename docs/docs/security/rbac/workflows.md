@@ -6,9 +6,167 @@ Sequence diagrams and flow narratives for "what happens when X". Pair this with 
 
 ---
 
+## Installed app assistant streams
+
+- Browser chat, app overlays and linked-user bot chats use the same start,
+  resume and cancel routes. The saved conversation's agent selects a
+  deployment-configured app; browser context and runtime hints grant no access.
+- Existing agent-use and conversation-write checks run before dispatch. The app
+  gateway then checks launch access and the declared POST policy using the exact
+  resolved caller. A second cookie lookup cannot replace a bearer identity.
+- Private origins stay server-side. The gateway uses the app's declared token
+  mode; service accounts cannot impersonate an interactive user for this path.
+- Disabled/conflicting app bindings fail closed. An app denial, unsupported
+  operation or upstream failure never falls back to another execution runtime.
+  Unclaimed agents use their pinned native/provider Harness Gateway path.
+- Apps remain responsible for resource authorization and runtime sessions. The
+  host forwards the authorized visible conversation ID without assigning a
+  Dynamic Agents checkpoint ID to the app.
+
+## Shared chat and Harness Gateway authorization
+
+| Operation | Required checks |
+|---|---|
+| Start, resume, Stop and app status | Authenticated principal, current agent use, conversation write, and a matching saved agent participant |
+| App-owned operation | The checks above, interactive-user identity, installed/enabled app, app launch access and declared HTTP policy |
+| Engine run detail, event polling and replay subscription | Engine run ownership, current agent use, conversation read and matching saved agent |
+| Engine cancellation by run ID | Engine run ownership, current agent use, conversation write and matching saved agent |
+| Direct Engine run admission | Current agent use and conversation write, matching saved agent and an Engine-owned Harness Gateway binding |
+| Pending interrupt inspection | Authenticated principal, current agent use, conversation read and matching saved agent before returning native or Engine approval state |
+| Native session adoption or rollback | Authenticated principal, current agent use, conversation write and matching saved agent; quiescent reconciliation under the gateway transition lock and native producer fence |
+
+- Agent selection in a request cannot override a saved conversation participant.
+  Legacy conversations without an agent participant retain their existing
+  agent-use and conversation-access checks.
+- Service-account classification comes from authentication and remains
+  `service_account:<sub>` in CAS/OpenFGA checks. App-owned streams require an
+  interactive user. Engine requests carry an internal service credential and
+  the verified caller subject; provider SDKs receive no user bearer token.
+- Opt-in Deep Agents execution additionally receives the current delegated
+  bearer in transient context. It reuses native CAS and MCP authorization and
+  checks selected native child agents. Credentials are excluded from persisted
+  run/event records, and runtime cache keys include caller and credential scope.
+- Resume must identify the persisted interrupt and respond to its saved form or
+  allowed tool decision. Idempotent retries return the existing attempt;
+  uncertain dispatched approvals are fenced instead of executed again.
+- The existing Slack write exception applies only to stored Slack conversations
+  and still requires agent use and a matching saved agent. History and replay
+  reads require conversation read permission; the write exception grants no
+  read access.
+- Engine ownership is checked before the BFF exposes run metadata or opens an
+  event subscription. The BFF rechecks current grants on each request and
+  reconnect, so retaining a run ID cannot bypass revoked access.
+- Existing open streams are not continuously reauthorized. Downstream app and
+  tool services retain their own resource authorization responsibilities.
+
+### Conversation files and workflow artifacts
+
+- Dynamic Agents file reads, writes and deletes require a verified bearer and
+  gateway authorization for the requested action. Storage uses the namespace
+  returned by the gateway.
+- Conversation rewind and interrupt-state reads check the verified caller's
+  access to the stored conversation.
+- Workflow artifact cleanup uses the workflow config and run IDs from the
+  stored record. It deletes files in that exact namespace before removing the
+  run record.
+
+---
+
 ## Login + First-Time Broker Login
 
 This is the **once-per-session** flow. After it completes, the user holds a Keycloak-backed UI session and usually never sees Keycloak (or the upstream IdP — Okta / Duo SSO / etc.) again until the Keycloak SSO session can no longer be refreshed.
+
+### Returning to a protected page
+
+- Opening `/chat/example?tab=activity` without a valid session redirects to
+  `/login` with that path and query as the `callbackUrl`. The request proxy
+  overwrites caller-supplied return headers before rewrites; the server session
+  guard reads the original destination from this request-only header.
+- `ui/src/lib/auth/callback-url.ts` validates relative paths and absolute URLs
+  from the browser's own origin. External origins, credentials, malformed
+  destinations, and login loops fall back to `/`.
+- Before sign-in, the login page saves the destination in tab-local session
+  storage for 15 minutes. On an OAuth error return, it restores the saved destination
+  only if `callbackUrl` is missing. Explicit callbacks take priority, and an
+  ordinary fresh login, session expiry, session reset, or loop recovery does not
+  restore a previous attempt.
+- Successful application admission clears the saved destination. Client-side
+  session recovery also preserves the current query and fragment.
+- Returning to a page still requires the normal session, admission, and
+  resource authorization checks. See [Authentication flow](../auth-flow.md)
+  for the broader browser-session flow.
+
+### Removing login-derived admin access
+
+- Login-derived super-admin membership is recorded as a managed `oidc_claim`
+  source, including the configured provider and admin group. Legacy
+  `login-bootstrap` sources are also recognized as login-managed.
+- A new login or the existing refreshed-claim group check reconciles current
+  claims. Losing the admin group retires login-managed sources and removes
+  their super-admin membership and owned baseline admin tuples, including when the
+  user no longer passes the application admission group.
+- Independent active admin sources and `BOOTSTRAP_ADMIN_EMAILS` retain their
+  access. A failed tuple cleanup is retried on a later reconciliation even
+  when its provenance source was already marked removed.
+- Per-identity reconciliation and direct admin-grant changes use the shared
+  Mongo mutation lock across UI replicas. A newer demotion waits until an
+  in-flight promotion finishes; it cannot complete first and then be undone
+  by that promotion. Contention times out after ten seconds and is reported
+  as a failed reconciliation, rather than running without the lock.
+- Direct admin baseline tuples have separate login and independent ownership
+  in `admin_grant_ownership`. Manual grants through CAS (`/api/authz/v1/grants`),
+  the tuple editor, or the shared write adapter use the same ownership boundary
+  and survive login demotion, even when added after promotion. CAS revocation
+  removes the independent reason; a still-valid login reason retains access
+  until demotion. Later demotion cannot restore a revoked independent reason.
+  The CAS facade retains grant/revoke auditing and decision-cache invalidation.
+- New independent grants remain `independent_pending` until both the OpenFGA
+  operation and ownership confirmation acknowledge completion. A read, write,
+  or confirmation error reports `AUTHZ_WRITE_PENDING` (HTTP 503, not automatically
+  retriable) and CAS audit reason `PDP_WRITE_PENDING`, rather than reporting a
+  definitive failed grant. An unconfirmed intent is not an active independent
+  reason. Further login/manual/purge changes for that tuple stop for recovery.
+  A lost response can still leave a tuple present, or a confirmation committed;
+  pending does not mean denied, rolled back, or safe to retry. All ownership
+  writers must run the upgraded implementation before mutations resume; older
+  binaries do not honor pending markers. Resolve pending records before rollback.
+- **Pending recovery:** pause writers for the affected subject and confirm all
+  outstanding requests have stopped. Compare exact OpenFGA tuples, ownership
+  records, and grant/revoke audit history with the approved access. Restore the
+  verified `login`/`independent` reasons and corresponding tuples under the
+  subject's mutation lock, then clear `independent_pending`. Verify effective
+  access with a fresh authorization check before resuming writers. Never clear
+  the marker merely because a tuple is currently absent: a delayed request may
+  still complete. This requires operator recovery; there is no automatic retry
+  or recovery endpoint.
+- **Upgrade audit:** ownership is not reconstructed for historical CAS mutations.
+  Inspect `admin_grant_ownership` records as well as current tuples, including
+  records whose tuple is absent. Compare both with available grant/revoke history.
+  A pre-fix revoke can leave a stale independent reason after deleting the tuple;
+  login can recreate that tuple and later demotion can preserve it. When history
+  confirms revocation, reapply the revoke through the fixed CAS path to clear
+  that reason while retaining any valid login reason. Do not infer manual grants
+  from current team membership or delete unattributed grants when history is unclear.
+- **Existing installations:** old direct grants have no reliable ownership
+  history. An existing unrecorded tuple is preserved and logged for operator
+  review; super-admin membership alone does not prove that login owns it.
+  Audit former admins' direct baseline tuples in the OpenFGA tuple editor.
+  Explicitly remove grants that were login-only. If that user is still an
+  eligible admin, the next login recreates the grant with recorded ownership.
+  Do not seed ownership from team membership alone.
+- Changes made directly to OpenFGA outside the shared application adapter do
+  not record ownership. Use the application tuple editor for manual grants.
+- Mutation locks do not expire automatically: an expired lease could allow a
+  stalled writer to restore privileges. If a UI process dies while holding a
+  lock, first stop that process and ensure its writes have drained, then remove
+  its `agent_mutation_locks` record (`_id: rbac-admin:<subject>`) and retry the
+  affected user's reconciliation. Never remove a live writer's lock.
+- Refreshed claims are rechecked on the existing four-hour interval. This is
+  not an immediate identity-provider logout or a background sweep of inactive
+  users. Current roles are also persisted during request identity bookkeeping;
+  a role transition bypasses its short write-deduplication window.
+
+### Broker account setup
 
 The default Keycloak "first broker login" flow shows a "Review Profile" page and, if a local account with the same email already exists, a "Confirm Link Account" page. **Both are eliminated** by the custom flow patched in by `init-idp.sh`:
 
@@ -198,7 +356,7 @@ sequenceDiagram
 ```
 
 The same sequence applies to `POST /api/v1/chat/invoke`,
-`POST /api/v1/chat/stream/resume`, and `POST /api/v1/chat/stream/cancel` (cancel
+`POST /api/v1/chat/stream/resume`, `POST /api/v1/chat/stream/status`, and `POST /api/v1/chat/stream/cancel` (cancel
 does not start runtime work, but it still requires agent use and conversation write authorization). The RBAC Audit tab
 surfaces Web UI backend and Dynamic Agents OpenFGA decisions as `OpenFGA ReBAC` rows with
 `pdp=openfga` and the checked tuple in `resource_ref`. audit-service
@@ -206,11 +364,40 @@ is authoritative for compliance and history; Jaeger/OTel can still be enabled
 for request-flow debugging, but the Admin UI does not need it to show authz
 decisions.
 
+After these checks, start/resume/cancel/status share the chat stream dispatcher.
+An installed app's declared operation uses the already authenticated caller in
+the shared app proxy; app errors and unsupported operations cannot dispatch to
+Dynamic Agents or Harness Engine. Native/provider operations retain their pinned
+Harness Gateway binding. App-owned assistants return 501 from non-streaming
+invoke, which has no declared app operation.
+
 Slack follow-up bookkeeping uses `PATCH /api/chat/conversations/[id]/metadata`
 after a response is posted. That endpoint uses the same implicit-owner-or-explicit
 conversation write check, so a Slack OBO token for the conversation owner can
 update thread metadata such as `last_processed_ts` without a separate
 `conversation:<id>#writer` tuple.
+
+## Autonomous Runs and Private Follow-ups
+
+- Unattended tasks request a short-lived owner bearer using the configured
+  scheduler-runner token-exchange client. The requested subject comes from the
+  stored task owner, not webhook payloads. Dynamic Agents checks the owner's
+  Autonomous eligibility (`organization:automate`) and agent access (`agent:use`)
+  through CAS before execution; downstream tools receive that owner bearer.
+- The Helm credential wiring also applies when Autonomous is enabled but the
+  separate scheduler feature is disabled. This does not narrow Keycloak's
+  token-exchange policy: operators must restrict the client credential's access
+  and review the subjects/audiences it can impersonate.
+- Private follow-up endpoints require a validated interactive-user bearer.
+  Identity and admin flags from `X-User-Context` are ignored. A token without
+  email uses the persisted subject-to-email directory; unresolved identities
+  fail closed. Task/run ownership is checked, with admin access decided by CAS's
+  organization `manage` policy. Creating a copy also requires agent-use access.
+- Each caller/run has its own private follow-up. Copy attempts are journaled and
+  lease-fenced; recovery isolates bad records and retries failed cleanup without
+  modifying successful chats. Missing destination checkpoints cannot reopen as
+  empty chats. After permanent deletion, an explicit continuation creates a new
+  copy only if the original run's saved context remains available.
 
 ## Service Account Create & External Call
 
@@ -377,8 +564,10 @@ CAIPE_CALLER_TOOL_CHECK_ENABLED   # unset/false/0/no/off (default) → legacy ag
 2. **Backfill** a direct `<subject> can_call tool:<server>/<tool>` grant for every
    reach you intend to preserve (a one-off OpenFGA write), or intentionally drop
    it per policy.
-3. **Flip** `CAIPE_CALLER_TOOL_CHECK_ENABLED=true` on the bridge and verify zero
-   unintended denials (SC-011) before considering the rollout complete.
+3. **Configure** the [shared agent context HMAC secret](../agent-context-hmac.md#configuration)
+   and set `CAIPE_CALLER_TOOL_CHECK_ENABLED=true` on the bridge. With Helm, set
+   `openfga-authz-bridge.callerToolCheck.enabled` to `true`. Verify zero unintended
+   denials (SC-011) before considering the rollout complete.
 
 > **Coordinate with the platform owner** before enabling in any shared
 > environment. New service accounts are unaffected by the backfill — they are
@@ -1019,6 +1208,41 @@ no `_id` / no endpoint), and the customisable AgentGateway base URL.
 
 ---
 
+## Missing names on pre-provisioned accounts
+
+- Email-only bootstrap accounts gain missing first/last names on a fresh SSO
+  login when the upstream provider supplies structured name claims.
+- Broker session notes carry fresh profile values to the UI ID token without
+  changing provider-wide `IMPORT` behavior. Only blank stored fields are filled;
+  existing names and linked identities are preserved.
+- Name repair uses the authenticated subject, never an email lookup. It does
+  not create users or change admission, roles, groups, or grants. Failures do
+  not block sign-in. One three-second deadline cancels stalled credential,
+  lookup or update requests while retaining the current session name. Shared
+  admin-token refreshes used by other callers are independent. A later fresh
+  login can retry repair after re-reading the profile.
+- Existing accounts need both the updated Keycloak initialization and UI.
+  Refreshing an old session alone does not fetch a new upstream profile.
+
+## RAG storage cutover
+
+Admin → Security → Access operations → Migrations lists RAG storage as a
+guided update. Choose **Review RAG migration** for the drain and backup
+checks. Under **Advanced controls → Show completed updates**, the list
+reads the verified record count and time from the RAG server's MongoDB
+`rag_migration_state` entry for `redis-to-mongo`. The same record covers
+1.5 cutovers and CLI verification. The tab checks RAG independently, so an
+unavailable schema list does not hide an active import or its stop control.
+The schema list API keeps its original response for older clients. Clients
+that handle manual rows can request `include_guided=true` and must exclude
+`kind: guided` from automatic plans and bulk actions.
+
+Running the migration requires a human
+organization admin and paused RAG writes. The BFF checks migration permissions,
+and the RAG API checks the caller's organization admin grant before accepting
+the request. The UI displays redacted progress and verification from the RAG
+database. Schema bulk actions leave this explicit operation alone.
+
 ## 0.5.1 Schema Migration Tab
 
 Admins run release migrations from Admin → System → Migrations. The tab loads the
@@ -1428,7 +1652,7 @@ When no existing Keycloak user matches the Slack email, and JIT is enabled, the 
 
 JIT is **default ON in dev** so first-time DMs work without an admin handshake. **Set `SLACK_JIT_CREATE_USER=false` in production** if you want web-UI onboarding to be a hard prerequisite — in which case an unmatched user is treated as unlinked and told to contact an admin.
 
-> **First-party-BFF design.** The bot holds no Keycloak Admin credentials: provisioning (and every other Keycloak user operation) goes through the BFF authenticated by the bot's `caipe-slack-bot` service-account token and authorized by an OpenFGA grant (`writer admin_surface:user_provisioning`). Realm-management privilege lives only in the BFF. All JIT actions are logged with stable `event=jit_*` tokens for SIEM. This superseded spec 103's earlier single-credential design (which reused the `caipe-platform` admin client directly from the bot) — see spec [2026-06-09-slack-bot-remove-direct-keycloak-admin](../../specs/2026-06-09-slack-bot-remove-direct-keycloak-admin/plan.md).
+> **First-party-BFF design.** The bot holds no Keycloak Admin credentials: provisioning (and every other Keycloak user operation) goes through the BFF authenticated by the bot's `caipe-slack-bot` service-account token and authorized by an OpenFGA grant (`writer admin_surface:user_provisioning`). Realm-management privilege lives only in the BFF. All JIT actions are logged with stable `event=jit_*` tokens for SIEM. This superseded spec 103's earlier single-credential design (which reused the `caipe-platform` admin client directly from the bot) — see spec [2026-06-09-slack-bot-remove-direct-keycloak-admin](https://github.com/caipe-io/ai-platform-engineering/blob/main/docs/docs/specs/2026-06-09-slack-bot-remove-direct-keycloak-admin/plan.md).
 
 There is no interactive/bearer-link onboarding path: a signed link is redeemable by whoever holds it, not provably by the intended Slack user, so it was removed as a security hole. When auto-link returns no user **and** JIT is disabled / domain not allow-listed / JIT failed, the user is treated as unlinked (minimum-access fallback, contact-admin messaging) rather than offered a link.
 
@@ -1648,3 +1872,11 @@ STEP 4: MCP Tool Execution  (ArgoCD MCP Server)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Response path: MCP → Gateway → Dynamic Agents → Slack → User
 ```
+
+### Read-repair ownership audit after upgrading from 1.4.0
+
+- The agent-list and admin-tab GET repairs now write member baselines only. Privileged baselines remain owned by login reconciliation; an effective or cached administrator role is not an independent assignment.
+- Affected versions could mark a login-only admin tuple as independently granted when those pages loaded. Upgrading prevents new misattribution; it does not erase existing ownership records.
+- Inventory tracked direct admin tuples and their ownership rows. A row with both reasons set is a review candidate, not proof of a bad grant. Correlate explicit CAS grant/revoke audit history, login events and operator records.
+- For a confirmed false independent reason, use the supported CAS revoke operation under an authorized administrator. A current login reason must keep access until the actual SSO demotion; a genuine independent assignment must remain intact. Do not delete tuples or ledger rows directly.
+- Reauthenticate after the authoritative group removal and verify protected HTTP operations on every replica, then inspect the tuple and ownership reasons. Preserve before/after audit evidence and report any unconfirmed provenance as unresolved.

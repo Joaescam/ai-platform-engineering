@@ -41,6 +41,10 @@ installing catalog skills into supported coding agents outside the CAIPE UI.
 | Skill hub | External GitHub/GitLab source crawled into CAIPE | MongoDB `skill_hubs`, `hub_skills` |
 | Scanner | Optional prompt-injection and unsafe-tool scanner | `SKILL_SCANNER_URL` sidecar |
 
+Catalog identity is the stable skill ID, not its display name. Skills with the
+same name remain separate entries, with their own authorization and scan state.
+Agent attachments continue to refer to the exact selected ID.
+
 ## Legacy Agentic Workflows URLs
 
 The retired `/agent-builder` page was an older **Agentic Workflows** UI over
@@ -62,6 +66,22 @@ edit an agent, and `/workflows` to author multi-agent workflows.
 Attach skills to a dynamic agent from the UI. The runtime exposes the selected
 skills to that agent during chat. Scan-gated skills are excluded before they
 reach the model.
+
+## Pin an upstream skill package
+
+In CAIPE 1.4.0, a **GitHub skill hub** can import original entry files and supporting
+assets from one immutable commit. In the administrator's Skill Hubs form:
+
+1. Enter the repository and its full commit SHA in **Pinned commit**.
+2. Let the crawler discover `SKILL.md` files or list explicit command Markdown
+   entries. CAIPE preserves the original file contents and fetches supporting
+   files from the same commit.
+3. Crawl the hub, review scan results, and attach the package to an agent. When
+   an agent pins package content, Dynamic Agents verifies the entry and supporting
+   files before loading them. Incomplete or changed pinned content blocks loading.
+
+Use the Gallery to review and attach skills to CAIPE agents. Use the Skills Gateway
+to create catalog API keys and install skills into a supported local coding agent.
 
 ## Install Skills Locally
 
@@ -91,3 +111,9 @@ agents query the live CAIPE catalog without reinstalling every skill manually.
 
 Use `SKILL_SCANNER_URL` to point CAIPE at the scanner service and
 `SKILL_SCANNER_GATE` to choose the gate.
+
+## Solution architecture
+
+![The hub crawler reads an immutable GitHub revision into the skills catalog. CAIPE checks package pins before loading skills, while local clients use a catalog API key through Skills Gateway.](/diagrams/skills-packages.svg)
+
+[Download editable Excalidraw](/diagrams/skills-packages.excalidraw)

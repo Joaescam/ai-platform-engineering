@@ -16,10 +16,9 @@ successResponse,
 withErrorHandler,
 } from "@/lib/api-middleware";
 import { getCollection } from "@/lib/mongodb";
-import { filterAgentsByOwnershipScopeForSession } from "@/lib/rbac/agent-ownership-scope";
-import { baselineBootstrapTuples,getBaselineFgaProfile } from "@/lib/rbac/baseline-access";
+import { filterVisibleCatalogAgents } from "@/lib/agent-catalog-visibility";
+import { baselineMemberTuples,getBaselineFgaProfile } from "@/lib/rbac/baseline-access";
 import { writeOpenFgaTuples } from "@/lib/rbac/openfga";
-import { filterResourcesByPermission } from "@/lib/rbac/resource-authz";
 import {
 createJsonResponseCacheStore,
 envTtlMs,
@@ -38,12 +37,14 @@ function normalizeDefaultAgentId(value: unknown): string | null {
   return trimmed && OPENFGA_ID_PATTERN.test(trimmed) ? trimmed : null;
 }
 
-async function ensureBaselineAccess(session: { sub?: unknown; role?: string }): Promise<void> {
+async function ensureBaselineAccess(session: { sub?: unknown }): Promise<void> {
   if (typeof session.sub !== "string" || !session.sub.trim()) return;
   try {
     const profile = await getBaselineFgaProfile();
     await writeOpenFgaTuples({
-      writes: baselineBootstrapTuples(session.sub.trim(), session.role === "admin", profile),
+      // Privileged baseline ownership belongs to login reconciliation. A read
+      // repair must never manufacture an independent administrator grant.
+      writes: baselineMemberTuples(session.sub.trim(), profile),
       deletes: [],
     });
   } catch (error) {
@@ -158,17 +159,7 @@ async function getAvailableAgents(request: NextRequest) {
     .toArray();
   await ensureAllUsersAgentGrants(agents, defaultAgentId);
 
-  const scopedAgents = await filterAgentsByOwnershipScopeForSession(
-    session,
-    agents,
-    defaultAgentId,
-  );
-
-  const visibleAgents = await filterResourcesByPermission(session, scopedAgents, {
-    type: "agent",
-    action: "use",
-    id: (agent) => String(agent._id),
-  });
+  const visibleAgents = await filterVisibleCatalogAgents(session, agents, { availableOnly: true, defaultAgentId });
 
   // Normalize legacy model_id/model_provider → model
   const normalizedAgents = visibleAgents.map((agent) => {
